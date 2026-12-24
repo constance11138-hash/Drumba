@@ -2,18 +2,28 @@ import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
 
+private struct ImportTarget {
+    let channelIndex: Int
+    let slot: AuditionSlot
+    let layerIndex: Int
+}
+
+private struct MoveConflict: Identifiable {
+    let source: AuditionSlotRef
+    let destination: AuditionSlotRef
+    var id: String { "\(source.id)->\(destination.id)" }
+}
+
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var audio = AudioEngine()
 
-    // UI states ready to wire into Block 4/5 engine features
-    @State private var selectedAudition = "MAIN"
     @State private var envelopeLocked = false
-    @State private var timestretchEnabled = false
-    @State private var oneShotEnabled = true
-    @State private var soloEnabled = false
-    @State private var channelVolume: Double = 0.75
-    @State private var channelPan: Double = 0.0
     @State private var showFileImporter = false
+    @State private var importTarget: ImportTarget? = nil
+    @State private var showVelocityZonesSheet = false
+    @State private var showSaveKitSheet = false
+    @State private var showAuditionManager = false
 
     private let panelDark = Color(red: 0.09, green: 0.10, blue: 0.12)
     private let cardDark = Color(red: 0.13, green: 0.14, blue: 0.16)
@@ -24,9 +34,17 @@ struct ContentView: View {
         min(max(audio.selectedChannelId, 0), max(0, audio.channels.count - 1))
     }
 
-    private var activeLayerIdx: Int {
+    private var activeSlot: AuditionSlot {
+        audio.globalAuditionSlot
+    }
+
+    private var sIdx: Int {
+        activeSlot.rawValue
+    }
+
+    private var editLayerIdx: Int {
         guard !audio.channels.isEmpty else { return 0 }
-        return max(0, audio.channels[chIdx].activeLayerIndex)
+        return min(max(audio.channels[chIdx].slots[sIdx].editLayerIndex, 0), AudioEngine.layerCount - 1)
     }
 
     var body: some View {
@@ -51,22 +69,60 @@ struct ContentView: View {
                 .padding(.top, 6)
                 .padding(.bottom, 10)
             }
+            .blur(radius: showAuditionManager ? 2 : 0)
+
+            if showAuditionManager {
+                AuditionManagerOverlay(
+                    audio: audio,
+                    amber: amber,
+                    panelDark: panelDark,
+                    cardDark: cardDark,
+                    borderDark: borderDark,
+                    onRequestImport: { target in
+                        importTarget = target
+                        showFileImporter = true
+                    },
+                    onClose: {
+                        audio.syncAllGraphsToGlobalSlot()
+                        showAuditionManager = false
+                    }
+                )
+                .transition(.opacity)
+            }
         }
         .preferredColorScheme(.dark)
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .inactive || newPhase == .background {
+                audio.saveSessionNow()
+            }
+        }
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: [.audio]
         ) { result in
+            guard let target = importTarget else { return }
             switch result {
             case .success(let url):
                 let accessing = url.startAccessingSecurityScopedResource()
                 defer {
                     if accessing { url.stopAccessingSecurityScopedResource() }
                 }
-                audio.loadWavFile(at: url, toChannel: chIdx, layer: activeLayerIdx)
+                audio.loadWavFile(
+                    at: url,
+                    toChannel: target.channelIndex,
+                    slot: target.slot,
+                    layer: target.layerIndex
+                )
             case .failure(let error):
                 audio.lastError = "Import error: \(error.localizedDescription)"
             }
+            importTarget = nil
+        }
+        .sheet(isPresented: $showVelocityZonesSheet) {
+            VelocityZonesSheet(audio: audio, channelIndex: chIdx, slot: activeSlot, amber: amber)
+        }
+        .sheet(isPresented: $showSaveKitSheet) {
+            SaveKitSheet(audio: audio, amber: amber)
         }
     }
 
@@ -74,8 +130,13 @@ struct ContentView: View {
 
     private var topHeaderBar: some View {
         HStack(spacing: 12) {
-            Button(action: { audio.isPlaying.toggle() }) {
-                Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill")
+            Button(action: {
+                audio.isPlaying.toggle()
+                if !audio.isPlaying {
+                    audio.stopAll()
+                }
+            }) {
+                Image(systemName: audio.isPlaying ? "stop.fill" : "play.fill")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(amber)
                     .frame(width: 38, height: 34)
@@ -94,22 +155,48 @@ struct ContentView: View {
             }
 
             Menu {
-                Button("SONG KIT") {}
-                Button("EMPTY KIT") {}
+                if !audio.savedKitNames.isEmpty {
+                    Section("Saved Kits") {
+                        ForEach(audio.savedKitNames, id: \.self) { name in
+                            Button {
+                                audio.loadKit(named: name)
+                            } label: {
+                                if audio.currentKitName == name {
+                                    Label(name, systemImage: "checkmark")
+                                } else {
+                                    Text(name)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                }
+                Button {
+                    showSaveKitSheet = true
+                } label: {
+                    Label("Save / Manage Kits...", systemImage: "square.and.arrow.down")
+                }
+                Button(role: .destructive) {
+                    audio.resetToInitKit()
+                } label: {
+                    Label("Reset to Init Kit", systemImage: "arrow.counterclockwise")
+                }
             } label: {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 0) {
                         Text("KIT:")
                             .font(.system(size: 8, weight: .bold))
                             .foregroundColor(.gray)
-                        Text("SONG KIT")
+                        Text(audio.currentKitName)
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(.white)
+                            .lineLimit(1)
                     }
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10))
                         .foregroundColor(.gray)
                 }
+                .frame(maxWidth: 150, alignment: .leading)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(cardDark)
@@ -196,23 +283,45 @@ struct ContentView: View {
             )
     }
 
-    // MARK: - Left Sidebar (Audition + Bank 1/2 + 8 Lanes + Solo/Mute)
+    // MARK: - Left Sidebar (Audition Kit Switcher + Bank 1/2 + 8 Lanes + Solo / Mute)
 
     private var leftSidebar: some View {
         VStack(spacing: 6) {
-            // Raised Audition Box with bigger MAIN / A / B / C buttons
             VStack(spacing: 5) {
-                Text("AUDITION")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.gray)
-                    .tracking(0.8)
+                // Clickable AUDITION title button -> opens Audition & Move Manager overlay
+                Button(action: {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showAuditionManager = true
+                    }
+                }) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "square.grid.3x3.fill")
+                            .font(.system(size: 9))
+                            .foregroundColor(amber)
+                        Text("AUDITION")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white)
+                            .tracking(0.8)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(amber.opacity(0.85))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 22)
+                    .background(Color(red: 0.18, green: 0.15, blue: 0.11))
+                    .cornerRadius(4)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4)
+                            .stroke(amber.opacity(0.55), lineWidth: 1)
+                    )
+                }
 
+                // Whole-kit slot switcher buttons (MAIN / A / B / C)
                 HStack(spacing: 4) {
-                    ForEach(["MAIN", "A", "B", "C"], id: \.self) { slot in
-                        let isSelected = selectedAudition == slot
-                        Button(action: { selectedAudition = slot }) {
-                            Text(slot)
-                                .font(.system(size: slot == "MAIN" ? 10 : 12, weight: .bold))
+                    ForEach(AuditionSlot.allCases) { slot in
+                        let isSelected = audio.globalAuditionSlot == slot
+                        Button(action: { audio.setGlobalAuditionSlot(slot) }) {
+                            Text(slot.label)
+                                .font(.system(size: slot == .main ? 10 : 12, weight: .bold))
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
                                 .foregroundColor(isSelected ? .black : .white.opacity(0.85))
@@ -232,13 +341,11 @@ struct ContentView: View {
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
 
-            // BANK 1 / BANK 2 Changer directly above lanes
             HStack(spacing: 4) {
                 bankButton(title: "BANK 1", bank: 0)
                 bankButton(title: "BANK 2", bank: 1)
             }
 
-            // 8 Visible Drum Lanes for selected bank
             VStack(spacing: 4) {
                 ForEach((audio.selectedBank * 8)..<(audio.selectedBank * 8 + 8), id: \.self) { idx in
                     if idx < audio.channels.count {
@@ -248,18 +355,41 @@ struct ContentView: View {
             }
             .frame(maxHeight: .infinity)
 
-            // Bottom Solo / Mute button
-            Button(action: { soloEnabled.toggle() }) {
-                Text("SOLO // CH_MUTE")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(soloEnabled ? .black : .white.opacity(0.85))
-                    .frame(maxWidth: .infinity, minHeight: 32)
-                    .background(soloEnabled ? amber : panelDark)
-                    .cornerRadius(6)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(soloEnabled ? amber : borderDark, lineWidth: 1)
-                    )
+            HStack(spacing: 4) {
+                let ch = audio.channels[chIdx]
+                Button(action: {
+                    audio.channels[chIdx].isSoloed.toggle()
+                    audio.applyMixStates()
+                    audio.scheduleAutosave()
+                }) {
+                    Text("SOLO")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(ch.isSoloed ? .black : .white.opacity(0.85))
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .background(ch.isSoloed ? amber : panelDark)
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(ch.isSoloed ? amber : borderDark, lineWidth: 1)
+                        )
+                }
+
+                Button(action: {
+                    audio.channels[chIdx].isMuted.toggle()
+                    audio.applyMixStates()
+                    audio.scheduleAutosave()
+                }) {
+                    Text("MUTE")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(ch.isMuted ? .white : .white.opacity(0.85))
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .background(ch.isMuted ? Color.red.opacity(0.75) : panelDark)
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(ch.isMuted ? Color.red : borderDark, lineWidth: 1)
+                        )
+                }
             }
         }
     }
@@ -270,7 +400,9 @@ struct ContentView: View {
             audio.selectedBank = bank
             let base = bank * 8
             if audio.selectedChannelId < base || audio.selectedChannelId >= base + 8 {
-                audio.selectedChannelId = base
+                audio.selectChannel(base)
+            } else {
+                audio.scheduleAutosave()
             }
         }) {
             Text(title)
@@ -288,26 +420,55 @@ struct ContentView: View {
 
     private func laneRow(idx: Int) -> some View {
         let ch = audio.channels[idx]
+        let slotData = ch.slots[sIdx]
         let isSelected = audio.selectedChannelId == idx
         let isTriggered = audio.activePads.contains(idx)
+        let activeCount = slotData.activeLayerCount
 
         return Button(action: {
-            audio.selectedChannelId = idx
+            audio.selectChannel(idx)
             audio.triggerChannel(idx)
         }) {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(ch.name)
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.white)
+                        .foregroundColor((ch.isMuted || activeCount == 0) ? .gray : .white)
                         .lineLimit(1)
-                    Text("CH \(idx + 1)")
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundColor(.gray)
+                    HStack(spacing: 4) {
+                        Text("CH \(idx + 1)")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundColor(.gray)
+                        if slotData.activeLayerIndex == -1 && slotData.layerPlayMode != .stack {
+                            Text(slotData.layerPlayMode.shortLabel)
+                                .font(.system(size: 7, weight: .bold))
+                                .foregroundColor(.cyan)
+                        }
+                        if ch.isSoloed {
+                            Text("S")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 3)
+                                .background(amber)
+                                .cornerRadius(2)
+                        }
+                        if ch.isMuted {
+                            Text("M")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 3)
+                                .background(Color.red.opacity(0.8))
+                                .cornerRadius(2)
+                        }
+                    }
                 }
                 Spacer()
                 Capsule()
-                    .fill(isTriggered ? amber : Color(hex: ch.colorHex).opacity(isSelected ? 0.9 : 0.35))
+                    .fill(
+                        activeCount == 0
+                        ? Color.white.opacity(0.12)
+                        : (isTriggered ? amber : Color(hex: ch.colorHex).opacity(isSelected ? 0.9 : 0.35))
+                    )
                     .frame(width: 4, height: 22)
             }
             .padding(.horizontal, 10)
@@ -328,19 +489,27 @@ struct ContentView: View {
     // MARK: - Center Panel
 
     private var centerPanel: some View {
-        VStack(spacing: 8) {
-            // Action Row: Copy, Save, Bounce, TRACK FX
+        let activeLayer = audio.channels[chIdx].slots[sIdx].layers[editLayerIdx]
+
+        return VStack(spacing: 8) {
             HStack(spacing: 8) {
-                actionButton("Copy") {}
-                actionButton("Save") {}
+                copyPasteMenuButton
+                actionButton("Save") {
+                    showSaveKitSheet = true
+                }
                 actionButton("Bounce") {}
 
                 Spacer()
 
                 if let err = audio.lastError {
                     Text(err)
-                        .font(.system(size: 10))
+                        .font(.system(size: 10, weight: .medium))
                         .foregroundColor(.red)
+                        .lineLimit(1)
+                } else if let msg = audio.statusMessage {
+                    Text(msg)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.green)
                         .lineLimit(1)
                 }
 
@@ -361,18 +530,25 @@ struct ContentView: View {
             }
             .padding(.horizontal, 4)
 
-            // Main Display + Layer & Mode Strip
             VStack(spacing: 8) {
+                layerHeaderStrip
+
                 if audio.centerViewMode == .preEQ {
-                    PreEQDisplayView(audio: audio, channelIndex: chIdx, layerIndex: activeLayerIdx, amber: amber)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    PreEQDisplayView(
+                        audio: audio,
+                        channelIndex: chIdx,
+                        slot: activeSlot,
+                        layerIndex: editLayerIdx,
+                        amber: amber
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     WaveformDisplayView(
                         audio: audio,
                         channelIndex: chIdx,
-                        layerIndex: activeLayerIdx,
-                        amber: amber,
-                        onLoadSampleTap: { showFileImporter = true }
+                        slot: activeSlot,
+                        layerIndex: editLayerIdx,
+                        amber: amber
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -384,12 +560,89 @@ struct ContentView: View {
             .cornerRadius(10)
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderDark, lineWidth: 1))
 
-            // Lower Dual-Column Strip: Envelope (A/R only) + Sample
             HStack(spacing: 10) {
                 envelopeCard
+                    .opacity(activeLayer.isEnabled ? 1.0 : 0.6)
                 sampleCard
+                    .opacity(activeLayer.isEnabled ? 1.0 : 0.6)
             }
             .frame(height: 175)
+        }
+    }
+
+    private var copyPasteMenuButton: some View {
+        let targetTag = "L\(editLayerIdx + 1)"
+        return Menu {
+            Section("Copy from \(activeSlot.label) · \(targetTag)") {
+                Button {
+                    audio.copyLayer(scope: .sound, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                } label: {
+                    Label("Copy Sound", systemImage: "waveform")
+                }
+                Button {
+                    audio.copyLayer(scope: .settings, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                } label: {
+                    Label("Copy Settings", systemImage: "slider.horizontal.3")
+                }
+                Button {
+                    audio.copyLayer(scope: .soundAndSettings, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                } label: {
+                    Label("Copy Sound + Settings", systemImage: "doc.on.doc")
+                }
+            }
+
+            Section("Paste to \(activeSlot.label) · \(targetTag)") {
+                Button {
+                    audio.pasteLayer(scope: .sound, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                } label: {
+                    Label("Paste Sound", systemImage: "waveform.badge.plus")
+                }
+                .disabled(!audio.clipboard.hasSound)
+
+                Button {
+                    audio.pasteLayer(scope: .settings, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                } label: {
+                    Label("Paste Settings", systemImage: "slider.horizontal.below.rectangle")
+                }
+                .disabled(!audio.clipboard.hasSettings)
+
+                Button {
+                    audio.pasteLayer(scope: .soundAndSettings, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                } label: {
+                    Label("Paste Sound + Settings", systemImage: "doc.on.clipboard")
+                }
+                .disabled(!audio.clipboard.hasBoth)
+            }
+
+            Divider()
+
+            Text("Clipboard: \(audio.clipboard.summary)")
+            if audio.clipboard.hasSound || audio.clipboard.hasSettings {
+                Button(role: .destructive) {
+                    audio.clearClipboard()
+                } label: {
+                    Label("Clear Clipboard", systemImage: "xmark.circle")
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text("Copy/Paste")
+                    .font(.system(size: 12, weight: .semibold))
+                if audio.clipboard.hasSound || audio.clipboard.hasSettings {
+                    Circle()
+                        .fill(amber)
+                        .frame(width: 5, height: 5)
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8))
+                    .foregroundColor(.gray)
+            }
+            .foregroundColor(.white.opacity(0.92))
+            .padding(.horizontal, 14)
+            .frame(height: 34)
+            .background(cardDark)
+            .cornerRadius(7)
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
         }
     }
 
@@ -406,9 +659,304 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - Layer Header, Power Toggle & Gain Trim Strip
+
+    private var layerHeaderStrip: some View {
+        let ch = audio.channels[chIdx]
+        let slotData = ch.slots[sIdx]
+        let layer = slotData.layers[editLayerIdx]
+        let gainBinding = Binding<Double>(
+            get: { Double(audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].gainTrimDb) },
+            set: { newVal in
+                audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].gainTrimDb = Float(newVal)
+                if abs(newVal) >= 0.05 && !audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].eqEnabled {
+                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].eqEnabled = true
+                }
+                audio.updateEQNode(for: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                audio.scheduleAutosave()
+            }
+        )
+        let gainLabel = abs(layer.gainTrimDb) < 0.05
+            ? "0.0 dB"
+            : String(format: "%+.1f dB", layer.gainTrimDb)
+
+        return HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Text("CH \(chIdx + 1): \(ch.name)")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+
+                if activeSlot != .main {
+                    Text(activeSlot.label)
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .background(Color.cyan)
+                        .cornerRadius(3)
+                }
+
+                Text("L\(editLayerIdx + 1)")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(layer.isEnabled ? amber : Color.gray)
+                    .cornerRadius(3)
+
+                Button(action: {
+                    audio.toggleLayerEnabled(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                }) {
+                    Text(layer.isEnabled ? "ON" : "OFF")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(layer.isEnabled ? .green : .gray)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(layer.isEnabled ? Color.green.opacity(0.16) : cardDark)
+                        .cornerRadius(3)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 3)
+                                .stroke(layer.isEnabled ? Color.green.opacity(0.7) : borderDark, lineWidth: 1)
+                        )
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 6) {
+                Text("L\(editLayerIdx + 1) GAIN")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.gray)
+                    .lineLimit(1)
+
+                Slider(value: gainBinding, in: -24.0...12.0)
+                    .frame(minWidth: 90, maxWidth: 150)
+                    .accentColor(layer.eqEnabled ? amber : .gray)
+
+                Button(action: {
+                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].gainTrimDb = 0.0
+                    audio.updateEQNode(for: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    audio.scheduleAutosave()
+                }) {
+                    Text(gainLabel)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor((layer.eqEnabled && abs(layer.gainTrimDb) >= 0.05) ? amber : .white.opacity(0.75))
+                        .frame(width: 54, alignment: .trailing)
+                }
+            }
+            .opacity(layer.isEnabled ? 1.0 : 0.45)
+
+            Spacer(minLength: 4)
+
+            if slotData.activeLayerIndex == -1 && slotData.layerPlayMode == .velocity {
+                Menu {
+                    Section("Test Hit Velocity") {
+                        ForEach([32, 64, 96, 127], id: \.self) { vel in
+                            Button {
+                                audio.channels[chIdx].slots[sIdx].testVelocity = vel
+                                audio.triggerChannel(chIdx, velocity: Float(vel) / 127.0)
+                                audio.scheduleAutosave()
+                            } label: {
+                                if slotData.testVelocity == vel {
+                                    Label("Vel \(vel)", systemImage: "checkmark")
+                                } else {
+                                    Text("Vel \(vel)")
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Edit Velocity Zones...") {
+                        showVelocityZonesSheet = true
+                    }
+                } label: {
+                    Text("VEL \(slotData.testVelocity)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.cyan)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(red: 0.12, green: 0.18, blue: 0.22))
+                        .cornerRadius(5)
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.55), lineWidth: 1))
+                }
+            }
+
+            Menu {
+                Section("Layer Power") {
+                    Button {
+                        audio.toggleLayerEnabled(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    } label: {
+                        Label(
+                            layer.isEnabled ? "Bypass Layer \(editLayerIdx + 1)" : "Enable Layer \(editLayerIdx + 1)",
+                            systemImage: layer.isEnabled ? "power" : "power.circle.fill"
+                        )
+                    }
+                }
+
+                Section("Layer Play Mode") {
+                    ForEach(LayerPlayMode.allCases) { mode in
+                        Button {
+                            audio.setLayerPlayMode(mode, for: chIdx, slot: activeSlot)
+                        } label: {
+                            if slotData.layerPlayMode == mode && slotData.activeLayerIndex == -1 {
+                                Label(mode.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(mode.rawValue)
+                            }
+                        }
+                    }
+                }
+
+                if slotData.layerPlayMode == .cycle || slotData.layerPlayMode == .randomNoRepeat {
+                    Button("Reset Round-Robin to L1") {
+                        audio.resetRoundRobin(for: chIdx, slot: activeSlot)
+                    }
+                }
+
+                Menu("Velocity Split Settings") {
+                    Button {
+                        audio.channels[chIdx].slots[sIdx].autoSplitVelocity.toggle()
+                        audio.scheduleAutosave()
+                    } label: {
+                        if slotData.autoSplitVelocity {
+                            Label("Auto-Split Loaded Layers", systemImage: "checkmark")
+                        } else {
+                            Text("Auto-Split Loaded Layers")
+                        }
+                    }
+
+                    Button {
+                        audio.channels[chIdx].slots[sIdx].velocityToVolume.toggle()
+                        audio.scheduleAutosave()
+                    } label: {
+                        if slotData.velocityToVolume {
+                            Label("Velocity → Volume", systemImage: "checkmark")
+                        } else {
+                            Text("Velocity → Volume")
+                        }
+                    }
+
+                    Divider()
+                    Button("Edit Velocity Zones...") {
+                        showVelocityZonesSheet = true
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    showFileImporter = true
+                } label: {
+                    Label("Load WAV into L\(editLayerIdx + 1)...", systemImage: "folder")
+                }
+
+                Menu("Load WAV into Layer") {
+                    ForEach(0..<AudioEngine.layerCount, id: \.self) { target in
+                        Button("Layer \(target + 1): \(slotData.layers[target].sampleName)") {
+                            importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: target)
+                            showFileImporter = true
+                        }
+                    }
+                }
+
+                Button(role: .destructive) {
+                    audio.clearLayer(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                } label: {
+                    Label("Clear Layer \(editLayerIdx + 1)", systemImage: "trash")
+                }
+
+                Divider()
+
+                Menu("Channel Playback & Routing") {
+                    Button {
+                        audio.channels[chIdx].slots[sIdx].monoRetrigger.toggle()
+                        audio.scheduleAutosave()
+                    } label: {
+                        if slotData.monoRetrigger {
+                            Label("Mono Retrigger", systemImage: "checkmark")
+                        } else {
+                            Text("Mono Retrigger")
+                        }
+                    }
+
+                    Menu("Choke Group") {
+                        Button {
+                            audio.channels[chIdx].chokeGroup = nil
+                            audio.scheduleAutosave()
+                        } label: {
+                            if ch.chokeGroup == nil {
+                                Label("Off", systemImage: "checkmark")
+                            } else {
+                                Text("Off")
+                            }
+                        }
+                        ForEach(1...4, id: \.self) { grp in
+                            Button {
+                                audio.channels[chIdx].chokeGroup = grp
+                                audio.scheduleAutosave()
+                            } label: {
+                                if ch.chokeGroup == grp {
+                                    Label("Group \(grp)", systemImage: "checkmark")
+                                } else {
+                                    Text("Group \(grp)")
+                                }
+                            }
+                        }
+                    }
+
+                    Menu("Output Bus (AUv3 Ready)") {
+                        Button {
+                            audio.channels[chIdx].outputBus = 0
+                            audio.scheduleAutosave()
+                        } label: {
+                            if ch.outputBus == 0 {
+                                Label("Main (0)", systemImage: "checkmark")
+                            } else {
+                                Text("Main (0)")
+                            }
+                        }
+                        ForEach(1..<AudioEngine.channelCount, id: \.self) { bus in
+                            Button {
+                                audio.channels[chIdx].outputBus = bus
+                                audio.scheduleAutosave()
+                            } label: {
+                                if ch.outputBus == bus {
+                                    Label("Bus \(bus)", systemImage: "checkmark")
+                                } else {
+                                    Text("Bus \(bus)")
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text("Options")
+                        .font(.system(size: 11, weight: .semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8))
+                }
+                .foregroundColor(.white.opacity(0.9))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color(red: 0.18, green: 0.19, blue: 0.22))
+                .cornerRadius(5)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.15), lineWidth: 1))
+            }
+        }
+    }
+
     private var modeAndLayersStrip: some View {
-        HStack(alignment: .top, spacing: 10) {
-            // ALL | 1 | 2 | 3 | 4 with LAYERS banner underneath
+        let slotData = audio.channels[chIdx].slots[sIdx]
+        let layer = slotData.layers[editLayerIdx]
+        let bannerText = slotData.activeLayerIndex == -1
+            ? "LAYERS · \(slotData.layerPlayMode.shortLabel)"
+            : "LAYERS"
+
+        return HStack(alignment: .top, spacing: 10) {
             VStack(spacing: 3) {
                 HStack(spacing: 4) {
                     layerButton(label: "ALL", index: -1)
@@ -416,9 +964,9 @@ struct ContentView: View {
                         layerButton(label: "\(idx + 1)", index: idx)
                     }
                 }
-                Text("LAYERS")
+                Text(bannerText)
                     .font(.system(size: 8, weight: .bold))
-                    .tracking(1.2)
+                    .tracking(1.1)
                     .foregroundColor(.black)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 2)
@@ -429,16 +977,35 @@ struct ContentView: View {
 
             Rectangle().fill(borderDark).frame(width: 1, height: 32)
 
-            modeToggle("Timestretch", isActive: timestretchEnabled) {
-                timestretchEnabled.toggle()
+            modeToggle("One-Shot", isActive: layer.oneShotEnabled) {
+                let next = !audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].oneShotEnabled
+                audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].oneShotEnabled = next
+                if next {
+                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].loopEnabled = false
+                    audio.stopChannel(chIdx)
+                }
+                audio.scheduleAutosave()
             }
 
-            modeToggle("One-Shot", isActive: oneShotEnabled) {
-                oneShotEnabled.toggle()
-            }
-
-            modeToggle("PRE EQ", isActive: audio.centerViewMode == .preEQ) {
+            Button(action: {
                 audio.centerViewMode = (audio.centerViewMode == .preEQ) ? .waveform : .preEQ
+            }) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(layer.isEnabled && layer.eqEnabled ? Color.green : Color.gray.opacity(0.45))
+                        .frame(width: 6, height: 6)
+                    Text("PRE EQ")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                .foregroundColor(audio.centerViewMode == .preEQ ? amber : .gray)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background(audio.centerViewMode == .preEQ ? Color(red: 0.22, green: 0.16, blue: 0.09) : cardDark)
+                .cornerRadius(6)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(audio.centerViewMode == .preEQ ? amber : borderDark, lineWidth: 1)
+                )
             }
 
             Spacer()
@@ -457,21 +1024,46 @@ struct ContentView: View {
     }
 
     private func layerButton(label: String, index: Int) -> some View {
-        let isActive = audio.channels[chIdx].activeLayerIndex == index
+        let slotData = audio.channels[chIdx].slots[sIdx]
+        let isActive = slotData.activeLayerIndex == index
+        let isEditing = (slotData.activeLayerIndex == -1) && (slotData.editLayerIndex == index)
+        let isFlashing = (index >= 0) && (audio.activeLayerFlash[chIdx]?.contains(index) ?? false)
+        let isLoaded = (index >= 0) && (slotData.layers[index].renderedBuffer != nil)
+        let isLayerOn = (index >= 0) && slotData.layers[index].isEnabled
+        let isLastHit = (index >= 0) && (slotData.lastTriggeredLayer == index)
+
         return Button(action: {
-            audio.channels[chIdx].activeLayerIndex = index
-            audio.updateEQNode(for: chIdx)
+            audio.selectLayerButton(index, for: chIdx, slot: activeSlot)
         }) {
-            Text(label)
-                .font(.system(size: 11, weight: .bold))
-                .foregroundColor(isActive ? amber : .gray)
-                .frame(maxWidth: .infinity, minHeight: 28)
-                .background(isActive ? Color(red: 0.22, green: 0.16, blue: 0.09) : cardDark)
-                .cornerRadius(5)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .stroke(isActive ? amber : borderDark, lineWidth: 1)
-                )
+            ZStack(alignment: .topTrailing) {
+                Text(label)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(
+                        isFlashing ? .black
+                        : (isActive ? amber : (index == -1 || (isLoaded && isLayerOn) ? .white.opacity(0.85) : .gray.opacity(0.45)))
+                    )
+                    .frame(maxWidth: .infinity, minHeight: 28)
+                    .background(
+                        isFlashing
+                        ? Color.cyan
+                        : (isActive ? Color(red: 0.22, green: 0.16, blue: 0.09) : cardDark)
+                    )
+                    .cornerRadius(5)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5)
+                            .stroke(
+                                isFlashing ? Color.cyan : (isActive ? amber : (isEditing ? amber.opacity(0.65) : (isLastHit ? Color.cyan.opacity(0.65) : borderDark))),
+                                lineWidth: (isActive || isFlashing) ? 1.2 : 1
+                            )
+                    )
+
+                if index >= 0 && isLoaded && !isFlashing {
+                    Circle()
+                        .fill(!isLayerOn ? Color.gray.opacity(0.55) : (isLastHit ? Color.cyan : amber.opacity(0.85)))
+                        .frame(width: 4, height: 4)
+                        .padding(3)
+                }
+            }
         }
     }
 
@@ -495,12 +1087,20 @@ struct ContentView: View {
 
     private var envelopeCard: some View {
         let attackBinding = Binding<Double>(
-            get: { audio.channels[chIdx].layers[activeLayerIdx].attackMs },
-            set: { audio.channels[chIdx].layers[activeLayerIdx].attackMs = $0 }
+            get: { audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].attackMs },
+            set: {
+                audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].attackMs = $0
+                audio.rebuildLayerBuffer(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                audio.scheduleAutosave()
+            }
         )
         let releaseBinding = Binding<Double>(
-            get: { audio.channels[chIdx].layers[activeLayerIdx].releaseMs },
-            set: { audio.channels[chIdx].layers[activeLayerIdx].releaseMs = $0 }
+            get: { audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].releaseMs },
+            set: {
+                audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].releaseMs = $0
+                audio.rebuildLayerBuffer(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                audio.scheduleAutosave()
+            }
         )
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -508,7 +1108,7 @@ struct ContentView: View {
                 Text("ENVELOPE")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.white)
-                Text("// AR")
+                Text("// AR · L\(editLayerIdx + 1)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.gray)
                 Spacer()
@@ -547,7 +1147,7 @@ struct ContentView: View {
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(amber)
                 }
-                Slider(value: releaseBinding, in: 5...2000)
+                Slider(value: releaseBinding, in: 2...2000)
                     .accentColor(amber)
             }
 
@@ -560,13 +1160,22 @@ struct ContentView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderDark, lineWidth: 1))
     }
 
-    // MARK: - Sample Card
+    // MARK: - Sample Card (Pure Varispeed with Explicit Bypass Switch)
 
     private var sampleCard: some View {
-        let layer = audio.channels[chIdx].layers[activeLayerIdx]
+        let layer = audio.channels[chIdx].slots[sIdx].layers[editLayerIdx]
+        let pitchOn = layer.isEnabled && layer.pitchEnabled
+        let speedRatio = pow(2.0, Double(layer.pitchSemitones) / 12.0)
         let pitchBinding = Binding<Double>(
-            get: { Double(audio.channels[chIdx].layers[activeLayerIdx].pitchSemitones) },
-            set: { audio.channels[chIdx].layers[activeLayerIdx].pitchSemitones = Float($0) }
+            get: { Double(audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchSemitones) },
+            set: { newVal in
+                audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchSemitones = Float(newVal)
+                if abs(newVal) >= 0.01 && !audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchEnabled {
+                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchEnabled = true
+                }
+                audio.updatePitchNode(for: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                audio.scheduleAutosave()
+            }
         )
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -574,18 +1183,41 @@ struct ContentView: View {
                 Text("SAMPLE")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.white)
-                Text("// RESMP")
+                Text("// RESMP · L\(editLayerIdx + 1)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.gray)
                 Spacer()
+                Button(action: {
+                    audio.setPitchEnabled(!layer.pitchEnabled, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                }) {
+                    Text(layer.pitchEnabled ? "PITCH ON" : "PITCH BYP")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(pitchOn ? .green : .gray)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(pitchOn ? Color.green.opacity(0.16) : cardDark)
+                        .cornerRadius(4)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(pitchOn ? Color.green.opacity(0.7) : borderDark, lineWidth: 1)
+                        )
+                }
             }
 
             HStack(spacing: 8) {
                 modeToggle("Loop", isActive: layer.loopEnabled) {
-                    audio.channels[chIdx].layers[activeLayerIdx].loopEnabled.toggle()
+                    let next = !audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].loopEnabled
+                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].loopEnabled = next
+                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].oneShotEnabled = !next
+                    if !next {
+                        audio.stopChannel(chIdx)
+                    }
+                    audio.scheduleAutosave()
                 }
                 modeToggle("Reverse", isActive: layer.reverseEnabled) {
-                    audio.channels[chIdx].layers[activeLayerIdx].reverseEnabled.toggle()
+                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].reverseEnabled.toggle()
+                    audio.rebuildLayerBuffer(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    audio.scheduleAutosave()
                 }
                 Spacer()
             }
@@ -596,28 +1228,38 @@ struct ContentView: View {
                         .font(.system(size: 10, weight: .bold))
                         .foregroundColor(.gray)
                     Spacer()
-                    Text(String(format: "%+.1f st", layer.pitchSemitones))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(amber)
+                    Text(
+                        pitchOn
+                        ? String(format: "%+.1f st  (%.2f×)", layer.pitchSemitones, speedRatio)
+                        : "BYPASSED"
+                    )
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(pitchOn ? amber : .gray)
                 }
 
                 if layer.steppedPitch {
                     Slider(value: pitchBinding, in: -12...12, step: 1)
-                        .accentColor(amber)
+                        .accentColor(pitchOn ? amber : .gray)
                 } else {
                     Slider(value: pitchBinding, in: -12...12)
-                        .accentColor(amber)
+                        .accentColor(pitchOn ? amber : .gray)
                 }
             }
 
             HStack(spacing: 8) {
                 modeToggle("Stepped", isActive: layer.steppedPitch) {
-                    audio.channels[chIdx].layers[activeLayerIdx].steppedPitch.toggle()
-                }
-                modeToggle("Preserve", isActive: layer.preserveTime) {
-                    audio.channels[chIdx].layers[activeLayerIdx].preserveTime.toggle()
+                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].steppedPitch.toggle()
+                    if audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].steppedPitch {
+                        audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchSemitones =
+                            round(audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchSemitones)
+                        audio.updatePitchNode(for: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    }
+                    audio.scheduleAutosave()
                 }
                 Spacer()
+                Text("VARISPEED")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.gray.opacity(0.75))
             }
         }
         .padding(14)
@@ -627,12 +1269,28 @@ struct ContentView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderDark, lineWidth: 1))
     }
 
-    // MARK: - Right Channel Strip
+    // MARK: - Right Channel Strip (CH SUM // L1-4)
 
     private var rightChannelStrip: some View {
-        let isTriggered = audio.activePads.contains(chIdx)
+        let volBinding = Binding<Double>(
+            get: { Double(audio.channels[chIdx].volume) },
+            set: {
+                audio.channels[chIdx].volume = Float($0)
+                audio.applyMixStates()
+                audio.scheduleAutosave()
+            }
+        )
+        let panBinding = Binding<Double>(
+            get: { Double(audio.channels[chIdx].pan) },
+            set: {
+                audio.channels[chIdx].pan = Float($0)
+                audio.applyMixStates()
+                audio.scheduleAutosave()
+            }
+        )
+        let litSteps = Int(round(audio.meterLevel * 24.0))
 
-        return VStack(spacing: 10) {
+        return VStack(spacing: 8) {
             VStack(spacing: 6) {
                 Text("ENGINE")
                     .font(.system(size: 10, weight: .bold))
@@ -650,31 +1308,37 @@ struct ContentView: View {
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
 
-            // Vertical Meter + Fader
+            Text("CH SUM // L1-4")
+                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .foregroundColor(.gray)
+
             HStack(spacing: 12) {
-                // Static/reactive LED meter preview (live tap coming in Block 4)
                 VStack(spacing: 3) {
                     ForEach((0..<24).reversed(), id: \.self) { step in
-                        let litThreshold = isTriggered ? 20 : Int(channelVolume * 14)
-                        let color: Color = step > 19 ? .red : (step > 15 ? .cyan : amber)
+                        let color: Color = step > 20 ? .red : (step > 16 ? .cyan : amber)
                         RoundedRectangle(cornerRadius: 1)
-                            .fill(step <= litThreshold ? color : Color.white.opacity(0.08))
+                            .fill(step < litSteps ? color : Color.white.opacity(0.08))
                             .frame(width: 8, height: 6)
                     }
                 }
 
-                VerticalFaderView(value: $channelVolume, amber: amber)
+                VerticalFaderView(value: volBinding, amber: amber)
                     .frame(width: 34)
             }
             .frame(maxHeight: .infinity)
-            .padding(.vertical, 6)
+            .padding(.vertical, 4)
 
-            // PAN Control
             VStack(spacing: 4) {
-                Text("PAN [L / R]")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(.gray)
-                Slider(value: $channelPan, in: -1...1)
+                HStack {
+                    Text("PAN")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.gray)
+                    Spacer()
+                    Text(String(format: "%.0f", panBinding.wrappedValue * 100))
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(amber)
+                }
+                Slider(value: panBinding, in: -1...1)
                     .accentColor(amber)
             }
             .padding(.horizontal, 6)
@@ -686,107 +1350,765 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Waveform Display with Trim Handles & WAV Import
+// MARK: - Audition & Move Overlay (Cross-Bank Swap / Replace / + Loader)
+
+private struct AuditionManagerOverlay: View {
+    @ObservedObject var audio: AudioEngine
+    let amber: Color
+    let panelDark: Color
+    let cardDark: Color
+    let borderDark: Color
+    let onRequestImport: (ImportTarget) -> Void
+    let onClose: () -> Void
+
+    @State private var moveSource: AuditionSlotRef? = nil
+    @State private var pendingConflict: MoveConflict? = nil
+    @State private var showConflictAlert: Bool = false
+
+    private var rowIndices: Range<Int> {
+        let start = audio.selectedBank * 8
+        return start..<min(start + 8, audio.channels.count)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.76)
+                .ignoresSafeArea()
+
+            VStack(spacing: 10) {
+                // Top Header Banner
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let src = moveSource {
+                            Text("MOVING: \(audio.shortRefLabel(src))")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundColor(amber)
+                            Text("Tap any empty (+) slot to move, or any occupied slot (switch BANK 1 / 2 freely) to Swap or Replace.")
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.85))
+                        } else {
+                            Text("AUDITION & MOVE")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                            Text("Tap any A, B, or C card to audition instantly. Tap MOVE to relocate, swap, or replace across both banks. Tap + to add a sample.")
+                                .font(.system(size: 11))
+                                .foregroundColor(.gray)
+                        }
+                    }
+
+                    Spacer()
+
+                    if moveSource != nil {
+                        Button("Cancel Move") {
+                            moveSource = nil
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.red.opacity(0.35))
+                        .cornerRadius(6)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.red.opacity(0.75), lineWidth: 1))
+                    }
+
+                    Button("Done") {
+                        moveSource = nil
+                        onClose()
+                    }
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 7)
+                    .background(amber)
+                    .cornerRadius(6)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(moveSource != nil ? Color(red: 0.22, green: 0.16, blue: 0.08) : panelDark)
+                .cornerRadius(10)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(moveSource != nil ? amber : borderDark, lineWidth: moveSource != nil ? 1.5 : 1)
+                )
+
+                // Column Headers aligned directly over [MAIN/Banks | A | B | C]
+                HStack(spacing: 10) {
+                    // Bank 1 / Bank 2 switcher above the 8 MAIN lane rows
+                    HStack(spacing: 4) {
+                        bankToggle("BANK 1", bank: 0)
+                        bankToggle("BANK 2", bank: 1)
+                    }
+                    .frame(width: 196)
+
+                    ForEach(AuditionSlot.stashColumns) { col in
+                        Text(col.columnTitle)
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(amber)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+
+                // 8 Aligned Rows (MAIN lane + AUDITION A + AUDITION B + AUDITION C)
+                VStack(spacing: 6) {
+                    ForEach(rowIndices, id: \.self) { chIdx in
+                        HStack(spacing: 10) {
+                            mainLaneCell(chIdx: chIdx)
+                                .frame(width: 196)
+
+                            ForEach(AuditionSlot.stashColumns) { slot in
+                                auditionCard(chIdx: chIdx, slot: slot)
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .frame(maxHeight: .infinity)
+                    }
+                }
+                .frame(maxHeight: .infinity)
+
+                // Footer strip (Solo / Mute for selected channel)
+                HStack(spacing: 10) {
+                    let ch = audio.channels[min(max(audio.selectedChannelId, 0), max(0, audio.channels.count - 1))]
+                    HStack(spacing: 4) {
+                        Button(action: {
+                            audio.channels[ch.id].isSoloed.toggle()
+                            audio.applyMixStates()
+                            audio.scheduleAutosave()
+                        }) {
+                            Text("SOLO")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(ch.isSoloed ? .black : .white.opacity(0.85))
+                                .frame(maxWidth: .infinity, minHeight: 30)
+                                .background(ch.isSoloed ? amber : panelDark)
+                                .cornerRadius(6)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(ch.isSoloed ? amber : borderDark, lineWidth: 1))
+                        }
+
+                        Button(action: {
+                            audio.channels[ch.id].isMuted.toggle()
+                            audio.applyMixStates()
+                            audio.scheduleAutosave()
+                        }) {
+                            Text("MUTE")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(ch.isMuted ? .white : .white.opacity(0.85))
+                                .frame(maxWidth: .infinity, minHeight: 30)
+                                .background(ch.isMuted ? Color.red.opacity(0.75) : panelDark)
+                                .cornerRadius(6)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(ch.isMuted ? Color.red : borderDark, lineWidth: 1))
+                        }
+                    }
+                    .frame(width: 196)
+
+                    Spacer()
+
+                    if let msg = audio.statusMessage {
+                        Text(msg)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(.green)
+                    } else if let err = audio.lastError {
+                        Text(err)
+                            .font(.system(size: 10))
+                            .foregroundColor(.red)
+                    }
+                }
+            }
+            .padding(14)
+        }
+        .alert(
+            "Slot Already Occupied",
+            isPresented: $showConflictAlert,
+            presenting: pendingConflict
+        ) { conflict in
+            Button("Swap") {
+                audio.swapSlots(conflict.source, conflict.destination)
+                moveSource = nil
+                pendingConflict = nil
+            }
+            Button("Replace (Delete Old)", role: .destructive) {
+                audio.replaceSlot(from: conflict.source, to: conflict.destination)
+                moveSource = nil
+                pendingConflict = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingConflict = nil
+            }
+        } message: { conflict in
+            let srcName = audio.channels[conflict.source.channelIndex].slots[conflict.source.slot.rawValue].primarySampleName
+            let dstName = audio.channels[conflict.destination.channelIndex].slots[conflict.destination.slot.rawValue].primarySampleName
+            Text("Move '\(srcName)' from \(audio.shortRefLabel(conflict.source)) into \(audio.shortRefLabel(conflict.destination)) (currently '\(dstName)')?")
+        }
+    }
+
+    private func bankToggle(_ title: String, bank: Int) -> some View {
+        let isSelected = audio.selectedBank == bank
+        return Button(action: {
+            audio.selectedBank = bank
+            audio.scheduleAutosave()
+        }) {
+            Text(title)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(isSelected ? amber : .gray)
+                .frame(maxWidth: .infinity, minHeight: 28)
+                .background(isSelected ? Color(red: 0.20, green: 0.15, blue: 0.09) : panelDark)
+                .cornerRadius(6)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isSelected ? amber : borderDark, lineWidth: 1)
+                )
+        }
+    }
+
+    private func mainLaneCell(chIdx: Int) -> some View {
+        let ch = audio.channels[chIdx]
+        let ref = AuditionSlotRef(channelIndex: chIdx, slot: .main)
+        let mainSlot = ch.slots[AuditionSlot.main.rawValue]
+        let isSource = moveSource == ref
+        let isMoving = moveSource != nil
+        let isFlashing = audio.auditionFlash == ref
+        let isSelected = audio.selectedChannelId == chIdx
+
+        return HStack(spacing: 4) {
+            Button(action: {
+                handleSlotTap(ref, isOccupied: mainSlot.hasAudio)
+            }) {
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(ch.name)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(mainSlot.hasAudio ? .white : .gray)
+                            .lineLimit(1)
+                        Text(mainSlot.hasAudio ? "CH \(chIdx + 1) · MAIN" : "CH \(chIdx + 1) · EMPTY")
+                            .font(.system(size: 8, design: .monospaced))
+                            .foregroundColor(isMoving && !isSource ? amber : .gray)
+                    }
+                    Spacer(minLength: 2)
+                    if mainSlot.hasAudio {
+                        MiniWaveformView(
+                            bins: mainSlot.primaryWaveformBins,
+                            color: Color(hex: ch.colorHex),
+                            binStep: 3
+                        )
+                        .frame(width: 44, height: 22)
+                    } else {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.gray.opacity(0.7))
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(
+                    isSource ? amber.opacity(0.28)
+                    : (isFlashing ? amber.opacity(0.32) : (isSelected ? Color(red: 0.16, green: 0.14, blue: 0.11) : panelDark))
+                )
+                .cornerRadius(6)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(
+                            isSource ? amber : (isMoving ? amber.opacity(0.55) : (isSelected ? Color(hex: ch.colorHex) : borderDark)),
+                            style: StrokeStyle(lineWidth: isSource ? 2 : 1, dash: (isMoving && !isSource) ? [4, 3] : [])
+                        )
+                )
+            }
+
+            if mainSlot.hasAudio && !isMoving {
+                Button(action: {
+                    moveSource = ref
+                }) {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.white.opacity(0.8))
+                        .frame(width: 24)
+                        .frame(maxHeight: .infinity)
+                        .background(cardDark)
+                        .cornerRadius(5)
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(borderDark, lineWidth: 1))
+                }
+            }
+        }
+    }
+
+    private func auditionCard(chIdx: Int, slot: AuditionSlot) -> some View {
+        let ch = audio.channels[chIdx]
+        let ref = AuditionSlotRef(channelIndex: chIdx, slot: slot)
+        let data = ch.slots[slot.rawValue]
+        let isSource = moveSource == ref
+        let isMoving = moveSource != nil
+        let isFlashing = audio.auditionFlash == ref
+        let waveColor = Color(hex: ch.colorHex)
+
+        if !data.hasAudio {
+            // Empty slot with + button (or immediate drop target in Move mode)
+            return AnyView(
+                Button(action: {
+                    handleSlotTap(ref, isOccupied: false)
+                }) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(isMoving ? amber.opacity(0.08) : panelDark.opacity(0.75))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(
+                                        isMoving ? amber.opacity(0.85) : Color.white.opacity(0.18),
+                                        style: StrokeStyle(lineWidth: isMoving ? 1.5 : 1, dash: [5, 4])
+                                    )
+                            )
+
+                        HStack(spacing: 6) {
+                            Image(systemName: isMoving ? "arrow.down.to.line" : "plus.circle")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundColor(isMoving ? amber : .gray)
+                            if isMoving {
+                                Text("MOVE HERE")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(amber)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            )
+        }
+
+        // Occupied audition card with waveform, slot badge, and MOVE button
+        return AnyView(
+            ZStack(alignment: .bottomLeading) {
+                Button(action: {
+                    handleSlotTap(ref, isOccupied: true)
+                }) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(
+                                isSource ? amber.opacity(0.22)
+                                : (isFlashing ? amber.opacity(0.25) : panelDark)
+                            )
+
+                        MiniWaveformView(bins: data.primaryWaveformBins, color: waveColor, binStep: 2)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .opacity(isSource ? 0.55 : 0.92)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(
+                                isSource ? amber : (isMoving ? amber.opacity(0.55) : borderDark),
+                                style: StrokeStyle(lineWidth: isSource ? 2 : 1, dash: (isMoving && !isSource) ? [4, 3] : [])
+                            )
+                    )
+                }
+
+                // Slot letter badge (bottom-left)
+                Text(slot.label)
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(isSource ? Color.cyan : amber)
+                    .cornerRadius(3)
+                    .padding(5)
+                    .allowsHitTesting(false)
+
+                // Sample filename (top-right)
+                VStack {
+                    HStack {
+                        Spacer()
+                        Text(data.primarySampleName)
+                            .font(.system(size: 8, weight: .medium))
+                            .foregroundColor(.white.opacity(0.82))
+                            .lineLimit(1)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.black.opacity(0.55))
+                            .cornerRadius(3)
+                    }
+                    .padding(4)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+
+                // MOVE button (bottom-right) — replaces COMMIT
+                if !isMoving {
+                    HStack {
+                        Spacer()
+                        Button(action: {
+                            moveSource = ref
+                        }) {
+                            HStack(spacing: 3) {
+                                Text("MOVE")
+                                Image(systemName: "arrow.left.arrow.right")
+                                    .font(.system(size: 8))
+                            }
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(amber)
+                            .cornerRadius(4)
+                        }
+                    }
+                    .padding(5)
+                } else if isSource {
+                    HStack {
+                        Spacer()
+                        Text("SELECTED")
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.cyan)
+                            .cornerRadius(3)
+                    }
+                    .padding(5)
+                    .allowsHitTesting(false)
+                }
+            }
+        )
+    }
+
+    private func handleSlotTap(_ ref: AuditionSlotRef, isOccupied: Bool) {
+        if let src = moveSource {
+            if src == ref {
+                moveSource = nil
+            } else if !isOccupied {
+                audio.moveSlot(from: src, to: ref)
+                moveSource = nil
+            } else {
+                pendingConflict = MoveConflict(source: src, destination: ref)
+                showConflictAlert = true
+            }
+            return
+        }
+
+        // Not in Move mode
+        if isOccupied {
+            audio.selectChannel(ref.channelIndex)
+            audio.triggerChannel(ref.channelIndex, slotOverride: ref.slot)
+        } else {
+            onRequestImport(ImportTarget(channelIndex: ref.channelIndex, slot: ref.slot, layerIndex: 0))
+        }
+    }
+}
+
+// MARK: - Lightweight Cached Mini Waveform Preview
+
+struct MiniWaveformView: View {
+    let bins: [Float]
+    let color: Color
+    var binStep: Int = 2
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let h = max(1, geo.size.height)
+            let midY = h / 2.0
+
+            ZStack {
+                Rectangle()
+                    .fill(color.opacity(0.28))
+                    .frame(height: 1)
+                    .position(x: w / 2, y: midY)
+
+                Path { path in
+                    guard !bins.isEmpty else { return }
+                    let sampled = stride(from: 0, to: bins.count, by: max(1, binStep)).map { bins[$0] }
+                    let stepX = w / CGFloat(max(1, sampled.count - 1))
+                    for (i, amp) in sampled.enumerated() {
+                        let x = CGFloat(i) * stepX
+                        let barH = max(1.5, CGFloat(amp) * (h * 0.45))
+                        path.move(to: CGPoint(x: x, y: midY - barH))
+                        path.addLine(to: CGPoint(x: x, y: midY + barH))
+                    }
+                }
+                .stroke(color, lineWidth: 1.5)
+            }
+        }
+    }
+}
+
+// MARK: - Save / Load Kit Sheet
+
+struct SaveKitSheet: View {
+    @ObservedObject var audio: AudioEngine
+    let amber: Color
+    @Environment(\.dismiss) private var dismiss
+    @State private var kitNameInput: String = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("SAVE & MANAGE KITS")
+                    .font(.system(size: 14, weight: .bold, design: .monospaced))
+                    .foregroundColor(amber)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(amber)
+                    .cornerRadius(6)
+            }
+
+            HStack(spacing: 10) {
+                TextField("Kit Name", text: $kitNameInput)
+                    .textFieldStyle(.plain)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color(red: 0.14, green: 0.15, blue: 0.18))
+                    .foregroundColor(.white)
+                    .cornerRadius(6)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.15), lineWidth: 1))
+
+                Button("Save Kit") {
+                    audio.saveKit(named: kitNameInput)
+                }
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(.black)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(amber)
+                .cornerRadius(6)
+                .disabled(kitNameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            Text("Saves all 16 channels across MAIN / A / B / C slots, layers, and exact bypass states. Imported WAVs are copied into Drumba's sandbox automatically.")
+                .font(.system(size: 11))
+                .foregroundColor(.gray)
+
+            Divider().background(Color.white.opacity(0.15))
+
+            Text("SAVED KITS (\(audio.savedKitNames.count))")
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundColor(.gray)
+
+            if audio.savedKitNames.isEmpty {
+                Text("No saved kits yet. Your active session still autosaves automatically.")
+                    .font(.system(size: 12))
+                    .foregroundColor(.gray.opacity(0.8))
+                    .padding(.vertical, 12)
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(audio.savedKitNames, id: \.self) { name in
+                            HStack {
+                                Text(name)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(audio.currentKitName == name ? amber : .white)
+                                Spacer()
+                                Button("Load") {
+                                    audio.loadKit(named: name)
+                                    kitNameInput = name
+                                    dismiss()
+                                }
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(Color(red: 0.20, green: 0.22, blue: 0.26))
+                                .cornerRadius(5)
+
+                                Button(role: .destructive) {
+                                    audio.deleteKit(named: name)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.red.opacity(0.85))
+                                        .padding(6)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Color(red: 0.13, green: 0.14, blue: 0.16))
+                            .cornerRadius(7)
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            HStack {
+                Button(role: .destructive) {
+                    audio.resetToInitKit()
+                    kitNameInput = audio.currentKitName
+                } label: {
+                    Text("Reset to Default Init Kit")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.red.opacity(0.9))
+                }
+                Spacer()
+                Button("Save Session Now") {
+                    audio.saveSessionNow()
+                }
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(.cyan)
+            }
+        }
+        .padding(20)
+        .background(Color(red: 0.08, green: 0.09, blue: 0.11))
+        .preferredColorScheme(.dark)
+        .onAppear {
+            kitNameInput = audio.currentKitName
+        }
+    }
+}
+
+// MARK: - Waveform Display with Trim Handles & AR Curve
 
 struct WaveformDisplayView: View {
     @ObservedObject var audio: AudioEngine
     let channelIndex: Int
+    let slot: AuditionSlot
     let layerIndex: Int
     let amber: Color
-    let onLoadSampleTap: () -> Void
 
     var body: some View {
-        let layer = audio.channels[channelIndex].layers[layerIndex]
-        let bins = downsampleWaveform(layer.buffer, binCount: 90)
+        let sIdx = slot.rawValue
+        let layer = audio.channels[channelIndex].slots[sIdx].layers[layerIndex]
+        let bins = layer.waveformBins
+        let totalMs = layer.rawBuffer.map { Double($0.frameLength) / 44100.0 * 1000.0 } ?? 250.0
 
-        VStack(spacing: 6) {
-            HStack {
-                Text("CH \(channelIndex + 1): \(audio.channels[channelIndex].name)")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(amber)
-                Spacer()
-                Text(layer.sampleName)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.white.opacity(0.85))
-                    .lineLimit(1)
-                Spacer()
-                Button(action: onLoadSampleTap) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 10))
-                        Text("Load WAV")
-                            .font(.system(size: 10, weight: .bold))
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color(red: 0.18, green: 0.19, blue: 0.22))
-                    .cornerRadius(5)
-                }
-            }
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let h = max(1, geo.size.height)
+            let midY = h / 2.0
+            let startX = CGFloat(layer.trimStart) * w
+            let endX = CGFloat(layer.trimEnd) * w
+            let startBin = min(max(Int(layer.trimStart * Double(bins.count)), 0), max(0, bins.count - 1))
+            let endBin = min(max(Int(layer.trimEnd * Double(bins.count)), startBin), max(0, bins.count - 1))
 
-            GeometryReader { geo in
-                let w = max(1, geo.size.width)
-                let h = max(1, geo.size.height)
-                let midY = h / 2.0
-                let startX = CGFloat(layer.trimStart) * w
-                let endX = CGFloat(layer.trimEnd) * w
+            ZStack(alignment: .topLeading) {
+                Color.black.opacity(0.55).cornerRadius(6)
 
-                ZStack(alignment: .topLeading) {
-                    Color.black.opacity(0.55).cornerRadius(6)
+                Rectangle()
+                    .fill(amber.opacity(0.22))
+                    .frame(height: 1)
+                    .position(x: w / 2, y: midY)
 
-                    // Center line
-                    Rectangle()
-                        .fill(amber.opacity(0.25))
-                        .frame(height: 1)
+                if bins.isEmpty {
+                    Text("[\(slot.label)] Layer \(layerIndex + 1) empty (BYPASSED) — tap Options → Load WAV")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.gray.opacity(0.75))
                         .position(x: w / 2, y: midY)
-
-                    // Waveform path
+                } else {
                     Path { path in
-                        if !bins.isEmpty {
-                            let stepX = w / CGFloat(max(1, bins.count - 1))
-                            for (i, amp) in bins.enumerated() {
-                                let x = CGFloat(i) * stepX
-                                let barH = max(2, amp * (h * 0.44))
-                                path.move(to: CGPoint(x: x, y: midY - barH))
-                                path.addLine(to: CGPoint(x: x, y: midY + barH))
+                        let stepX = w / CGFloat(max(1, bins.count - 1))
+                        for i in 0..<bins.count {
+                            let srcI: Int
+                            if layer.reverseEnabled && i >= startBin && i <= endBin {
+                                srcI = startBin + (endBin - i)
+                            } else {
+                                srcI = i
                             }
+                            let x = CGFloat(i) * stepX
+                            let barH = max(2, CGFloat(bins[srcI]) * (h * 0.43))
+                            path.move(to: CGPoint(x: x, y: midY - barH))
+                            path.addLine(to: CGPoint(x: x, y: midY + barH))
                         }
                     }
-                    .stroke(amber, lineWidth: 2)
+                    .stroke(layer.isEnabled ? amber.opacity(0.88) : Color.gray.opacity(0.45), lineWidth: 2)
 
-                    // Dim trimmed-out areas
+                    arCurvePath(
+                        startX: startX,
+                        endX: endX,
+                        height: h,
+                        totalMs: max(1.0, totalMs * (layer.trimEnd - layer.trimStart)),
+                        attackMs: layer.attackMs,
+                        releaseMs: layer.releaseMs
+                    )
+                    .stroke(Color.white.opacity(layer.isEnabled ? 0.85 : 0.35), lineWidth: 2)
+
                     Rectangle()
-                        .fill(Color.black.opacity(0.6))
+                        .fill(Color.black.opacity(0.62))
                         .frame(width: max(0, startX), height: h)
                     Rectangle()
-                        .fill(Color.black.opacity(0.6))
+                        .fill(Color.black.opacity(0.62))
                         .frame(width: max(0, w - endX), height: h)
                         .offset(x: endX)
 
-                    // START handle
+                    let revTag = layer.reverseEnabled ? "  [REV]" : ""
+                    let offTag = layer.isEnabled ? "" : "  [OFF]"
+                    Text("\(layer.sampleName)\(revTag)\(offTag)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(layer.isEnabled ? 0.85 : 0.55))
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.45))
+                        .cornerRadius(4)
+                        .position(x: w / 2, y: 14)
+
                     trimMarker(label: "START", color: Color(red: 0.88, green: 0.30, blue: 0.22), isTop: true, height: h)
                         .position(x: min(max(startX, 24), w - 24), y: h / 2)
                         .gesture(
                             DragGesture(minimumDistance: 0).onChanged { value in
-                                let pct = min(max(Double(value.location.x / w), 0.0), layer.trimEnd - 0.05)
-                                audio.channels[channelIndex].layers[layerIndex].trimStart = pct
+                                let pct = min(max(Double(value.location.x / w), 0.0), layer.trimEnd - 0.03)
+                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart = pct
+                                audio.rebuildLayerBuffer(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+                                audio.scheduleAutosave()
                             }
                         )
 
-                    // END handle
                     trimMarker(label: "END", color: Color(red: 0.88, green: 0.30, blue: 0.22), isTop: false, height: h)
                         .position(x: min(max(endX, 24), w - 24), y: h / 2)
                         .gesture(
                             DragGesture(minimumDistance: 0).onChanged { value in
-                                let pct = max(min(Double(value.location.x / w), 1.0), layer.trimStart + 0.05)
-                                audio.channels[channelIndex].layers[layerIndex].trimEnd = pct
+                                let pct = max(min(Double(value.location.x / w), 1.0), layer.trimStart + 0.03)
+                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd = pct
+                                audio.rebuildLayerBuffer(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+                                audio.scheduleAutosave()
                             }
                         )
+
+                    Text("A: \(Int(layer.attackMs))ms  ·  R: \(Int(layer.releaseMs))ms")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.9))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.6))
+                        .cornerRadius(4)
+                        .position(x: min(max(startX + 75, 76), w - 76), y: h - 14)
                 }
-                .clipped()
             }
+            .clipped()
         }
+    }
+
+    private func arCurvePath(
+        startX: CGFloat,
+        endX: CGFloat,
+        height: CGFloat,
+        totalMs: Double,
+        attackMs: Double,
+        releaseMs: Double
+    ) -> Path {
+        let span = max(1, endX - startX)
+        let topY: CGFloat = 22
+        let botY: CGFloat = height - 10
+
+        var atkW = CGFloat(min(1.0, max(0.01, attackMs / totalMs))) * span
+        var relW = CGFloat(min(1.0, max(0.01, releaseMs / totalMs))) * span
+        if atkW + relW > span {
+            let scale = span / (atkW + relW)
+            atkW *= scale
+            relW *= scale
+        }
+
+        let peakX = startX + atkW
+        let relStartX = endX - relW
+
+        var path = Path()
+        path.move(to: CGPoint(x: startX, y: botY))
+        path.addLine(to: CGPoint(x: peakX, y: topY))
+        if relStartX > peakX {
+            path.addLine(to: CGPoint(x: relStartX, y: topY))
+        }
+        path.addQuadCurve(
+            to: CGPoint(x: endX, y: botY),
+            control: CGPoint(x: relStartX + (endX - relStartX) * 0.28, y: botY - 8)
+        )
+        return path
     }
 
     private func trimMarker(label: String, color: Color, isTop: Bool, height: CGFloat) -> some View {
@@ -802,38 +2124,172 @@ struct WaveformDisplayView: View {
                 .offset(y: isTop ? -(height / 2) + 10 : (height / 2) - 10)
         }
     }
+}
 
-    private func downsampleWaveform(_ buffer: AVAudioPCMBuffer?, binCount: Int) -> [CGFloat] {
-        guard let buffer = buffer,
-              let data = buffer.floatChannelData?[0],
-              buffer.frameLength > 0 else { return [] }
+// MARK: - Velocity Zones Sheet
 
-        let total = Int(buffer.frameLength)
-        let samplesPerBin = max(1, total / binCount)
-        var result: [CGFloat] = []
-        result.reserveCapacity(binCount)
+struct VelocityZonesSheet: View {
+    @ObservedObject var audio: AudioEngine
+    let channelIndex: Int
+    let slot: AuditionSlot
+    let amber: Color
+    @Environment(\.dismiss) private var dismiss
 
-        for i in 0..<binCount {
-            let start = i * samplesPerBin
-            let end = min(total, start + samplesPerBin)
-            var peak: Float = 0.0
-            if start < end {
-                for s in start..<end {
-                    let v = abs(data[s])
-                    if v > peak { peak = v }
+    var body: some View {
+        let sIdx = slot.rawValue
+        let ch = audio.channels[channelIndex]
+        let slotData = ch.slots[sIdx]
+
+        let autoSplitBinding = Binding<Bool>(
+            get: { audio.channels[channelIndex].slots[sIdx].autoSplitVelocity },
+            set: {
+                audio.channels[channelIndex].slots[sIdx].autoSplitVelocity = $0
+                audio.scheduleAutosave()
+            }
+        )
+        let velVolBinding = Binding<Bool>(
+            get: { audio.channels[channelIndex].slots[sIdx].velocityToVolume },
+            set: {
+                audio.channels[channelIndex].slots[sIdx].velocityToVolume = $0
+                audio.scheduleAutosave()
+            }
+        )
+        let testVelBinding = Binding<Double>(
+            get: { Double(audio.channels[channelIndex].slots[sIdx].testVelocity) },
+            set: {
+                audio.channels[channelIndex].slots[sIdx].testVelocity = Int(round($0))
+                audio.scheduleAutosave()
+            }
+        )
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("VELOCITY ZONES · CH \(channelIndex + 1) \(ch.name) [\(slot.label)]")
+                    .font(.system(size: 14, weight: .bold, design: .monospaced))
+                    .foregroundColor(amber)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(amber)
+                    .cornerRadius(6)
+            }
+
+            HStack(spacing: 20) {
+                Toggle("Auto-Split Loaded Layers", isOn: autoSplitBinding)
+                    .toggleStyle(SwitchToggleStyle(tint: amber))
+                Toggle("Velocity → Volume", isOn: velVolBinding)
+                    .toggleStyle(SwitchToggleStyle(tint: amber))
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(.white)
+
+            Divider().background(Color.white.opacity(0.15))
+
+            VStack(spacing: 10) {
+                ForEach(0..<AudioEngine.layerCount, id: \.self) { lIdx in
+                    let layer = slotData.layers[lIdx]
+                    let isActive = layer.isEnabled && layer.renderedBuffer != nil
+                    let isFlashing = audio.activeLayerFlash[channelIndex]?.contains(lIdx) ?? false
+
+                    let minBinding = Binding<Int>(
+                        get: { audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMin },
+                        set: { newVal in
+                            let currentMax = audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMax
+                            audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMin = min(max(1, newVal), currentMax)
+                            audio.scheduleAutosave()
+                        }
+                    )
+                    let maxBinding = Binding<Int>(
+                        get: { audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMax },
+                        set: { newVal in
+                            let currentMin = audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMin
+                            audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMax = max(min(127, newVal), currentMin)
+                            audio.scheduleAutosave()
+                        }
+                    )
+
+                    HStack(spacing: 12) {
+                        Text("L\(lIdx + 1)")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(isFlashing ? .black : (isActive ? amber : .gray))
+                            .frame(width: 34, height: 28)
+                            .background(isFlashing ? Color.cyan : Color.black.opacity(0.45))
+                            .cornerRadius(5)
+
+                        Text(layer.sampleName)
+                            .font(.system(size: 12))
+                            .foregroundColor(isActive ? .white : .gray)
+                            .lineLimit(1)
+                            .frame(width: 150, alignment: .leading)
+
+                        Spacer()
+
+                        if slotData.autoSplitVelocity {
+                            Text("Auto")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.cyan)
+                        } else {
+                            Stepper("Min \(layer.velocityMin)", value: minBinding, in: 1...127)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.white)
+                                .fixedSize()
+                            Stepper("Max \(layer.velocityMax)", value: maxBinding, in: 1...127)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.white)
+                                .fixedSize()
+                        }
+                    }
+                    .padding(8)
+                    .background(Color(red: 0.13, green: 0.14, blue: 0.16))
+                    .cornerRadius(7)
+                    .opacity(isActive ? 1.0 : 0.5)
                 }
             }
-            result.append(CGFloat(min(1.0, peak)))
+
+            Divider().background(Color.white.opacity(0.15))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("TEST HIT VELOCITY: \(slotData.testVelocity) / 127")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(.cyan)
+                    Spacer()
+                    ForEach([32, 64, 96, 127], id: \.self) { vel in
+                        Button("Hit \(vel)") {
+                            audio.setLayerPlayMode(.velocity, for: channelIndex, slot: slot)
+                            audio.channels[channelIndex].slots[sIdx].testVelocity = vel
+                            audio.triggerChannel(channelIndex, velocity: Float(vel) / 127.0)
+                            audio.scheduleAutosave()
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(red: 0.18, green: 0.22, blue: 0.26))
+                        .cornerRadius(5)
+                    }
+                }
+                Slider(value: testVelBinding, in: 1...127, step: 1)
+                    .accentColor(.cyan)
+            }
+
+            Spacer(minLength: 0)
         }
-        return result
+        .padding(20)
+        .background(Color(red: 0.08, green: 0.09, blue: 0.11))
+        .preferredColorScheme(.dark)
     }
 }
 
-// MARK: - 3-Band PRE EQ Display (Low Shelf/Hard Cut, Peak, High Shelf)
+// MARK: - Per-Layer 3-Band PRE EQ Display with Explicit Bypass Switch
 
 struct PreEQDisplayView: View {
     @ObservedObject var audio: AudioEngine
     let channelIndex: Int
+    let slot: AuditionSlot
     let layerIndex: Int
     let amber: Color
 
@@ -843,20 +2299,54 @@ struct PreEQDisplayView: View {
     private let maxGain = 12.0
 
     var body: some View {
-        let layer = audio.channels[channelIndex].layers[layerIndex]
+        let sIdx = slot.rawValue
+        let layer = audio.channels[channelIndex].slots[sIdx].layers[layerIndex]
+        let eqActive = layer.isEnabled && layer.eqEnabled
         let lowLabel = (layer.lowShelfHardCut || layer.lowShelfGain <= -23.5)
             ? "CUT"
             : String(format: "%+.1f dB", layer.lowShelfGain)
+        let highLabel = (layer.highShelfHardCut || layer.highShelfGain <= -23.5)
+            ? "CUT"
+            : String(format: "%+.1f dB", layer.highShelfGain)
 
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Text("PRE EQ // 3-BAND")
+        let qBinding = Binding<Double>(
+            get: { Double(audio.channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ) },
+            set: {
+                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ = Float($0)
+                if !audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
+                    audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
+                }
+                audio.updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+                audio.scheduleAutosave()
+            }
+        )
+
+        VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Button(action: {
+                    audio.setEQEnabled(!layer.eqEnabled, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+                }) {
+                    Text(layer.eqEnabled ? "EQ ON" : "EQ BYP")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(eqActive ? .green : .gray)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(eqActive ? Color.green.opacity(0.16) : Color(red: 0.16, green: 0.17, blue: 0.20))
+                        .cornerRadius(4)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(eqActive ? Color.green.opacity(0.75) : Color.white.opacity(0.14), lineWidth: 1)
+                        )
+                }
+
+                Text("L\(layerIndex + 1)")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(.white)
+                    .foregroundColor(.gray)
+
                 Spacer()
-                eqBadge("LOW: \(Int(layer.lowShelfFreq)) Hz | \(lowLabel)")
-                eqBadge(String(format: "PEAK: %d Hz | %+.1f dB", Int(layer.peakFreq), layer.peakGain))
-                eqBadge(String(format: "HIGH: %d Hz | %+.1f dB", Int(layer.highShelfFreq), layer.highShelfGain))
+                eqBadge("LOW: \(Int(layer.lowShelfFreq))Hz | \(lowLabel)")
+                eqBadge(String(format: "PEAK: %dHz | %+.1fdB | Q%.1f", Int(layer.peakFreq), layer.peakGain, layer.peakQ))
+                eqBadge("HIGH: \(Int(layer.highShelfFreq))Hz | \(highLabel)")
             }
 
             GeometryReader { geo in
@@ -864,9 +2354,25 @@ struct PreEQDisplayView: View {
                 let h = max(1, geo.size.height)
 
                 ZStack {
-                    Color.black.opacity(0.6).cornerRadius(6)
+                    Color.black.opacity(0.62).cornerRadius(6)
 
-                    // Subtle grid lines
+                    HStack(alignment: .bottom, spacing: 2) {
+                        ForEach(0..<audio.spectrumBars.count, id: \.self) { i in
+                            let val = CGFloat(audio.spectrumBars[i])
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color.cyan.opacity(0.45), amber.opacity(0.65)],
+                                        startPoint: .bottom,
+                                        endPoint: .top
+                                    )
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: max(2, val * (h * 0.92)))
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                    .frame(width: w, height: h, alignment: .bottom)
+
                     Path { p in
                         let zeroY = yForGain(0.0, height: h)
                         p.move(to: CGPoint(x: 0, y: zeroY))
@@ -877,22 +2383,31 @@ struct PreEQDisplayView: View {
                             p.addLine(to: CGPoint(x: x, y: h))
                         }
                     }
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                    .stroke(Color.white.opacity(0.09), lineWidth: 1)
 
-                    // Combined EQ Curve
                     eqCurvePath(layer: layer, width: w, height: h)
-                        .stroke(amber, lineWidth: 2.5)
+                        .stroke(eqActive ? amber : Color.gray.opacity(0.55), lineWidth: 2.5)
 
-                    // Hard Cut zone label at bottom-left
-                    Text("DRAG LOW DOWN → HARD CUT")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundColor(Color.cyan.opacity(0.7))
-                        .position(x: 82, y: h - 10)
+                    HStack {
+                        Text(eqActive ? "DRAG L / H ALL THE WAY DOWN → HARD CUT" : "BYPASSED — TAP 'EQ ON' OR DRAG A NODE")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(eqActive ? Color.cyan.opacity(0.75) : Color.gray.opacity(0.85))
+                        Spacer()
+                        HStack(spacing: 4) {
+                            Text("Q")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(.gray)
+                            Slider(value: qBinding, in: 0.3...4.0)
+                                .frame(width: 90)
+                                .accentColor(eqActive ? amber : .gray)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .position(x: w / 2, y: h - 12)
 
-                    // Low Shelf / Hard Cut Node
                     eqNode(
                         label: "L",
-                        color: (layer.lowShelfHardCut || layer.lowShelfGain <= -23.5) ? .cyan : amber
+                        color: !eqActive ? .gray : ((layer.lowShelfHardCut || layer.lowShelfGain <= -23.5) ? .cyan : amber)
                     )
                     .position(
                         x: xForFreq(Double(layer.lowShelfFreq), width: w),
@@ -902,15 +2417,18 @@ struct PreEQDisplayView: View {
                         DragGesture(minimumDistance: 0).onChanged { value in
                             let newFreq = freqForX(value.location.x, width: w)
                             let newGain = gainForY(value.location.y, height: h)
-                            audio.channels[channelIndex].layers[layerIndex].lowShelfFreq = min(max(newFreq, 30), 600)
-                            audio.channels[channelIndex].layers[layerIndex].lowShelfGain = newGain
-                            audio.channels[channelIndex].layers[layerIndex].lowShelfHardCut = (newGain <= -23.5)
-                            audio.updateEQNode(for: channelIndex)
+                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfFreq = min(max(newFreq, 30), 600)
+                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfGain = newGain
+                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfHardCut = (newGain <= -23.5)
+                            if !audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
+                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
+                            }
+                            audio.updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+                            audio.scheduleAutosave()
                         }
                     )
 
-                    // Peak Node
-                    eqNode(label: "P", color: amber)
+                    eqNode(label: "P", color: eqActive ? amber : .gray)
                         .position(
                             x: xForFreq(Double(layer.peakFreq), width: w),
                             y: yForGain(Double(layer.peakGain), height: h)
@@ -919,27 +2437,38 @@ struct PreEQDisplayView: View {
                             DragGesture(minimumDistance: 0).onChanged { value in
                                 let newFreq = freqForX(value.location.x, width: w)
                                 let newGain = gainForY(value.location.y, height: h)
-                                audio.channels[channelIndex].layers[layerIndex].peakFreq = min(max(newFreq, 120), 12000)
-                                audio.channels[channelIndex].layers[layerIndex].peakGain = newGain
-                                audio.updateEQNode(for: channelIndex)
+                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].peakFreq = min(max(newFreq, 120), 12000)
+                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].peakGain = newGain
+                                if !audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
+                                    audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
+                                }
+                                audio.updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+                                audio.scheduleAutosave()
                             }
                         )
 
-                    // High Shelf Node
-                    eqNode(label: "H", color: amber)
-                        .position(
-                            x: xForFreq(Double(layer.highShelfFreq), width: w),
-                            y: yForGain(Double(layer.highShelfGain), height: h)
-                        )
-                        .gesture(
-                            DragGesture(minimumDistance: 0).onChanged { value in
-                                let newFreq = freqForX(value.location.x, width: w)
-                                let newGain = gainForY(value.location.y, height: h)
-                                audio.channels[channelIndex].layers[layerIndex].highShelfFreq = min(max(newFreq, 2000), 18000)
-                                audio.channels[channelIndex].layers[layerIndex].highShelfGain = newGain
-                                audio.updateEQNode(for: channelIndex)
+                    eqNode(
+                        label: "H",
+                        color: !eqActive ? .gray : ((layer.highShelfHardCut || layer.highShelfGain <= -23.5) ? .cyan : amber)
+                    )
+                    .position(
+                        x: xForFreq(Double(layer.highShelfFreq), width: w),
+                        y: yForGain(Double(layer.highShelfGain), height: h)
+                    )
+                    .gesture(
+                        DragGesture(minimumDistance: 0).onChanged { value in
+                            let newFreq = freqForX(value.location.x, width: w)
+                            let newGain = gainForY(value.location.y, height: h)
+                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfFreq = min(max(newFreq, 2000), 18000)
+                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfGain = newGain
+                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfHardCut = (newGain <= -23.5)
+                            if !audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
+                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
                             }
-                        )
+                            audio.updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+                            audio.scheduleAutosave()
+                        }
+                    )
                 }
                 .clipped()
             }
@@ -958,7 +2487,7 @@ struct PreEQDisplayView: View {
 
     private func eqNode(label: String, color: Color) -> some View {
         ZStack {
-            Circle().fill(color).frame(width: 20, height: 20)
+            Circle().fill(color).frame(width: 22, height: 22)
             Text(label)
                 .font(.system(size: 9, weight: .bold))
                 .foregroundColor(.black)
@@ -994,10 +2523,11 @@ struct PreEQDisplayView: View {
 
         let pFreq = log10(Double(max(layer.peakFreq, 20)))
         let pGain = Double(layer.peakGain)
-        let pWidth = 0.25
+        let pWidth = max(0.06, 0.35 / Double(max(layer.peakQ, 0.3)))
 
         let hFreq = log10(Double(max(layer.highShelfFreq, 20)))
         let hGain = Double(layer.highShelfGain)
+        let hCut = layer.highShelfHardCut || layer.highShelfGain <= -23.5
 
         var path = Path()
         let steps = 80
@@ -1014,7 +2544,14 @@ struct PreEQDisplayView: View {
             }
 
             let peakResp = pGain * exp(-pow((logF - pFreq) / pWidth, 2.0))
-            let highResp = hGain * 0.5 * (1.0 + tanh((logF - hFreq) * 4.5))
+
+            let highResp: Double
+            if hCut {
+                let d = (logF - hFreq) / 0.16
+                highResp = d > 0 ? -24.0 * tanh(d * 1.4) : 0.0
+            } else {
+                highResp = hGain * 0.5 * (1.0 + tanh((logF - hFreq) * 4.5))
+            }
 
             let totalDb = lowResp + peakResp + highResp
             let pt = CGPoint(x: CGFloat(norm) * width, y: yForGain(totalDb, height: height))
@@ -1029,7 +2566,7 @@ struct PreEQDisplayView: View {
     }
 }
 
-// MARK: - Vertical Fader
+// MARK: - Vertical Fader (CH SUM // L1-4)
 
 struct VerticalFaderView: View {
     @Binding var value: Double
