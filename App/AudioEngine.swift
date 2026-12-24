@@ -1,36 +1,92 @@
 import Foundation
 import AVFoundation
 
+struct ChannelLayer {
+    var sampleName: String = "Empty"
+    var buffer: AVAudioPCMBuffer? = nil
+    var trimStart: Double = 0.0
+    var trimEnd: Double = 1.0
+    var loopEnabled: Bool = false
+    var reverseEnabled: Bool = false
+    var pitchSemitones: Float = 0.0
+    var steppedPitch: Bool = false
+    var preserveTime: Bool = true
+
+    // Pre EQ per layer
+    var lowShelfFreq: Float = 80.0
+    var lowShelfGain: Float = 0.0 // dB, goes down to -24 dB for hard cut
+    var lowShelfHardCut: Bool = false
+    var peakFreq: Float = 1200.0
+    var peakGain: Float = 0.0
+    var peakQ: Float = 1.2
+    var highShelfFreq: Float = 8500.0
+    var highShelfGain: Float = 0.0
+
+    // Envelope per layer
+    var attackMs: Double = 12.0
+    var releaseMs: Double = 150.0
+}
+
 struct DrumChannel: Identifiable {
     let id: Int
-    let name: String
+    var name: String
     let colorHex: String
     let chokeGroup: Int?
+    let outputBus: Int // 0 = Main, 1...16 = Individual Outputs
+    var layers: [ChannelLayer] = Array(repeating: ChannelLayer(), count: 4)
+    var activeLayerIndex: Int = 0 // 0 = Layer 1, 1-3 = Layers 2-4, -1 = ALL
+}
+
+enum CenterViewMode {
+    case waveform
+    case preEQ
 }
 
 final class AudioEngine: ObservableObject {
+    static let channelCount = 16
     private let engine = AVAudioEngine()
+
+    // 16 channels, each with a player node and 3-band EQ unit
     private var playerNodes: [AVAudioPlayerNode] = []
-    private var buffers: [AVAudioPCMBuffer?] = Array(repeating: nil, count: 8)
+    private var eqNodes: [AVAudioUnitEQ] = []
 
     @Published var isReady = false
     @Published var lastError: String?
     @Published var activePads: Set<Int> = []
-
-    let channels: [DrumChannel] = [
-        DrumChannel(id: 0, name: "KICK",    colorHex: "E63946", chokeGroup: nil),
-        DrumChannel(id: 1, name: "SUB/808", colorHex: "F77F00", chokeGroup: 1),
-        DrumChannel(id: 2, name: "SNARE",   colorHex: "FCBF49", chokeGroup: nil),
-        DrumChannel(id: 3, name: "CLAP",    colorHex: "2A9D8F", chokeGroup: nil),
-        DrumChannel(id: 4, name: "CH HAT",  colorHex: "457B9D", chokeGroup: 2),
-        DrumChannel(id: 5, name: "OP HAT",  colorHex: "1D3557", chokeGroup: 2),
-        DrumChannel(id: 6, name: "RIM",     colorHex: "8338EC", chokeGroup: nil),
-        DrumChannel(id: 7, name: "PERC",    colorHex: "FF006E", chokeGroup: nil)
-    ]
+    @Published var channels: [DrumChannel] = []
+    @Published var selectedChannelId: Int = 0
+    @Published var centerViewMode: CenterViewMode = .waveform
+    @Published var isPlaying = false
+    @Published var bpm: Double = 133.0
+    @Published var selectedBank: Int = 0 // 0 = 1-8, 1 = 9-16
 
     init() {
+        setupChannels()
         setupAudioSession()
         setupEngine()
+    }
+
+    private func setupChannels() {
+        let names = [
+            "KICK", "SNARE", "HH OPEN", "HH CLOSED", "RIMSHOT", "COWBELL", "TOM", "CYMBAL",
+            "SUB/808", "CLAP", "PERC 1", "PERC 2", "SHAKER", "CONGA", "CRASH", "RIDE"
+        ]
+        let colors = [
+            "E63946", "F77F00", "FCBF49", "2A9D8F", "457B9D", "1D3557", "8338EC", "FF006E",
+            "E63946", "F77F00", "FCBF49", "2A9D8F", "457B9D", "1D3557", "8338EC", "FF006E"
+        ]
+
+        channels = (0..<AudioEngine.channelCount).map { i in
+            var ch = DrumChannel(
+                id: i,
+                name: names[i],
+                colorHex: colors[i],
+                chokeGroup: (i == 2 || i == 3) ? 2 : nil, // HH Open / Closed choke
+                outputBus: i // 0 = Main, 1...15 = Individual Bus
+            )
+            ch.layers[0].sampleName = "Punchy_Vintage_Kick_04.wav"
+            return ch
+        }
     }
 
     private func setupAudioSession() {
@@ -46,12 +102,22 @@ final class AudioEngine: ObservableObject {
     private func setupEngine() {
         let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
 
-        for i in 0..<channels.count {
-            let node = AVAudioPlayerNode()
-            engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: format)
-            playerNodes.append(node)
-            buffers[i] = makeStarterBuffer(for: i, format: format)
+        for i in 0..<AudioEngine.channelCount {
+            let player = AVAudioPlayerNode()
+            let eq = AVAudioUnitEQ(numberOfBands: 3)
+
+            engine.attach(player)
+            engine.attach(eq)
+
+            engine.connect(player, to: eq, format: format)
+            engine.connect(eq, to: engine.mainMixerNode, format: format)
+
+            playerNodes.append(player)
+            eqNodes.append(eq)
+
+            // Initialize default synthesized starter samples into Layer 0
+            channels[i].layers[0].buffer = makeSyntheticSample(for: i, format: format)
+            updateEQNode(for: i)
         }
 
         do {
@@ -62,109 +128,107 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    func triggerPad(_ channelIndex: Int) {
-        guard channelIndex >= 0,
-              channelIndex < playerNodes.count,
-              let buffer = buffers[channelIndex] else { return }
+    func updateEQNode(for channelIndex: Int) {
+        guard channelIndex < eqNodes.count else { return }
+        let eq = eqNodes[channelIndex]
+        let ch = channels[channelIndex]
+        let layer = ch.layers[max(0, ch.activeLayerIndex)]
+
+        // Band 0: Low Shelf / Hard Cut
+        let b0 = eq.bands[0]
+        b0.frequency = layer.lowShelfFreq
+        if layer.lowShelfHardCut || layer.lowShelfGain <= -23.5 {
+            b0.filterType = .highPass
+            b0.bypass = false
+        } else {
+            b0.filterType = .lowShelf
+            b0.gain = layer.lowShelfGain
+            b0.bypass = abs(layer.lowShelfGain) < 0.1
+        }
+
+        // Band 1: Parametric Peak
+        let b1 = eq.bands[1]
+        b1.filterType = .parametric
+        b1.frequency = layer.peakFreq
+        b1.bandwidth = layer.peakQ // Apple uses octaves bandwidth
+        b1.gain = layer.peakGain
+        b1.bypass = abs(layer.peakGain) < 0.1
+
+        // Band 2: High Shelf
+        let b2 = eq.bands[2]
+        b2.filterType = .highShelf
+        b2.frequency = layer.highShelfFreq
+        b2.gain = layer.highShelfGain
+        b2.bypass = abs(layer.highShelfGain) < 0.1
+    }
+
+    func triggerChannel(_ channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < playerNodes.count else { return }
+        let ch = channels[channelIndex]
 
         if !engine.isRunning {
             try? engine.start()
         }
 
-        // Handle choke groups (e.g., Closed Hat stops Open Hat)
-        if let group = channels[channelIndex].chokeGroup {
+        // Choke handling
+        if let group = ch.chokeGroup {
             for other in channels where other.chokeGroup == group && other.id != channelIndex {
                 playerNodes[other.id].stop()
             }
         }
 
-        let node = playerNodes[channelIndex]
-        node.stop()
-        node.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
-        node.play()
+        let player = playerNodes[channelIndex]
+        player.stop()
 
-        // Brief visual highlight on the pad
+        // Trigger specific layer or ALL layers
+        let activeIdx = ch.activeLayerIndex
+        if activeIdx == -1 { // Trigger ALL layers together
+            for lIdx in 0..<4 {
+                if let buf = ch.layers[lIdx].buffer {
+                    player.scheduleBuffer(buf, at: nil, options: .interrupts, completionHandler: nil)
+                }
+            }
+        } else if let buf = ch.layers[activeIdx].buffer {
+            player.scheduleBuffer(buf, at: nil, options: .interrupts, completionHandler: nil)
+        }
+
+        player.play()
+
         activePads.insert(channelIndex)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self] in
             self?.activePads.remove(channelIndex)
         }
     }
 
-    private func makeStarterBuffer(for index: Int, format: AVAudioFormat) -> AVAudioPCMBuffer? {
-        let sr = format.sampleRate
-        let duration: Double
-
-        switch index {
-        case 0: duration = 0.25   // Kick
-        case 1: duration = 0.55   // Sub/808
-        case 2: duration = 0.18   // Snare
-        case 3: duration = 0.16   // Clap
-        case 4: duration = 0.06   // Closed Hat
-        case 5: duration = 0.28   // Open Hat
-        case 6: duration = 0.07   // Rim
-        default: duration = 0.14  // Perc
+    func loadWavFile(at url: URL, toChannel chIdx: Int, layer lIdx: Int) {
+        do {
+            let file = try AVAudioFile(forReading: url)
+            let format = file.processingFormat
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(file.length))!
+            try file.read(into: buffer)
+            channels[chIdx].layers[lIdx].buffer = buffer
+            channels[chIdx].layers[lIdx].sampleName = url.lastPathComponent
+        } catch {
+            lastError = "Load file error: \(error.localizedDescription)"
         }
+    }
 
+    private func makeSyntheticSample(for index: Int, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let sr = format.sampleRate
+        let duration = 0.25
         let frameCount = AVAudioFrameCount(sr * duration)
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
-              let out = buffer.floatChannelData?[0] else {
-            return nil
-        }
+              let out = buffer.floatChannelData?[0] else { return nil }
         buffer.frameLength = frameCount
 
         var phase = 0.0
-        var seed: UInt64 = 123456789 + UInt64(index)
-
-        func nextNoise() -> Double {
-            seed = seed &* 6364136223846793005 &+ 1442695040888963407
-            return Double(Int64(bitPattern: seed) >> 33) / Double(Int32.max)
-        }
-
         for frame in 0..<Int(frameCount) {
             let t = Double(frame) / sr
             let attack = min(1.0, t / 0.002)
-            var sample = 0.0
-
-            switch index {
-            case 0: // Kick
-                let freq = 48.0 + 110.0 * exp(-t * 30.0)
-                phase += (2.0 * .pi * freq) / sr
-                sample = sin(phase) * exp(-t * 14.0) * 0.85
-
-            case 1: // Sub / 808
-                let freq = 42.0 + 48.0 * exp(-t * 18.0)
-                phase += (2.0 * .pi * freq) / sr
-                sample = tanh(sin(phase) * 1.4) * exp(-t * 4.5) * 0.8
-
-            case 2: // Snare
-                phase += (2.0 * .pi * 190.0) / sr
-                let body = sin(phase) * exp(-t * 28.0)
-                let noise = nextNoise() * exp(-t * 16.0)
-                sample = (body * 0.45 + noise * 0.55) * 0.75
-
-            case 3: // Clap
-                let burst = (t < 0.025) ? 0.65 : 1.0
-                sample = nextNoise() * exp(-t * 22.0) * burst * 0.7
-
-            case 4: // Closed Hat
-                sample = nextNoise() * exp(-t * 55.0) * 0.5
-
-            case 5: // Open Hat
-                sample = nextNoise() * exp(-t * 10.0) * 0.48
-
-            case 6: // Rim
-                phase += (2.0 * .pi * 820.0) / sr
-                sample = (sin(phase) * 0.7 + nextNoise() * 0.3) * exp(-t * 50.0) * 0.7
-
-            default: // Perc
-                let freq = 260.0 + 180.0 * exp(-t * 22.0)
-                phase += (2.0 * .pi * freq) / sr
-                sample = sin(phase) * exp(-t * 18.0) * 0.75
-            }
-
-            out[frame] = Float(sample * attack)
+            let freq = 48.0 + 110.0 * exp(-t * 28.0)
+            phase += (2.0 * .pi * freq) / sr
+            out[frame] = Float(sin(phase) * attack * exp(-t * 14.0) * 0.8)
         }
-
         return buffer
     }
 }
