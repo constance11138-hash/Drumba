@@ -1,0 +1,21 @@
+workflows:
+  drumba-ios-simulator:
+    name: Build Drumba (iPadOS Simulator)
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate Xcode Project
+        script: xcodegen generate
+      - name: Build Unsigned iPadOS Simulator App
+        script: |
+          xcodebuild \
+            -project Drumba.xcodeproj \
+            -scheme Drumba \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build
