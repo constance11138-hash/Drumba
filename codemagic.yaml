@@ -1,21 +1,31 @@
 workflows:
-  drumba-ios-simulator:
-    name: Build Drumba (iPadOS Simulator)
+  drumba-ipad-ipa:
+    name: Drumba iPad Unsigned IPA
     max_build_duration: 30
     instance_type: mac_mini_m2
-    environment:
-      xcode: latest
     scripts:
-      - name: Install XcodeGen
-        script: brew install xcodegen
-      - name: Generate Xcode Project
-        script: xcodegen generate
-      - name: Build Unsigned iPadOS Simulator App
+      - name: Generate Xcode project
+        script: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build unsigned iPad device app
         script: |
           xcodebuild \
             -project Drumba.xcodeproj \
             -scheme Drumba \
-            -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
             clean build
+      - name: Package Drumba.ipa
+        script: |
+          rm -rf Payload Drumba.ipa
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/*.app Payload/
+          zip -r Drumba.ipa Payload
+    artifacts:
+      - Drumba.ipa
