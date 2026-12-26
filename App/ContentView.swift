@@ -7,6 +7,9 @@ struct ContentView: View {
     @ObservedObject var audio: AudioEngine
     @State private var showSaveKitSheet = false
 
+    // Temporary test-reference performance bar (flip to false or remove for final release)
+    private let showDebugPerfBar = true
+
     private let panelDark = Color(red: 0.09, green: 0.10, blue: 0.12)
     private let cardDark = Color(red: 0.13, green: 0.14, blue: 0.16)
     private let borderDark = Color(red: 0.22, green: 0.23, blue: 0.26)
@@ -141,6 +144,10 @@ struct ContentView: View {
 
             Spacer()
 
+            if showDebugPerfBar {
+                PerformanceMonitorBar(meters: audio.meters, amber: amber)
+            }
+
             VStack(spacing: 0) {
                 Text("MIDI")
                     .font(.system(size: 10, weight: .bold))
@@ -184,5 +191,73 @@ struct ContentView: View {
                 RoundedRectangle(cornerRadius: 6)
                     .stroke(isActive ? amber.opacity(0.8) : Color.clear, lineWidth: 1)
             )
+    }
+}
+
+// MARK: - Temporary DSP / CPU Performance Monitor (Test Reference Only)
+
+private struct PerformanceMonitorBar: View {
+    @ObservedObject var meters: MeterStore
+    let amber: Color
+
+    var body: some View {
+        let dspPct = max(0.0, meters.dspLoad * 100.0)
+        let cpuPct = max(0.0, meters.cpuUsage * 100.0)
+
+        VStack(spacing: 3) {
+            metricRow(
+                label: "DSP",
+                percent: dspPct,
+                fraction: CGFloat(min(max(meters.dspLoad, 0.0), 1.0)),
+                color: barColor(for: meters.dspLoad)
+            )
+            metricRow(
+                label: "CPU",
+                percent: cpuPct,
+                fraction: CGFloat(min(max(meters.cpuUsage, 0.0), 1.0)),
+                color: barColor(for: meters.cpuUsage)
+            )
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(width: 130, height: 30)
+        .background(Color(red: 0.13, green: 0.14, blue: 0.16))
+        .cornerRadius(6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color(red: 0.22, green: 0.23, blue: 0.26), lineWidth: 1)
+        )
+    }
+
+    private func metricRow(label: String, percent: Float, fraction: CGFloat, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .foregroundColor(.gray)
+                .frame(width: 20, alignment: .leading)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.10))
+                    if fraction > 0.004 {
+                        Capsule()
+                            .fill(color)
+                            .frame(width: max(2, geo.size.width * fraction))
+                    }
+                }
+            }
+            .frame(height: 4)
+
+            Text(percent < 10.0 ? String(format: "%.1f%%", percent) : String(format: "%.0f%%", percent))
+                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .foregroundColor(color)
+                .frame(width: 30, alignment: .trailing)
+        }
+    }
+
+    private func barColor(for normalized: Float) -> Color {
+        if normalized >= 0.80 { return .red }
+        if normalized >= 0.50 { return amber }
+        return .green
     }
 }
