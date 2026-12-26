@@ -2069,14 +2069,23 @@ struct SaveKitSheet: View {
     }
 }
 
-// MARK: - Waveform Display with Trim Handles & True One-Shot AR Curve
+// MARK: - Waveform Display with True-Edge Trim Handles & One-Shot AR Curve
 
 struct WaveformDisplayView: View {
+    private enum TrimHandle {
+        case start
+        case end
+    }
+
     @ObservedObject var audio: AudioEngine
     let channelIndex: Int
     let slot: AuditionSlot
     let layerIndex: Int
     let amber: Color
+
+    @State private var activeTrimHandle: TrimHandle? = nil
+
+    private let markerColor = Color(red: 0.88, green: 0.30, blue: 0.22)
 
     var body: some View {
         let sIdx = slot.rawValue
@@ -2167,6 +2176,28 @@ struct WaveformDisplayView: View {
                                 with: .color(Color.black.opacity(0.62))
                             )
                         }
+
+                        // True-edge vertical trim lines (flush at 0% and 100%)
+                        let startLineX = min(max(cStartX, 1), cw - 1)
+                        let endLineX = min(max(cEndX, 1), cw - 1)
+
+                        var startLine = Path()
+                        startLine.move(to: CGPoint(x: startLineX, y: 0))
+                        startLine.addLine(to: CGPoint(x: startLineX, y: ch))
+                        context.stroke(
+                            startLine,
+                            with: .color(markerColor),
+                            lineWidth: activeTrimHandle == .start ? 3 : 2
+                        )
+
+                        var endLine = Path()
+                        endLine.move(to: CGPoint(x: endLineX, y: 0))
+                        endLine.addLine(to: CGPoint(x: endLineX, y: ch))
+                        context.stroke(
+                            endLine,
+                            with: .color(markerColor),
+                            lineWidth: activeTrimHandle == .end ? 3 : 2
+                        )
                     }
                     .allowsHitTesting(false)
 
@@ -2181,28 +2212,13 @@ struct WaveformDisplayView: View {
                         .background(Color.black.opacity(0.45))
                         .cornerRadius(4)
                         .position(x: w / 2, y: 14)
+                        .allowsHitTesting(false)
 
-                    trimMarker(label: "START", color: Color(red: 0.88, green: 0.30, blue: 0.22), isTop: true, height: h)
-                        .position(x: min(max(startX, 24), w - 24), y: h / 2)
-                        .gesture(
-                            DragGesture(minimumDistance: 0).onChanged { value in
-                                let pct = min(max(Double(value.location.x / w), 0.0), layer.trimEnd - 0.03)
-                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart = pct
-                                audio.scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
-                                audio.scheduleAutosave()
-                            }
-                        )
+                    trimPill(label: "START")
+                        .position(x: min(max(startX, 20), w - 20), y: 10)
 
-                    trimMarker(label: "END", color: Color(red: 0.88, green: 0.30, blue: 0.22), isTop: false, height: h)
-                        .position(x: min(max(endX, 24), w - 24), y: h / 2)
-                        .gesture(
-                            DragGesture(minimumDistance: 0).onChanged { value in
-                                let pct = max(min(Double(value.location.x / w), 1.0), layer.trimStart + 0.03)
-                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd = pct
-                                audio.scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
-                                audio.scheduleAutosave()
-                            }
-                        )
+                    trimPill(label: "END")
+                        .position(x: min(max(endX, 16), w - 16), y: h - 10)
 
                     let relStr = layer.isFullRelease ? "FULL" : "\(Int(layer.releaseMs))ms"
                     Text("A: \(Int(layer.attackMs))ms  ·  R: \(relStr)")
@@ -2213,10 +2229,73 @@ struct WaveformDisplayView: View {
                         .background(Color.black.opacity(0.6))
                         .cornerRadius(4)
                         .position(x: min(max(startX + 75, 76), w - 76), y: h - 14)
+                        .allowsHitTesting(false)
+
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0, coordinateSpace: .named("waveformSpace"))
+                                .onChanged { value in
+                                    let currentLayer = audio.channels[channelIndex].slots[sIdx].layers[layerIndex]
+                                    if activeTrimHandle == nil {
+                                        let grabRadius: CGFloat = 44
+                                        let sx = CGFloat(currentLayer.trimStart) * w
+                                        let ex = CGFloat(currentLayer.trimEnd) * w
+                                        let distStart = abs(value.startLocation.x - sx)
+                                        let distEnd = abs(value.startLocation.x - ex)
+                                        let nearStart = distStart <= grabRadius
+                                        let nearEnd = distEnd <= grabRadius
+
+                                        if nearStart && nearEnd {
+                                            if abs(distStart - distEnd) < 16 {
+                                                activeTrimHandle = value.startLocation.y < (h * 0.5) ? .start : .end
+                                            } else {
+                                                activeTrimHandle = distStart <= distEnd ? .start : .end
+                                            }
+                                        } else if nearStart {
+                                            activeTrimHandle = .start
+                                        } else if nearEnd {
+                                            activeTrimHandle = .end
+                                        } else {
+                                            return
+                                        }
+                                    }
+
+                                    guard let handle = activeTrimHandle else { return }
+                                    let rawPct = Double(value.location.x / w)
+
+                                    switch handle {
+                                    case .start:
+                                        let pct = min(max(rawPct, 0.0), currentLayer.trimEnd - 0.03)
+                                        audio.channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart = pct
+                                    case .end:
+                                        let pct = max(min(rawPct, 1.0), currentLayer.trimStart + 0.03)
+                                        audio.channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd = pct
+                                    }
+
+                                    audio.scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+                                    audio.scheduleAutosave()
+                                }
+                                .onEnded { _ in
+                                    activeTrimHandle = nil
+                                }
+                        )
                 }
             }
+            .coordinateSpace(name: "waveformSpace")
             .clipped()
         }
+    }
+
+    private func trimPill(label: String) -> some View {
+        Text(label)
+            .font(.system(size: 8, weight: .bold))
+            .foregroundColor(.white)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(markerColor)
+            .cornerRadius(3)
+            .allowsHitTesting(false)
     }
 
     /// Matches AudioEngine.renderBuffer's one-shot AR envelope (release begins immediately after attack)
@@ -2271,22 +2350,6 @@ struct WaveformDisplayView: View {
         }
 
         return path
-    }
-
-    private func trimMarker(label: String, color: Color, isTop: Bool, height: CGFloat) -> some View {
-        ZStack {
-            Rectangle().fill(color).frame(width: 2, height: height)
-            Text(label)
-                .font(.system(size: 8, weight: .bold))
-                .foregroundColor(.white)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(color)
-                .cornerRadius(3)
-                .offset(y: isTop ? -(height / 2) + 10 : (height / 2) - 10)
-        }
-        .frame(width: 36, height: height)
-        .contentShape(Rectangle())
     }
 }
 
