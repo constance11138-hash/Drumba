@@ -119,7 +119,7 @@ struct LayerClipboard {
 }
 
 struct ChannelLayer {
-    static let fullReleaseSentinelMs: Double = 2000.0
+    static let fullReleaseSentinelMs: Double = 60_000.0
 
     var sampleName: String = "Empty"
     var relativeSampleFile: String? = nil // Saved in Documents/DrumbaState/Samples/
@@ -157,7 +157,7 @@ struct ChannelLayer {
     var highShelfGain: Float = 0.0
     var highShelfHardCut: Bool = false
 
-    // Envelope per layer (Attack & Release only; 0ms = full punch, >=1995ms = FULL un-faded)
+    // Envelope per layer (Attack & Release only; 0ms = full punch, >=fullReleaseSentinelMs-5 = FULL un-faded)
     var attackMs: Double = 0.0
     var releaseMs: Double = ChannelLayer.fullReleaseSentinelMs
 
@@ -166,7 +166,20 @@ struct ChannelLayer {
     }
 
     var isFullRelease: Bool {
-        releaseMs >= 1995.0
+        releaseMs >= (ChannelLayer.fullReleaseSentinelMs - 5.0)
+    }
+
+    var rawDurationMs: Double {
+        guard let buf = rawBuffer else { return 250.0 }
+        return Double(buf.frameLength) / max(1.0, buf.format.sampleRate) * 1000.0
+    }
+
+    var trimmedDurationMs: Double {
+        max(5.0, rawDurationMs * max(0.01, trimEnd - trimStart))
+    }
+
+    var maxReleaseMs: Double {
+        max(5.0, trimmedDurationMs - min(attackMs, max(0.0, trimmedDurationMs - 5.0)))
     }
 }
 
@@ -247,7 +260,7 @@ final class MeterStore: ObservableObject {
     @Published var spectrumBars: [Float] = Array(repeating: 0.0, count: 32)
 }
 
-// MARK: - Codable Save State Schema v2 (Reusable for AUv3 fullState)
+// MARK: - Codable Save State Schema v3 (Reusable for AUv3 fullState)
 
 struct LayerState: Codable {
     var sampleName: String
@@ -1166,7 +1179,7 @@ final class AudioEngine: ObservableObject {
 
     func buildKitState(name: String? = nil) -> KitState {
         KitState(
-            schemaVersion: 2,
+            schemaVersion: 3,
             kitName: name ?? currentKitName,
             savedAt: Date(),
             bpm: bpm,
@@ -1415,7 +1428,12 @@ final class AudioEngine: ObservableObject {
                     layer.highShelfGain = min(max(s.highShelfGain, -24.0), 12.0)
                     layer.highShelfHardCut = s.highShelfHardCut
                     layer.attackMs = min(max(s.attackMs, 0.0), 500.0)
-                    layer.releaseMs = min(max(s.releaseMs, 5.0), ChannelLayer.fullReleaseSentinelMs)
+
+                    if state.schemaVersion < 3 && s.releaseMs >= 1995.0 {
+                        layer.releaseMs = ChannelLayer.fullReleaseSentinelMs
+                    } else {
+                        layer.releaseMs = min(max(s.releaseMs, 5.0), ChannelLayer.fullReleaseSentinelMs)
+                    }
 
                     if let rel = s.relativeSampleFile {
                         let sampleURL = samplesDirectoryURL.appendingPathComponent(rel)
@@ -2062,11 +2080,12 @@ final class AudioEngine: ObservableObject {
             vDSP_vmul(dstR, 1, env, 1, dstR, 1, vDSP_Length(attackFrames))
         }
 
-        // 3. One-Shot Release tail (starts right after Attack; >=1995ms = FULL un-faded clip)
-        if releaseMs < 1995.0 {
+        // 3. One-Shot Release tail (capped to trimmed sample length so it rolls back directly from END)
+        if releaseMs < (ChannelLayer.fullReleaseSentinelMs - 5.0) {
             let relStart = min(attackFrames, outFrames)
-            let relFrames = max(16, Int((releaseMs / 1000.0) * sr))
-            let activeRel = min(relFrames, outFrames - relStart)
+            let availableRelFrames = max(0, outFrames - relStart)
+            let relFrames = min(max(16, availableRelFrames), max(16, Int((releaseMs / 1000.0) * sr)))
+            let activeRel = min(relFrames, availableRelFrames)
 
             if activeRel > 1 {
                 var env = [Float](repeating: 0.0, count: activeRel)

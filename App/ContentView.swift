@@ -1082,11 +1082,14 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Envelope Card (Attack & One-Shot Release, Persisted Lock)
+    // MARK: - Envelope Card (Attack & Sample-Length-Capped One-Shot Release)
 
     private var envelopeCard: some View {
         let ch = audio.channels[chIdx]
         let layer = ch.slots[sIdx].layers[editLayerIdx]
+        let minRel = 5.0
+        let fullSnapThreshold = 0.985
+        let displayedReleaseMs = min(layer.releaseMs, layer.maxReleaseMs)
 
         let attackBinding = Binding<Double>(
             get: { audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].attackMs },
@@ -1096,10 +1099,24 @@ struct ContentView: View {
                 audio.scheduleAutosave()
             }
         )
-        let releaseBinding = Binding<Double>(
-            get: { audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].releaseMs },
-            set: {
-                audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].releaseMs = $0
+        let releaseSliderBinding = Binding<Double>(
+            get: {
+                let current = audio.channels[chIdx].slots[sIdx].layers[editLayerIdx]
+                if current.isFullRelease { return 1.0 }
+                let curMax = max(minRel + 1.0, current.maxReleaseMs)
+                let curSpan = max(1.0, curMax - minRel)
+                let clamped = min(max(current.releaseMs, minRel), curMax)
+                return ((clamped - minRel) / curSpan) * fullSnapThreshold
+            },
+            set: { sliderVal in
+                let curMax = max(minRel + 1.0, audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].maxReleaseMs)
+                let curSpan = max(1.0, curMax - minRel)
+                if sliderVal >= fullSnapThreshold {
+                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].releaseMs = ChannelLayer.fullReleaseSentinelMs
+                } else {
+                    let norm = min(max(sliderVal / fullSnapThreshold, 0.0), 1.0)
+                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].releaseMs = minRel + norm * curSpan
+                }
                 audio.scheduleLayerBufferRebuild(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 audio.scheduleAutosave()
             }
@@ -1156,14 +1173,14 @@ struct ContentView: View {
                         .foregroundColor(.gray)
                     Spacer()
                     Button(action: {
-                        releaseBinding.wrappedValue = ChannelLayer.fullReleaseSentinelMs
+                        releaseSliderBinding.wrappedValue = 1.0
                     }) {
-                        Text(layer.isFullRelease ? "R: FULL" : "R: \(Int(layer.releaseMs))ms")
+                        Text(layer.isFullRelease ? "R: FULL" : "R: \(Int(round(displayedReleaseMs)))ms")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(amber)
                     }
                 }
-                Slider(value: releaseBinding, in: 5...ChannelLayer.fullReleaseSentinelMs)
+                Slider(value: releaseSliderBinding, in: 0.0...1.0)
                     .tint(amber)
             }
 
@@ -2069,7 +2086,7 @@ struct SaveKitSheet: View {
     }
 }
 
-// MARK: - Waveform Display with True-Edge Trim Handles & One-Shot AR Curve
+// MARK: - Waveform Display with True-Edge Trim Handles & Sample-Capped AR Curve
 
 struct WaveformDisplayView: View {
     private enum TrimHandle {
@@ -2091,8 +2108,8 @@ struct WaveformDisplayView: View {
         let sIdx = slot.rawValue
         let layer = audio.channels[channelIndex].slots[sIdx].layers[layerIndex]
         let bins = layer.waveformBins
-        let totalMs = layer.rawBuffer.map { Double($0.frameLength) / max(1.0, $0.format.sampleRate) * 1000.0 } ?? 250.0
-        let trimmedMs = max(1.0, totalMs * max(0.01, layer.trimEnd - layer.trimStart))
+        let trimmedMs = layer.trimmedDurationMs
+        let displayedReleaseMs = min(layer.releaseMs, layer.maxReleaseMs)
 
         GeometryReader { geo in
             let w = max(1, geo.size.width)
@@ -2220,7 +2237,7 @@ struct WaveformDisplayView: View {
                     trimPill(label: "END")
                         .position(x: min(max(endX, 16), w - 16), y: h - 10)
 
-                    let relStr = layer.isFullRelease ? "FULL" : "\(Int(layer.releaseMs))ms"
+                    let relStr = layer.isFullRelease ? "FULL" : "\(Int(round(displayedReleaseMs)))ms"
                     Text("A: \(Int(layer.attackMs))ms  ·  R: \(relStr)")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundColor(.white.opacity(0.9))
@@ -2298,7 +2315,7 @@ struct WaveformDisplayView: View {
             .allowsHitTesting(false)
     }
 
-    /// Matches AudioEngine.renderBuffer's one-shot AR envelope (release begins immediately after attack)
+    /// Matches AudioEngine.renderBuffer's one-shot AR envelope (release rolls back directly from END)
     private func arCurvePath(
         startX: CGFloat,
         endX: CGFloat,
@@ -2329,19 +2346,22 @@ struct WaveformDisplayView: View {
             return path
         }
 
-        let relSpanX = CGFloat(releaseMs / totalMs) * span
-        let relEndX = min(endX, peakX + relSpanX)
-        let activeRelX = max(0, relEndX - peakX)
+        let availableSpanX = max(0, endX - peakX)
+        let rawRelSpanX = CGFloat(releaseMs / totalMs) * span
+        let relSpanX = min(availableSpanX, rawRelSpanX)
+        let relEndX = peakX + relSpanX
 
-        if activeRelX > 0.5 && relSpanX > 0.5 {
-            let steps = 24
+        if relSpanX > 0.5 {
+            let steps = 28
             for i in 1...steps {
-                let x = peakX + activeRelX * (CGFloat(i) / CGFloat(steps))
-                let p = min(1.0, Double((x - peakX) / relSpanX))
-                let env = pow(max(0.0, 1.0 - p), 2.2)
+                let t = CGFloat(i) / CGFloat(steps)
+                let x = peakX + relSpanX * t
+                let env = pow(max(0.0, 1.0 - Double(t)), 2.2)
                 let y = botY - CGFloat(env) * ampH
                 path.addLine(to: CGPoint(x: x, y: y))
             }
+        } else {
+            path.addLine(to: CGPoint(x: peakX, y: botY))
         }
 
         if relEndX < endX {
