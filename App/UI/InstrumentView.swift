@@ -374,7 +374,7 @@ struct InstrumentView: View {
                 sampleCard
                     .opacity(activeLayer.isEnabled ? 1.0 : 0.6)
             }
-            .frame(height: 175)
+            .frame(height: 196)
         }
     }
 
@@ -870,46 +870,50 @@ struct InstrumentView: View {
         }
     }
 
-    // MARK: - Envelope Card (Attack & Sample-Length-Capped One-Shot Release)
+    // MARK: - Envelope Card (Per-Layer AD: Attack, Sample-Capped Decay & Decay Curve)
 
     private var envelopeCard: some View {
         let ch = audio.channels[chIdx]
         let layer = ch.slots[sIdx].layers[editLayerIdx]
-        let minRel = 5.0
+        let minDecay = 5.0
         let fullSnapThreshold = 0.985
-        let displayedReleaseMs = min(layer.releaseMs, layer.maxReleaseMs)
+        let displayedDecayMs = min(layer.decayMs, layer.maxDecayMs)
 
         let attackBinding = Binding<Double>(
             get: { audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].attackMs },
             set: { audio.setLayerAttack($0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx) }
         )
-        let releaseSliderBinding = Binding<Double>(
+        let decaySliderBinding = Binding<Double>(
             get: {
                 let current = audio.channels[chIdx].slots[sIdx].layers[editLayerIdx]
-                if current.isFullRelease { return 1.0 }
-                let curMax = max(minRel + 1.0, current.maxReleaseMs)
-                let curSpan = max(1.0, curMax - minRel)
-                let clamped = min(max(current.releaseMs, minRel), curMax)
-                return ((clamped - minRel) / curSpan) * fullSnapThreshold
+                if current.isFullDecay { return 1.0 }
+                let curMax = max(minDecay + 1.0, current.maxDecayMs)
+                let curSpan = max(1.0, curMax - minDecay)
+                let clamped = min(max(current.decayMs, minDecay), curMax)
+                return ((clamped - minDecay) / curSpan) * fullSnapThreshold
             },
             set: { sliderVal in
-                let curMax = max(minRel + 1.0, audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].maxReleaseMs)
-                let curSpan = max(1.0, curMax - minRel)
+                let curMax = max(minDecay + 1.0, audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].maxDecayMs)
+                let curSpan = max(1.0, curMax - minDecay)
                 if sliderVal >= fullSnapThreshold {
-                    audio.setLayerReleaseFull(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    audio.setLayerDecayFull(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 } else {
                     let norm = min(max(sliderVal / fullSnapThreshold, 0.0), 1.0)
-                    audio.setLayerRelease(minRel + norm * curSpan, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    audio.setLayerDecay(minDecay + norm * curSpan, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 }
             }
         )
+        let decayCurveBinding = Binding<Double>(
+            get: { Double(audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].decayCurve) },
+            set: { audio.setLayerDecayCurve(Float($0), channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx) }
+        )
 
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Text("ENVELOPE")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.white)
-                Text("// AR · L\(editLayerIdx + 1)")
+                Text("// AD · L\(editLayerIdx + 1)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.gray)
                 Spacer()
@@ -919,7 +923,7 @@ struct InstrumentView: View {
                     Image(systemName: ch.envelopeLocked ? "lock.fill" : "lock.open")
                         .font(.system(size: 12))
                         .foregroundColor(ch.envelopeLocked ? amber : .gray)
-                        .frame(width: 28, height: 26)
+                        .frame(width: 28, height: 24)
                         .background(ch.envelopeLocked ? Color(red: 0.22, green: 0.16, blue: 0.09) : cardDark)
                         .cornerRadius(5)
                         .overlay(
@@ -929,7 +933,7 @@ struct InstrumentView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text("ATTACK")
                         .font(.system(size: 10, weight: .bold))
@@ -947,27 +951,46 @@ struct InstrumentView: View {
                     .tint(amber)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack {
-                    Text("RELEASE")
+                    Text("DECAY")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundColor(.gray)
                     Spacer()
                     Button(action: {
-                        audio.setLayerReleaseFull(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                        audio.setLayerDecayFull(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                     }) {
-                        Text(layer.isFullRelease ? "R: FULL" : "R: \(Int(round(displayedReleaseMs)))ms")
+                        Text(layer.isFullDecay ? "D: FULL" : "D: \(Int(round(displayedDecayMs)))ms")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(amber)
                     }
                 }
-                Slider(value: releaseSliderBinding, in: 0.0...1.0)
+                Slider(value: decaySliderBinding, in: 0.0...1.0)
                     .tint(amber)
             }
 
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text("DECAY CURVE")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.gray)
+                    Spacer()
+                    Button(action: {
+                        audio.setLayerDecayCurve(0.0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    }) {
+                        Text(DrumbaMath.decayCurveLabel(for: layer.decayCurve))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(layer.isFullDecay ? .gray : amber)
+                    }
+                }
+                Slider(value: decayCurveBinding, in: -1.0...1.0)
+                    .tint(layer.isFullDecay ? .gray : amber)
+            }
+            .opacity(layer.isFullDecay ? 0.55 : 1.0)
+
             Spacer(minLength: 0)
         }
-        .padding(14)
+        .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(panelDark)
         .cornerRadius(10)
@@ -1060,6 +1083,8 @@ struct InstrumentView: View {
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(.gray.opacity(0.75))
             }
+
+            Spacer(minLength: 0)
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
