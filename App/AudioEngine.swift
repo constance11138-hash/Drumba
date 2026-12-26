@@ -397,8 +397,9 @@ final class AudioEngine: ObservableObject {
         p.highShelfGain = layer.highShelfGain
         p.highShelfHardCut = layer.highShelfHardCut
         p.attackMs = Float(layer.attackMs)
-        p.releaseMs = Float(layer.releaseMs)
-        p.isFullRelease = layer.isFullRelease
+        p.decayMs = Float(layer.decayMs)
+        p.decayCurve = layer.decayCurve
+        p.isFullDecay = layer.isFullDecay
         return p
     }
 
@@ -584,17 +585,27 @@ final class AudioEngine: ObservableObject {
         scheduleAutosave()
     }
 
-    func setLayerRelease(_ ms: Double, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+    func setLayerDecay(_ ms: Double, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
-        let clamped = min(max(ms, 5.0), ChannelLayer.fullReleaseSentinelMs)
-        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].releaseMs = clamped
+        let clamped = min(max(ms, 5.0), ChannelLayer.fullDecaySentinelMs)
+        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].decayMs = clamped
         pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
-    func setLayerReleaseFull(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
-        setLayerRelease(ChannelLayer.fullReleaseSentinelMs, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+    func setLayerDecayFull(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        setLayerDecay(ChannelLayer.fullDecaySentinelMs, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+    }
+
+    func setLayerDecayCurve(_ curve: Float, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let clamped = min(max(curve, -1.0), 1.0)
+        // Gentle center snap so hitting true Linear (0.0) is effortless on touch
+        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].decayCurve = abs(clamped) < 0.025 ? 0.0 : clamped
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
     }
 
     func setLayerOneShot(_ enabled: Bool, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
@@ -861,7 +872,8 @@ final class AudioEngine: ObservableObject {
             pitchSemitones: layer.pitchSemitones,
             steppedPitch: layer.steppedPitch,
             attackMs: layer.attackMs,
-            releaseMs: layer.releaseMs,
+            decayMs: layer.decayMs,
+            decayCurve: layer.decayCurve,
             velocityMin: layer.velocityMin,
             velocityMax: layer.velocityMax
         )
@@ -921,7 +933,8 @@ final class AudioEngine: ObservableObject {
             channels[channelIndex].slots[sIdx].layers[layerIndex].steppedPitch = cfg.steppedPitch
             if !channels[channelIndex].envelopeLocked || scope == .settings {
                 channels[channelIndex].slots[sIdx].layers[layerIndex].attackMs = cfg.attackMs
-                channels[channelIndex].slots[sIdx].layers[layerIndex].releaseMs = cfg.releaseMs
+                channels[channelIndex].slots[sIdx].layers[layerIndex].decayMs = cfg.decayMs
+                channels[channelIndex].slots[sIdx].layers[layerIndex].decayCurve = cfg.decayCurve
             }
             channels[channelIndex].slots[sIdx].layers[layerIndex].velocityMin = cfg.velocityMin
             channels[channelIndex].slots[sIdx].layers[layerIndex].velocityMax = cfg.velocityMax
@@ -957,7 +970,7 @@ final class AudioEngine: ObservableObject {
 
     func buildKitState(name: String? = nil) -> KitState {
         KitState(
-            schemaVersion: 3,
+            schemaVersion: 4,
             kitName: name ?? currentKitName,
             savedAt: Date(),
             bpm: bpm,
@@ -1161,11 +1174,12 @@ final class AudioEngine: ObservableObject {
                     layer.highShelfHardCut = s.highShelfHardCut
                     layer.attackMs = min(max(s.attackMs, 0.0), 500.0)
 
-                    if state.schemaVersion < 3 && s.releaseMs >= 1995.0 {
-                        layer.releaseMs = ChannelLayer.fullReleaseSentinelMs
+                    if state.schemaVersion < 3 && s.decayMs >= 1995.0 {
+                        layer.decayMs = ChannelLayer.fullDecaySentinelMs
                     } else {
-                        layer.releaseMs = min(max(s.releaseMs, 5.0), ChannelLayer.fullReleaseSentinelMs)
+                        layer.decayMs = min(max(s.decayMs, 5.0), ChannelLayer.fullDecaySentinelMs)
                     }
+                    layer.decayCurve = min(max(s.decayCurve, -1.0), 1.0)
 
                     if let rel = s.relativeSampleFile {
                         let sampleURL = storage.sampleFileURL(for: rel)
@@ -1688,7 +1702,8 @@ final class AudioEngine: ObservableObject {
 
         if !channels[chIdx].envelopeLocked {
             channels[chIdx].slots[sIdx].layers[lIdx].attackMs = 0.0
-            channels[chIdx].slots[sIdx].layers[lIdx].releaseMs = ChannelLayer.fullReleaseSentinelMs
+            channels[chIdx].slots[sIdx].layers[lIdx].decayMs = ChannelLayer.fullDecaySentinelMs
+            channels[chIdx].slots[sIdx].layers[lIdx].decayCurve = 0.0
         }
 
         pushLayerSampleToDSP(channelIndex: chIdx, slot: slot, layerIndex: lIdx)

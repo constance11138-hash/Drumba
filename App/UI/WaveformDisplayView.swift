@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - Waveform Display with True-Edge Trim Handles & Sample-Capped AR Curve
+// MARK: - Waveform Display with True-Edge Trim Handles & Live AD Curve
 
 struct WaveformDisplayView: View {
     private enum TrimHandle {
@@ -23,7 +23,7 @@ struct WaveformDisplayView: View {
         let layer = audio.channels[channelIndex].slots[sIdx].layers[layerIndex]
         let bins = layer.waveformBins
         let trimmedMs = layer.trimmedDurationMs
-        let displayedReleaseMs = min(layer.releaseMs, layer.maxReleaseMs)
+        let displayedDecayMs = min(layer.decayMs, layer.maxDecayMs)
 
         GeometryReader { geo in
             let w = max(1, geo.size.width)
@@ -80,14 +80,15 @@ struct WaveformDisplayView: View {
                             lineWidth: 2
                         )
 
-                        let curve = arCurvePath(
+                        let curve = adCurvePath(
                             startX: cStartX,
                             endX: cEndX,
                             height: ch,
                             totalMs: trimmedMs,
                             attackMs: layer.attackMs,
-                            releaseMs: layer.releaseMs,
-                            isFullRelease: layer.isFullRelease
+                            decayMs: layer.decayMs,
+                            decayCurve: layer.decayCurve,
+                            isFullDecay: layer.isFullDecay
                         )
                         context.stroke(
                             curve,
@@ -151,15 +152,16 @@ struct WaveformDisplayView: View {
                     trimPill(label: "END")
                         .position(x: min(max(endX, 16), w - 16), y: h - 10)
 
-                    let relStr = layer.isFullRelease ? "FULL" : "\(Int(round(displayedReleaseMs)))ms"
-                    Text("A: \(Int(layer.attackMs))ms  ·  R: \(relStr)")
+                    let decStr = layer.isFullDecay ? "FULL" : "\(Int(round(displayedDecayMs)))ms"
+                    let curveTag = layer.isFullDecay ? "" : " · \(DrumbaMath.decayCurveLabel(for: layer.decayCurve))"
+                    Text("A: \(Int(layer.attackMs))ms  ·  D: \(decStr)\(curveTag)")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundColor(.white.opacity(0.9))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
                         .background(Color.black.opacity(0.6))
                         .cornerRadius(4)
-                        .position(x: min(max(startX + 75, 76), w - 76), y: h - 14)
+                        .position(x: min(max(startX + 96, 98), w - 98), y: h - 14)
                         .allowsHitTesting(false)
 
                     Color.clear
@@ -224,15 +226,16 @@ struct WaveformDisplayView: View {
             .allowsHitTesting(false)
     }
 
-    /// Matches AudioEngine.renderBuffer's one-shot AR envelope (release rolls back directly from END)
-    private func arCurvePath(
+    /// Matches DrumbaDSP.c one-shot AD envelope (decay rolls back directly from END with adjustable curve)
+    private func adCurvePath(
         startX: CGFloat,
         endX: CGFloat,
         height: CGFloat,
         totalMs: Double,
         attackMs: Double,
-        releaseMs: Double,
-        isFullRelease: Bool
+        decayMs: Double,
+        decayCurve: Float,
+        isFullDecay: Bool
     ) -> Path {
         let span = max(1, endX - startX)
         let topY: CGFloat = 22
@@ -250,22 +253,22 @@ struct WaveformDisplayView: View {
             path.addLine(to: CGPoint(x: peakX, y: topY))
         }
 
-        if isFullRelease {
+        if isFullDecay {
             path.addLine(to: CGPoint(x: endX, y: topY))
             return path
         }
 
         let availableSpanX = max(0, endX - peakX)
-        let rawRelSpanX = CGFloat(releaseMs / totalMs) * span
-        let relSpanX = min(availableSpanX, rawRelSpanX)
-        let relEndX = peakX + relSpanX
+        let rawDecaySpanX = CGFloat(decayMs / totalMs) * span
+        let decaySpanX = min(availableSpanX, rawDecaySpanX)
+        let decayEndX = peakX + decaySpanX
 
-        if relSpanX > 0.5 {
-            let steps = 28
+        if decaySpanX > 0.5 {
+            let steps = 36
             for i in 1...steps {
-                let t = CGFloat(i) / CGFloat(steps)
-                let x = peakX + relSpanX * t
-                let env = pow(max(0.0, 1.0 - Double(t)), 2.2)
+                let t = Double(i) / Double(steps)
+                let x = peakX + decaySpanX * CGFloat(t)
+                let env = DrumbaMath.decayCurveGain(progress: t, curve: decayCurve)
                 let y = botY - CGFloat(env) * ampH
                 path.addLine(to: CGPoint(x: x, y: y))
             }
@@ -273,8 +276,8 @@ struct WaveformDisplayView: View {
             path.addLine(to: CGPoint(x: peakX, y: botY))
         }
 
-        if relEndX < endX {
-            path.addLine(to: CGPoint(x: relEndX, y: botY))
+        if decayEndX < endX {
+            path.addLine(to: CGPoint(x: decayEndX, y: botY))
             path.addLine(to: CGPoint(x: endX, y: botY))
         }
 
