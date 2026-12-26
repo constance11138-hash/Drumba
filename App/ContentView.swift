@@ -4,7 +4,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var audio = AudioEngine()
+    @ObservedObject var audio: AudioEngine
     @State private var showSaveKitSheet = false
 
     private let panelDark = Color(red: 0.09, green: 0.10, blue: 0.12)
@@ -37,10 +37,7 @@ struct ContentView: View {
     private var topHeaderBar: some View {
         HStack(spacing: 12) {
             Button(action: {
-                audio.isPlaying.toggle()
-                if !audio.isPlaying {
-                    audio.stopAll()
-                }
+                audio.togglePlayback()
             }) {
                 Image(systemName: audio.isPlaying ? "stop.fill" : "play.fill")
                     .font(.system(size: 15, weight: .bold))

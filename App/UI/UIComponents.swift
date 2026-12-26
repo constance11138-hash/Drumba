@@ -335,24 +335,15 @@ struct VelocityZonesSheet: View {
 
         let autoSplitBinding = Binding<Bool>(
             get: { audio.channels[channelIndex].slots[sIdx].autoSplitVelocity },
-            set: {
-                audio.channels[channelIndex].slots[sIdx].autoSplitVelocity = $0
-                audio.scheduleAutosave()
-            }
+            set: { audio.setAutoSplitVelocity($0, channelIndex: channelIndex, slot: slot) }
         )
         let velVolBinding = Binding<Bool>(
             get: { audio.channels[channelIndex].slots[sIdx].velocityToVolume },
-            set: {
-                audio.channels[channelIndex].slots[sIdx].velocityToVolume = $0
-                audio.scheduleAutosave()
-            }
+            set: { audio.setVelocityToVolume($0, channelIndex: channelIndex, slot: slot) }
         )
         let testVelBinding = Binding<Double>(
             get: { Double(audio.channels[channelIndex].slots[sIdx].testVelocity) },
-            set: {
-                audio.channels[channelIndex].slots[sIdx].testVelocity = Int(round($0))
-                audio.scheduleAutosave()
-            }
+            set: { audio.setTestVelocity(Int(round($0)), channelIndex: channelIndex, slot: slot) }
         )
 
         VStack(alignment: .leading, spacing: 14) {
@@ -389,19 +380,11 @@ struct VelocityZonesSheet: View {
 
                     let minBinding = Binding<Int>(
                         get: { audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMin },
-                        set: { newVal in
-                            let currentMax = audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMax
-                            audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMin = min(max(1, newVal), currentMax)
-                            audio.scheduleAutosave()
-                        }
+                        set: { audio.setLayerVelocityRange(min: $0, channelIndex: channelIndex, slot: slot, layerIndex: lIdx) }
                     )
                     let maxBinding = Binding<Int>(
                         get: { audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMax },
-                        set: { newVal in
-                            let currentMin = audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMin
-                            audio.channels[channelIndex].slots[sIdx].layers[lIdx].velocityMax = max(min(127, newVal), currentMin)
-                            audio.scheduleAutosave()
-                        }
+                        set: { audio.setLayerVelocityRange(max: $0, channelIndex: channelIndex, slot: slot, layerIndex: lIdx) }
                     )
 
                     HStack(spacing: 12) {
@@ -453,9 +436,7 @@ struct VelocityZonesSheet: View {
                     ForEach([32, 64, 96, 127], id: \.self) { vel in
                         Button("Hit \(vel)") {
                             audio.setLayerPlayMode(.velocity, for: channelIndex, slot: slot)
-                            audio.channels[channelIndex].slots[sIdx].testVelocity = vel
-                            audio.triggerChannel(channelIndex, velocity: Float(vel) / 127.0)
-                            audio.scheduleAutosave()
+                            audio.setTestVelocity(vel, channelIndex: channelIndex, slot: slot, triggerPreview: true)
                         }
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.white)

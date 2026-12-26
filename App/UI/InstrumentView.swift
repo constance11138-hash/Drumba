@@ -1,5 +1,4 @@
 import SwiftUI
-import AVFoundation
 import UniformTypeIdentifiers
 
 // MARK: - Reusable Instrument Interface (Shared by Standalone App & Future AUv3)
@@ -89,7 +88,7 @@ struct InstrumentView: View {
                     layer: target.layerIndex
                 )
             case .failure(let error):
-                audio.lastError = "Import error: \(error.localizedDescription)"
+                audio.reportError("Import error: \(error.localizedDescription)")
             }
             importTarget = nil
         }
@@ -174,9 +173,7 @@ struct InstrumentView: View {
             HStack(spacing: 4) {
                 let ch = audio.channels[chIdx]
                 Button(action: {
-                    audio.channels[chIdx].isSoloed.toggle()
-                    audio.applyMixStates()
-                    audio.scheduleAutosave()
+                    audio.toggleChannelSolo(channelIndex: chIdx)
                 }) {
                     Text("SOLO")
                         .font(.system(size: 10, weight: .bold))
@@ -191,9 +188,7 @@ struct InstrumentView: View {
                 }
 
                 Button(action: {
-                    audio.channels[chIdx].isMuted.toggle()
-                    audio.applyMixStates()
-                    audio.scheduleAutosave()
+                    audio.toggleChannelMute(channelIndex: chIdx)
                 }) {
                     Text("MUTE")
                         .font(.system(size: 10, weight: .bold))
@@ -213,13 +208,7 @@ struct InstrumentView: View {
     private func bankButton(title: String, bank: Int) -> some View {
         let isSelected = audio.selectedBank == bank
         return Button(action: {
-            audio.selectedBank = bank
-            let base = bank * 8
-            if audio.selectedChannelId < base || audio.selectedChannelId >= base + 8 {
-                audio.selectChannel(base)
-            } else {
-                audio.scheduleAutosave()
-            }
+            audio.selectBank(bank, autoSelectChannel: true)
         }) {
             Text(title)
                 .font(.system(size: 11, weight: .bold))
@@ -487,9 +476,7 @@ struct InstrumentView: View {
         let gainBinding = Binding<Double>(
             get: { Double(audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].gainTrimDb) },
             set: { newVal in
-                audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].gainTrimDb = Float(newVal)
-                audio.updateEQNode(for: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                audio.scheduleAutosave()
+                audio.setLayerGainTrim(Float(newVal), channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
             }
         )
         let gainLabel = abs(layer.gainTrimDb) < 0.05
@@ -552,9 +539,7 @@ struct InstrumentView: View {
                     .tint(amber)
 
                 Button(action: {
-                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].gainTrimDb = 0.0
-                    audio.updateEQNode(for: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                    audio.scheduleAutosave()
+                    audio.setLayerGainTrim(0.0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 }) {
                     Text(gainLabel)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -571,9 +556,7 @@ struct InstrumentView: View {
                     Section("Test Hit Velocity") {
                         ForEach([32, 64, 96, 127], id: \.self) { vel in
                             Button {
-                                audio.channels[chIdx].slots[sIdx].testVelocity = vel
-                                audio.triggerChannel(chIdx, velocity: Float(vel) / 127.0)
-                                audio.scheduleAutosave()
+                                audio.setTestVelocity(vel, channelIndex: chIdx, slot: activeSlot, triggerPreview: true)
                             } label: {
                                 if slotData.testVelocity == vel {
                                     Label("Vel \(vel)", systemImage: "checkmark")
@@ -633,8 +616,7 @@ struct InstrumentView: View {
 
                 Menu("Velocity Split Settings") {
                     Button {
-                        audio.channels[chIdx].slots[sIdx].autoSplitVelocity.toggle()
-                        audio.scheduleAutosave()
+                        audio.toggleAutoSplitVelocity(channelIndex: chIdx, slot: activeSlot)
                     } label: {
                         if slotData.autoSplitVelocity {
                             Label("Auto-Split Loaded Layers", systemImage: "checkmark")
@@ -644,8 +626,7 @@ struct InstrumentView: View {
                     }
 
                     Button {
-                        audio.channels[chIdx].slots[sIdx].velocityToVolume.toggle()
-                        audio.scheduleAutosave()
+                        audio.toggleVelocityToVolume(channelIndex: chIdx, slot: activeSlot)
                     } label: {
                         if slotData.velocityToVolume {
                             Label("Velocity → Volume", systemImage: "checkmark")
@@ -688,8 +669,7 @@ struct InstrumentView: View {
 
                 Menu("Channel Playback & Routing") {
                     Button {
-                        audio.channels[chIdx].slots[sIdx].monoRetrigger.toggle()
-                        audio.scheduleAutosave()
+                        audio.toggleMonoRetrigger(channelIndex: chIdx, slot: activeSlot)
                     } label: {
                         if slotData.monoRetrigger {
                             Label("Mono Retrigger", systemImage: "checkmark")
@@ -700,8 +680,7 @@ struct InstrumentView: View {
 
                     Menu("Choke Group") {
                         Button {
-                            audio.channels[chIdx].chokeGroup = nil
-                            audio.scheduleAutosave()
+                            audio.setChannelChokeGroup(nil, channelIndex: chIdx)
                         } label: {
                             if ch.chokeGroup == nil {
                                 Label("Off", systemImage: "checkmark")
@@ -711,8 +690,7 @@ struct InstrumentView: View {
                         }
                         ForEach(1...4, id: \.self) { grp in
                             Button {
-                                audio.channels[chIdx].chokeGroup = grp
-                                audio.scheduleAutosave()
+                                audio.setChannelChokeGroup(grp, channelIndex: chIdx)
                             } label: {
                                 if ch.chokeGroup == grp {
                                     Label("Group \(grp)", systemImage: "checkmark")
@@ -725,8 +703,7 @@ struct InstrumentView: View {
 
                     Menu("Output Bus (AUv3 Ready)") {
                         Button {
-                            audio.channels[chIdx].outputBus = 0
-                            audio.scheduleAutosave()
+                            audio.setChannelOutputBus(0, channelIndex: chIdx)
                         } label: {
                             if ch.outputBus == 0 {
                                 Label("Main (0)", systemImage: "checkmark")
@@ -736,8 +713,7 @@ struct InstrumentView: View {
                         }
                         ForEach(1..<AudioEngine.channelCount, id: \.self) { bus in
                             Button {
-                                audio.channels[chIdx].outputBus = bus
-                                audio.scheduleAutosave()
+                                audio.setChannelOutputBus(bus, channelIndex: chIdx)
                             } label: {
                                 if ch.outputBus == bus {
                                     Label("Bus \(bus)", systemImage: "checkmark")
@@ -794,13 +770,7 @@ struct InstrumentView: View {
             Rectangle().fill(borderDark).frame(width: 1, height: 32)
 
             modeToggle("One-Shot", isActive: layer.oneShotEnabled) {
-                let next = !audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].oneShotEnabled
-                audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].oneShotEnabled = next
-                if next {
-                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].loopEnabled = false
-                    audio.stopChannel(chIdx)
-                }
-                audio.scheduleAutosave()
+                audio.setLayerOneShot(!layer.oneShotEnabled, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
             }
 
             Button(action: {
@@ -911,11 +881,7 @@ struct InstrumentView: View {
 
         let attackBinding = Binding<Double>(
             get: { audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].attackMs },
-            set: {
-                audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].attackMs = $0
-                audio.scheduleLayerBufferRebuild(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                audio.scheduleAutosave()
-            }
+            set: { audio.setLayerAttack($0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx) }
         )
         let releaseSliderBinding = Binding<Double>(
             get: {
@@ -930,13 +896,11 @@ struct InstrumentView: View {
                 let curMax = max(minRel + 1.0, audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].maxReleaseMs)
                 let curSpan = max(1.0, curMax - minRel)
                 if sliderVal >= fullSnapThreshold {
-                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].releaseMs = ChannelLayer.fullReleaseSentinelMs
+                    audio.setLayerReleaseFull(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 } else {
                     let norm = min(max(sliderVal / fullSnapThreshold, 0.0), 1.0)
-                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].releaseMs = minRel + norm * curSpan
+                    audio.setLayerRelease(minRel + norm * curSpan, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 }
-                audio.scheduleLayerBufferRebuild(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                audio.scheduleAutosave()
             }
         )
 
@@ -950,8 +914,7 @@ struct InstrumentView: View {
                     .foregroundColor(.gray)
                 Spacer()
                 Button(action: {
-                    audio.channels[chIdx].envelopeLocked.toggle()
-                    audio.scheduleAutosave()
+                    audio.toggleChannelEnvelopeLock(channelIndex: chIdx)
                 }) {
                     Image(systemName: ch.envelopeLocked ? "lock.fill" : "lock.open")
                         .font(.system(size: 12))
@@ -973,7 +936,7 @@ struct InstrumentView: View {
                         .foregroundColor(.gray)
                     Spacer()
                     Button(action: {
-                        attackBinding.wrappedValue = 0.0
+                        audio.setLayerAttack(0.0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                     }) {
                         Text("A: \(Int(layer.attackMs))ms")
                             .font(.system(size: 11, design: .monospaced))
@@ -991,7 +954,7 @@ struct InstrumentView: View {
                         .foregroundColor(.gray)
                     Spacer()
                     Button(action: {
-                        releaseSliderBinding.wrappedValue = 1.0
+                        audio.setLayerReleaseFull(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                     }) {
                         Text(layer.isFullRelease ? "R: FULL" : "R: \(Int(round(displayedReleaseMs)))ms")
                             .font(.system(size: 11, design: .monospaced))
@@ -1020,12 +983,7 @@ struct InstrumentView: View {
         let pitchBinding = Binding<Double>(
             get: { Double(audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchSemitones) },
             set: { newVal in
-                audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchSemitones = Float(newVal)
-                if abs(newVal) >= 0.01 && !audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchEnabled {
-                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchEnabled = true
-                }
-                audio.updatePitchNode(for: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                audio.scheduleAutosave()
+                audio.setLayerPitch(Float(newVal), autoEnable: true, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
             }
         )
 
@@ -1057,18 +1015,10 @@ struct InstrumentView: View {
 
             HStack(spacing: 8) {
                 modeToggle("Loop", isActive: layer.loopEnabled) {
-                    let next = !audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].loopEnabled
-                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].loopEnabled = next
-                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].oneShotEnabled = !next
-                    if !next {
-                        audio.stopChannel(chIdx)
-                    }
-                    audio.scheduleAutosave()
+                    audio.setLayerLoop(!layer.loopEnabled, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 }
                 modeToggle("Reverse", isActive: layer.reverseEnabled) {
-                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].reverseEnabled.toggle()
-                    audio.scheduleLayerBufferRebuild(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                    audio.scheduleAutosave()
+                    audio.toggleLayerReverse(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 }
                 Spacer()
             }
@@ -1080,9 +1030,7 @@ struct InstrumentView: View {
                         .foregroundColor(.gray)
                     Spacer()
                     Button(action: {
-                        audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchSemitones = 0.0
-                        audio.updatePitchNode(for: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                        audio.scheduleAutosave()
+                        audio.setLayerPitch(0.0, autoEnable: false, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                     }) {
                         Text(
                             pitchOn
@@ -1105,13 +1053,7 @@ struct InstrumentView: View {
 
             HStack(spacing: 8) {
                 modeToggle("Stepped", isActive: layer.steppedPitch) {
-                    audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].steppedPitch.toggle()
-                    if audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].steppedPitch {
-                        audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchSemitones =
-                            round(audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchSemitones)
-                        audio.updatePitchNode(for: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                    }
-                    audio.scheduleAutosave()
+                    audio.toggleLayerSteppedPitch(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 }
                 Spacer()
                 Text("VARISPEED")
@@ -1132,19 +1074,11 @@ struct InstrumentView: View {
         let ch = audio.channels[chIdx]
         let volBinding = Binding<Double>(
             get: { Double(audio.channels[chIdx].volume) },
-            set: {
-                audio.channels[chIdx].volume = Float($0)
-                audio.applyMixStates()
-                audio.scheduleAutosave()
-            }
+            set: { audio.setChannelVolume(Float($0), channelIndex: chIdx) }
         )
         let panBinding = Binding<Double>(
             get: { Double(audio.channels[chIdx].pan) },
-            set: {
-                audio.channels[chIdx].pan = Float($0)
-                audio.applyMixStates()
-                audio.scheduleAutosave()
-            }
+            set: { audio.setChannelPan(Float($0), channelIndex: chIdx) }
         )
         let panLabel: String = {
             let v = Int(round(ch.pan * 100))
@@ -1175,7 +1109,7 @@ struct InstrumentView: View {
                     .font(.system(size: 8, weight: .bold, design: .monospaced))
                     .foregroundColor(.gray)
                 Button(action: {
-                    volBinding.wrappedValue = Double(AudioEngine.unityFaderPosition)
+                    audio.setChannelVolume(AudioEngine.unityFaderPosition, channelIndex: chIdx)
                 }) {
                     Text(AudioEngine.faderDbLabel(for: ch.volume))
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -1204,7 +1138,7 @@ struct InstrumentView: View {
                         .foregroundColor(.gray)
                     Spacer()
                     Button(action: {
-                        panBinding.wrappedValue = 0.0
+                        audio.setChannelPan(0.0, channelIndex: chIdx)
                     }) {
                         Text(panLabel)
                             .font(.system(size: 9, weight: .bold, design: .monospaced))

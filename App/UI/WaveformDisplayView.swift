@@ -197,15 +197,10 @@ struct WaveformDisplayView: View {
 
                                     switch handle {
                                     case .start:
-                                        let pct = min(max(rawPct, 0.0), currentLayer.trimEnd - 0.03)
-                                        audio.channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart = pct
+                                        audio.setLayerTrim(start: rawPct, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
                                     case .end:
-                                        let pct = max(min(rawPct, 1.0), currentLayer.trimStart + 0.03)
-                                        audio.channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd = pct
+                                        audio.setLayerTrim(end: rawPct, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
                                     }
-
-                                    audio.scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
-                                    audio.scheduleAutosave()
                                 }
                                 .onEnded { _ in
                                     activeTrimHandle = nil

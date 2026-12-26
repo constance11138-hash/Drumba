@@ -90,22 +90,22 @@ final class AudioEngine: ObservableObject {
     // Isolated meter store (does NOT trigger AudioEngine.objectWillChange)
     let meters = MeterStore()
 
-    @Published var isReady = false
-    @Published var lastError: String?
-    @Published var statusMessage: String?
-    @Published var activePads: Set<Int> = []
-    @Published var activeLayerFlash: [Int: Set<Int>] = [:]
-    @Published var auditionFlash: AuditionSlotRef? = nil
-    @Published var channels: [DrumChannel] = []
-    @Published var selectedChannelId: Int = 0
-    @Published var selectedBank: Int = 0 // 0 = Bank 1 (1-8), 1 = Bank 2 (9-16)
-    @Published var globalAuditionSlot: AuditionSlot = .main
-    @Published var centerViewMode: CenterViewMode = .waveform
-    @Published var isPlaying = false
-    @Published var bpm: Double = 133.0
-    @Published var currentKitName: String = "SONG KIT"
-    @Published var savedKitNames: [String] = []
-    @Published var clipboard = LayerClipboard()
+    @Published private(set) var isReady = false
+    @Published private(set) var lastError: String?
+    @Published private(set) var statusMessage: String?
+    @Published private(set) var activePads: Set<Int> = []
+    @Published private(set) var activeLayerFlash: [Int: Set<Int>] = [:]
+    @Published private(set) var auditionFlash: AuditionSlotRef? = nil
+    @Published private(set) var channels: [DrumChannel] = []
+    @Published private(set) var selectedChannelId: Int = 0
+    @Published private(set) var selectedBank: Int = 0 // 0 = Bank 1 (1-8), 1 = Bank 2 (9-16)
+    @Published private(set) var globalAuditionSlot: AuditionSlot = .main
+    @Published private(set) var centerViewMode: CenterViewMode = .waveform
+    @Published private(set) var isPlaying = false
+    @Published private(set) var bpm: Double = 133.0
+    @Published private(set) var currentKitName: String = "SONG KIT"
+    @Published private(set) var savedKitNames: [String] = []
+    @Published private(set) var clipboard = LayerClipboard()
 
     private static let defaultNames = [
         "KICK", "SNARE", "HH OPEN", "HH CLOSED", "RIMSHOT", "COWBELL", "TOM", "CYMBAL",
@@ -142,9 +142,8 @@ final class AudioEngine: ObservableObject {
 
         storage.ensureDirectories()
         setupChannels()
-        setupAudioSession()
         setupEngine()
-        registerAudioLifecycleObservers()
+        registerEngineConfigObserver()
         refreshSavedKitList()
 
         // Avoid wasted startup synthesis when a saved session restores cleanly
@@ -208,7 +207,38 @@ final class AudioEngine: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
     }
 
-    // MARK: - Default Channel, Engine Setup & Lifecycle Recovery
+    func reportError(_ message: String) {
+        lastError = message
+    }
+
+    // MARK: - Host Lifecycle Hooks (Called by StandaloneAudioHost)
+
+    func suspendAudio() {
+        stopAll()
+        engine.pause()
+    }
+
+    func resumeAudio() {
+        startEngineIfNeeded()
+        reinstallCurrentMeterTap()
+    }
+
+    func recoverAudioAfterRouteChange() {
+        stopAll()
+        startEngineIfNeeded()
+        syncAllGraphsToGlobalSlot()
+        applyMixStates()
+        reinstallCurrentMeterTap()
+    }
+
+    func togglePlayback() {
+        isPlaying.toggle()
+        if !isPlaying {
+            stopAll()
+        }
+    }
+
+    // MARK: - Default Channel & Audio Graph Setup
 
     private func makeDefaultChannelArray() -> [DrumChannel] {
         return (0..<Self.channelCount).map { i in
@@ -219,7 +249,6 @@ final class AudioEngine: ObservableObject {
                 chokeGroup: (i == 2 || i == 3) ? 2 : (i == 8 ? 1 : nil),
                 outputBus: i
             )
-            // MAIN slot gets starter hit in L1 (EQ and Pitch start bypassed); A/B/C start empty
             ch.slots[0].layers[0].sampleName = "\(Self.defaultNames[i].replacingOccurrences(of: "/", with: "_"))_Init.wav"
             ch.slots[0].layers[0].syntheticStarterIndex = i
             ch.slots[0].layers[0].isEnabled = true
@@ -231,22 +260,9 @@ final class AudioEngine: ObservableObject {
         channels = makeDefaultChannelArray()
     }
 
-    private func setupAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try? session.setPreferredSampleRate(Self.sampleRate)
-            try? session.setPreferredIOBufferDuration(0.0058) // ~256 frames for tight finger drumming
-            try session.setActive(true)
-        } catch {
-            lastError = "Audio session error: \(error.localizedDescription)"
-        }
-    }
-
     private func setupEngine() {
         let mainMixer = engine.mainMixerNode
 
-        // Configure master peak limiter (fast 2ms attack, 40ms decay, 0 dB pre-gain)
         AudioUnitSetParameter(masterLimiter.audioUnit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.002, 0)
         AudioUnitSetParameter(masterLimiter.audioUnit, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.04, 0)
         AudioUnitSetParameter(masterLimiter.audioUnit, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, 0.0, 0)
@@ -288,7 +304,6 @@ final class AudioEngine: ObservableObject {
             graphs.append(ChannelGraph(layers: chains, layerMixer: layerMixer, outMixer: outMixer))
         }
 
-        // Route masterBusMixer -> masterLimiter -> mainMixerNode (mainMixerNode adapts to any HW sample rate)
         engine.connect(masterBusMixer, to: masterLimiter, format: canonicalFormat)
         engine.connect(masterLimiter, to: mainMixer, format: canonicalFormat)
 
@@ -319,61 +334,286 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    private func registerAudioLifecycleObservers() {
-        let nc = NotificationCenter.default
-
-        let intObs = nc.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(),
-            queue: .main
-        ) { [weak self] note in
-            self?.handleAudioInterruption(note)
-        }
-
-        let routeObs = nc.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance(),
-            queue: .main
-        ) { [weak self] _ in
-            self?.recoverEngineAfterRouteOrConfigChange()
-        }
-
-        let cfgObs = nc.addObserver(
+    private func registerEngineConfigObserver() {
+        let cfgObs = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: .main
         ) { [weak self] _ in
-            self?.recoverEngineAfterRouteOrConfigChange()
+            self?.recoverAudioAfterRouteChange()
         }
-
-        observers = [intObs, routeObs, cfgObs]
+        observers = [cfgObs]
     }
 
-    private func handleAudioInterruption(_ notification: Notification) {
-        guard let info = notification.userInfo,
-              let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+    // MARK: - Centralized Parameter & State Setters (UI + Future AUParameterTree Funnel)
 
-        switch type {
-        case .began:
-            stopAll()
-            engine.pause()
-        case .ended:
-            try? AVAudioSession.sharedInstance().setActive(true)
-            startEngineIfNeeded()
-            reinstallCurrentMeterTap()
-        @unknown default:
-            break
+    func selectBank(_ bank: Int, autoSelectChannel: Bool = true) {
+        let clamped = min(max(bank, 0), 1)
+        selectedBank = clamped
+        if autoSelectChannel {
+            let base = clamped * 8
+            if selectedChannelId < base || selectedChannelId >= base + 8 {
+                selectChannel(base)
+                return
+            }
         }
+        scheduleAutosave()
     }
 
-    private func recoverEngineAfterRouteOrConfigChange() {
-        stopAll()
-        try? AVAudioSession.sharedInstance().setActive(true)
-        startEngineIfNeeded()
-        syncAllGraphsToGlobalSlot()
+    func setChannelVolume(_ value: Float, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].volume = min(max(value, 0.0), 1.0)
         applyMixStates()
-        reinstallCurrentMeterTap()
+        scheduleAutosave()
+    }
+
+    func setChannelPan(_ value: Float, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].pan = min(max(value, -1.0), 1.0)
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func toggleChannelSolo(channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].isSoloed.toggle()
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func toggleChannelMute(channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].isMuted.toggle()
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func toggleChannelEnvelopeLock(channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].envelopeLocked.toggle()
+        scheduleAutosave()
+    }
+
+    func setChannelChokeGroup(_ group: Int?, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].chokeGroup = group
+        scheduleAutosave()
+    }
+
+    func setChannelOutputBus(_ bus: Int, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].outputBus = min(max(bus, 0), Self.channelCount - 1)
+        scheduleAutosave()
+    }
+
+    func setAutoSplitVelocity(_ enabled: Bool, channelIndex: Int, slot: AuditionSlot) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].slots[slot.rawValue].autoSplitVelocity = enabled
+        scheduleAutosave()
+    }
+
+    func toggleAutoSplitVelocity(channelIndex: Int, slot: AuditionSlot) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].slots[slot.rawValue].autoSplitVelocity.toggle()
+        scheduleAutosave()
+    }
+
+    func setVelocityToVolume(_ enabled: Bool, channelIndex: Int, slot: AuditionSlot) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].slots[slot.rawValue].velocityToVolume = enabled
+        scheduleAutosave()
+    }
+
+    func toggleVelocityToVolume(channelIndex: Int, slot: AuditionSlot) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].slots[slot.rawValue].velocityToVolume.toggle()
+        scheduleAutosave()
+    }
+
+    func setTestVelocity(_ velocity: Int, channelIndex: Int, slot: AuditionSlot, triggerPreview: Bool = false) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        let clamped = min(max(velocity, 1), 127)
+        channels[channelIndex].slots[slot.rawValue].testVelocity = clamped
+        if triggerPreview {
+            triggerChannel(channelIndex, velocity: Float(clamped) / 127.0)
+        }
+        scheduleAutosave()
+    }
+
+    func toggleMonoRetrigger(channelIndex: Int, slot: AuditionSlot) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].slots[slot.rawValue].monoRetrigger.toggle()
+        scheduleAutosave()
+    }
+
+    func setLayerGainTrim(_ db: Float, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].gainTrimDb = min(max(db, -24.0), 12.0)
+        updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
+    }
+
+    func setLayerTrim(start: Double? = nil, end: Double? = nil, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = slot.rawValue
+        if let start = start {
+            let curEnd = channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd
+            channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart = min(max(start, 0.0), curEnd - 0.03)
+        }
+        if let end = end {
+            let curStart = channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart
+            channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd = max(min(end, 1.0), curStart + 0.03)
+        }
+        scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
+    }
+
+    func setLayerAttack(_ ms: Double, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].attackMs = min(max(ms, 0.0), 500.0)
+        scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
+    }
+
+    func setLayerRelease(_ ms: Double, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let clamped = min(max(ms, 5.0), ChannelLayer.fullReleaseSentinelMs)
+        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].releaseMs = clamped
+        scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
+    }
+
+    func setLayerReleaseFull(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        setLayerRelease(ChannelLayer.fullReleaseSentinelMs, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+    }
+
+    func setLayerOneShot(_ enabled: Bool, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = slot.rawValue
+        channels[channelIndex].slots[sIdx].layers[layerIndex].oneShotEnabled = enabled
+        if enabled {
+            channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnabled = false
+            stopChannel(channelIndex)
+        }
+        scheduleAutosave()
+    }
+
+    func setLayerLoop(_ enabled: Bool, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = slot.rawValue
+        channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnabled = enabled
+        channels[channelIndex].slots[sIdx].layers[layerIndex].oneShotEnabled = !enabled
+        if !enabled {
+            stopChannel(channelIndex)
+        }
+        scheduleAutosave()
+    }
+
+    func toggleLayerReverse(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].reverseEnabled.toggle()
+        scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
+    }
+
+    func setLayerPitch(_ semitones: Float, autoEnable: Bool = true, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = slot.rawValue
+        let clamped = min(max(semitones, -12.0), 12.0)
+        channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones = clamped
+        if autoEnable && abs(clamped) >= 0.01 && !channels[channelIndex].slots[sIdx].layers[layerIndex].pitchEnabled {
+            channels[channelIndex].slots[sIdx].layers[layerIndex].pitchEnabled = true
+        }
+        updatePitchNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
+    }
+
+    func toggleLayerSteppedPitch(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = slot.rawValue
+        channels[channelIndex].slots[sIdx].layers[layerIndex].steppedPitch.toggle()
+        if channels[channelIndex].slots[sIdx].layers[layerIndex].steppedPitch {
+            channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones =
+                round(channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones)
+            updatePitchNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+        }
+        scheduleAutosave()
+    }
+
+    func setLayerVelocityRange(min minVal: Int? = nil, max maxVal: Int? = nil, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = slot.rawValue
+        if let minVal = minVal {
+            let curMax = channels[channelIndex].slots[sIdx].layers[layerIndex].velocityMax
+            channels[channelIndex].slots[sIdx].layers[layerIndex].velocityMin = Swift.min(Swift.max(1, minVal), curMax)
+        }
+        if let maxVal = maxVal {
+            let curMin = channels[channelIndex].slots[sIdx].layers[layerIndex].velocityMin
+            channels[channelIndex].slots[sIdx].layers[layerIndex].velocityMax = Swift.max(Swift.min(127, maxVal), curMin)
+        }
+        scheduleAutosave()
+    }
+
+    func setLayerLowEQ(freq: Float, gain: Float, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = slot.rawValue
+        let clampedFreq = min(max(freq, 30.0), 600.0)
+        let clampedGain = min(max(gain, -24.0), 12.0)
+        channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfFreq = clampedFreq
+        channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfGain = clampedGain
+        channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfHardCut = (clampedGain <= -23.5)
+        if !channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
+            channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
+        }
+        updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
+    }
+
+    func setLayerPeakEQ(freq: Float? = nil, gain: Float? = nil, q: Float? = nil, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = slot.rawValue
+        if let freq = freq {
+            channels[channelIndex].slots[sIdx].layers[layerIndex].peakFreq = min(max(freq, 120.0), 12000.0)
+        }
+        if let gain = gain {
+            channels[channelIndex].slots[sIdx].layers[layerIndex].peakGain = min(max(gain, -24.0), 12.0)
+        }
+        if let q = q {
+            channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ = min(max(q, 0.3), 4.0)
+        }
+        if !channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
+            channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
+        }
+        updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
+    }
+
+    func setLayerHighEQ(freq: Float, gain: Float, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = slot.rawValue
+        let clampedFreq = min(max(freq, 2000.0), 18000.0)
+        let clampedGain = min(max(gain, -24.0), 12.0)
+        channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfFreq = clampedFreq
+        channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfGain = clampedGain
+        channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfHardCut = (clampedGain <= -23.5)
+        if !channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
+            channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
+        }
+        updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
     }
 
     // MARK: - View Mode & Audition Kit Switching
@@ -1036,7 +1276,6 @@ final class AudioEngine: ObservableObject {
                 self.graphs[old].outMixer.removeTap(onBus: 0)
             }
 
-            // Reset decay state immediately so switching lanes leaves no ghost meter
             self.smoothedMeter = 0.0
             for i in 0..<self.smoothedBars.count { self.smoothedBars[i] = 0.0 }
             let zeros = self.smoothedBars
@@ -1083,7 +1322,6 @@ final class AudioEngine: ObservableObject {
         let hasCh1 = buffer.format.channelCount > 1
         let ch1 = hasCh1 ? channelData[1] : ch0
 
-        // Scan ENTIRE delivered tap buffer so fast hits inside ~100ms chunks never miss the meter
         var maxAbs: Float = 0.0
         var maxIdx: Int = 0
         var sumSq: Float = 0.0
@@ -1412,7 +1650,6 @@ final class AudioEngine: ObservableObject {
         let dstL = dstData[0]
         let dstR = dstData[1]
 
-        // 1. Copy (or reverse-copy) trimmed region into stereo buffer
         if reverseEnabled {
             for i in 0..<outFrames {
                 let srcIdx = endFrame - 1 - i
@@ -1429,7 +1666,6 @@ final class AudioEngine: ObservableObject {
             }
         }
 
-        // 2. Attack ramp: 0ms at trimStart==0 preserves full drum punch; 0.4ms de-click only when cutting mid-wave
         let declickScale = max(1.0, pitchRatio)
         let minAttackFrames = (startFrame > 0 || reverseEnabled) ? Int(sr * 0.0004 * declickScale) : 0
         let attackFrames = min(outFrames, max(minAttackFrames, Int((attackMs / 1000.0) * sr)))
@@ -1443,7 +1679,6 @@ final class AudioEngine: ObservableObject {
             vDSP_vmul(dstR, 1, env, 1, dstR, 1, vDSP_Length(attackFrames))
         }
 
-        // 3. One-Shot Release tail (capped to trimmed sample length so it rolls back directly from END)
         if releaseMs < (ChannelLayer.fullReleaseSentinelMs - 5.0) {
             let relStart = min(attackFrames, outFrames)
             let availableRelFrames = max(0, outFrames - relStart)
@@ -1467,7 +1702,6 @@ final class AudioEngine: ObservableObject {
             }
         }
 
-        // 4. Tiny 0.5ms safety de-click at the final sample edge so trimmed ends never pop
         let finalFrames = Int(out.frameLength)
         let tailFade = min(finalFrames / 2, max(16, Int(sr * 0.0005 * declickScale)))
         if tailFade > 1 {

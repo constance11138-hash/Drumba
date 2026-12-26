@@ -121,9 +121,7 @@ struct AuditionManagerOverlay: View {
                     let ch = audio.channels[min(max(audio.selectedChannelId, 0), max(0, audio.channels.count - 1))]
                     HStack(spacing: 4) {
                         Button(action: {
-                            audio.channels[ch.id].isSoloed.toggle()
-                            audio.applyMixStates()
-                            audio.scheduleAutosave()
+                            audio.toggleChannelSolo(channelIndex: ch.id)
                         }) {
                             Text("SOLO")
                                 .font(.system(size: 10, weight: .bold))
@@ -135,9 +133,7 @@ struct AuditionManagerOverlay: View {
                         }
 
                         Button(action: {
-                            audio.channels[ch.id].isMuted.toggle()
-                            audio.applyMixStates()
-                            audio.scheduleAutosave()
+                            audio.toggleChannelMute(channelIndex: ch.id)
                         }) {
                             Text("MUTE")
                                 .font(.system(size: 10, weight: .bold))
@@ -193,8 +189,7 @@ struct AuditionManagerOverlay: View {
     private func bankToggle(_ title: String, bank: Int) -> some View {
         let isSelected = audio.selectedBank == bank
         return Button(action: {
-            audio.selectedBank = bank
-            audio.scheduleAutosave()
+            audio.selectBank(bank, autoSelectChannel: false)
         }) {
             Text(title)
                 .font(.system(size: 11, weight: .bold))

@@ -28,12 +28,7 @@ struct PreEQDisplayView: View {
         let qBinding = Binding<Double>(
             get: { Double(audio.channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ) },
             set: {
-                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ = Float($0)
-                if !audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
-                    audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
-                }
-                audio.updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-                audio.scheduleAutosave()
+                audio.setLayerPeakEQ(q: Float($0), channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
             }
         )
 
@@ -128,14 +123,13 @@ struct PreEQDisplayView: View {
                         DragGesture(minimumDistance: 0).onChanged { value in
                             let newFreq = freqForX(value.location.x, width: w)
                             let newGain = gainForY(value.location.y, height: h)
-                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfFreq = min(max(newFreq, 30), 600)
-                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfGain = newGain
-                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfHardCut = (newGain <= -23.5)
-                            if !audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
-                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
-                            }
-                            audio.updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-                            audio.scheduleAutosave()
+                            audio.setLayerLowEQ(
+                                freq: newFreq,
+                                gain: newGain,
+                                channelIndex: channelIndex,
+                                slot: slot,
+                                layerIndex: layerIndex
+                            )
                         }
                     )
 
@@ -148,13 +142,13 @@ struct PreEQDisplayView: View {
                             DragGesture(minimumDistance: 0).onChanged { value in
                                 let newFreq = freqForX(value.location.x, width: w)
                                 let newGain = gainForY(value.location.y, height: h)
-                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].peakFreq = min(max(newFreq, 120), 12000)
-                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].peakGain = newGain
-                                if !audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
-                                    audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
-                                }
-                                audio.updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-                                audio.scheduleAutosave()
+                                audio.setLayerPeakEQ(
+                                    freq: newFreq,
+                                    gain: newGain,
+                                    channelIndex: channelIndex,
+                                    slot: slot,
+                                    layerIndex: layerIndex
+                                )
                             }
                         )
 
@@ -170,14 +164,13 @@ struct PreEQDisplayView: View {
                         DragGesture(minimumDistance: 0).onChanged { value in
                             let newFreq = freqForX(value.location.x, width: w)
                             let newGain = gainForY(value.location.y, height: h)
-                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfFreq = min(max(newFreq, 2000), 18000)
-                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfGain = newGain
-                            audio.channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfHardCut = (newGain <= -23.5)
-                            if !audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
-                                audio.channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
-                            }
-                            audio.updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-                            audio.scheduleAutosave()
+                            audio.setLayerHighEQ(
+                                freq: newFreq,
+                                gain: newGain,
+                                channelIndex: channelIndex,
+                                slot: slot,
+                                layerIndex: layerIndex
+                            )
                         }
                     )
                 }
