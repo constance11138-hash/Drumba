@@ -1,0 +1,555 @@
+import Foundation
+import AVFoundation
+import Combine
+
+enum DrumbaConstants {
+    static let channelCount = 16
+    static let layerCount = 4
+    static let unityFaderPosition: Float = 0.78
+    static let spectrumBarCount = 32
+    static let waveformBinCount = 100
+}
+
+enum AuditionSlot: Int, CaseIterable, Identifiable, Codable {
+    case main = 0
+    case a = 1
+    case b = 2
+    case c = 3
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .main: return "MAIN"
+        case .a: return "A"
+        case .b: return "B"
+        case .c: return "C"
+        }
+    }
+
+    var columnTitle: String {
+        switch self {
+        case .main: return "MAIN"
+        case .a: return "AUDITION A"
+        case .b: return "AUDITION B"
+        case .c: return "AUDITION C"
+        }
+    }
+
+    static var auditionColumns: [AuditionSlot] { [.a, .b, .c] }
+}
+
+struct AuditionSlotRef: Equatable, Identifiable {
+    let channelIndex: Int
+    let slot: AuditionSlot
+
+    var id: String { "\(channelIndex)-\(slot.rawValue)" }
+}
+
+enum LayerPlayMode: String, CaseIterable, Identifiable, Codable {
+    case stack = "Stack (All Loaded)"
+    case cycle = "Cycle (1→2→3→4)"
+    case random = "Random"
+    case randomNoRepeat = "Random (No Repeat)"
+    case velocity = "Velocity Split"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .stack: return "STACK"
+        case .cycle: return "CYCLE"
+        case .random: return "RAND"
+        case .randomNoRepeat: return "RND-NR"
+        case .velocity: return "VEL"
+        }
+    }
+}
+
+enum CopyScope {
+    case sound
+    case settings
+    case soundAndSettings
+}
+
+struct LayerSoundData {
+    var sampleName: String
+    var relativeSampleFile: String?
+    var syntheticStarterIndex: Int?
+    var rawBuffer: AVAudioPCMBuffer?
+    var renderedBuffer: AVAudioPCMBuffer?
+    var waveformBins: [Float]
+    var trimStart: Double
+    var trimEnd: Double
+    var reverseEnabled: Bool
+    var loopEnabled: Bool
+    var oneShotEnabled: Bool
+}
+
+struct LayerSettingsData {
+    var eqEnabled: Bool
+    var gainTrimDb: Float
+    var lowShelfFreq: Float
+    var lowShelfGain: Float
+    var lowShelfHardCut: Bool
+    var peakFreq: Float
+    var peakGain: Float
+    var peakQ: Float
+    var highShelfFreq: Float
+    var highShelfGain: Float
+    var highShelfHardCut: Bool
+    var pitchEnabled: Bool
+    var pitchSemitones: Float
+    var steppedPitch: Bool
+    var attackMs: Double
+    var releaseMs: Double
+    var velocityMin: Int
+    var velocityMax: Int
+}
+
+struct LayerClipboard {
+    var sound: LayerSoundData? = nil
+    var settings: LayerSettingsData? = nil
+    var sourceLabel: String = ""
+
+    var hasSound: Bool { sound != nil }
+    var hasSettings: Bool { settings != nil }
+    var hasBoth: Bool { sound != nil && settings != nil }
+
+    var summary: String {
+        if hasBoth { return "Sound + Settings (\(sourceLabel))" }
+        if hasSound { return "Sound (\(sourceLabel))" }
+        if hasSettings { return "Settings (\(sourceLabel))" }
+        return "Empty"
+    }
+}
+
+struct ChannelLayer {
+    static let fullReleaseSentinelMs: Double = 60_000.0
+
+    var sampleName: String = "Empty"
+    var relativeSampleFile: String? = nil
+    var syntheticStarterIndex: Int? = nil
+    var rawBuffer: AVAudioPCMBuffer? = nil
+    var renderedBuffer: AVAudioPCMBuffer? = nil
+    var waveformBins: [Float] = []
+
+    var isEnabled: Bool = false
+    var eqEnabled: Bool = false
+    var pitchEnabled: Bool = false
+
+    var trimStart: Double = 0.0
+    var trimEnd: Double = 1.0
+    var loopEnabled: Bool = false
+    var reverseEnabled: Bool = false
+    var gainTrimDb: Float = 0.0
+    var pitchSemitones: Float = 0.0
+    var steppedPitch: Bool = false
+    var oneShotEnabled: Bool = true
+
+    var velocityMin: Int = 1
+    var velocityMax: Int = 127
+
+    var lowShelfFreq: Float = 80.0
+    var lowShelfGain: Float = 0.0
+    var lowShelfHardCut: Bool = false
+    var peakFreq: Float = 1200.0
+    var peakGain: Float = 0.0
+    var peakQ: Float = 1.2
+    var highShelfFreq: Float = 8500.0
+    var highShelfGain: Float = 0.0
+    var highShelfHardCut: Bool = false
+
+    var attackMs: Double = 0.0
+    var releaseMs: Double = ChannelLayer.fullReleaseSentinelMs
+
+    var hasAudio: Bool {
+        renderedBuffer != nil || rawBuffer != nil
+    }
+
+    var isFullRelease: Bool {
+        releaseMs >= (ChannelLayer.fullReleaseSentinelMs - 5.0)
+    }
+
+    var rawDurationMs: Double {
+        guard let buf = rawBuffer else { return 250.0 }
+        return Double(buf.frameLength) / max(1.0, buf.format.sampleRate) * 1000.0
+    }
+
+    var trimmedDurationMs: Double {
+        max(5.0, rawDurationMs * max(0.01, trimEnd - trimStart))
+    }
+
+    var maxReleaseMs: Double {
+        max(5.0, trimmedDurationMs - min(attackMs, max(0.0, trimmedDurationMs - 5.0)))
+    }
+}
+
+struct AuditionSlotData {
+    var layers: [ChannelLayer]
+    var activeLayerIndex: Int = 0
+    var editLayerIndex: Int = 0
+    var layerPlayMode: LayerPlayMode = .stack
+    var autoSplitVelocity: Bool = true
+    var velocityToVolume: Bool = true
+    var testVelocity: Int = 100
+    var monoRetrigger: Bool = true
+    var roundRobinCursor: Int = 0
+    var lastTriggeredLayer: Int? = nil
+    var lastVelocity: Int = 100
+
+    static func empty() -> AuditionSlotData {
+        let defaultZones: [(Int, Int)] = [(1, 32), (33, 64), (65, 96), (97, 127)]
+        var layers = Array(repeating: ChannelLayer(), count: DrumbaConstants.layerCount)
+        for l in 0..<DrumbaConstants.layerCount {
+            layers[l].velocityMin = defaultZones[l].0
+            layers[l].velocityMax = defaultZones[l].1
+        }
+        return AuditionSlotData(layers: layers)
+    }
+
+    var primaryLayerIndex: Int? {
+        if let enabledIdx = layers.firstIndex(where: { $0.isEnabled && $0.hasAudio }) {
+            return enabledIdx
+        }
+        return layers.firstIndex(where: { $0.hasAudio })
+    }
+
+    var hasAudio: Bool {
+        primaryLayerIndex != nil
+    }
+
+    var primarySampleName: String {
+        guard let idx = primaryLayerIndex else { return "Empty" }
+        return layers[idx].sampleName
+    }
+
+    var primaryWaveformBins: [Float] {
+        guard let idx = primaryLayerIndex else { return [] }
+        return layers[idx].waveformBins
+    }
+
+    var activeLayerCount: Int {
+        layers.filter { $0.isEnabled && $0.renderedBuffer != nil }.count
+    }
+}
+
+struct DrumChannel: Identifiable {
+    let id: Int
+    var name: String
+    let colorHex: String
+    var chokeGroup: Int?
+    var outputBus: Int
+    var volume: Float = DrumbaConstants.unityFaderPosition
+    var pan: Float = 0.0
+    var isMuted: Bool = false
+    var isSoloed: Bool = false
+    var envelopeLocked: Bool = false
+
+    var slots: [AuditionSlotData] = (0..<4).map { _ in AuditionSlotData.empty() }
+}
+
+enum CenterViewMode {
+    case waveform
+    case preEQ
+}
+
+// MARK: - Isolated Metering Store (Prevents Full-Screen SwiftUI Redraws)
+
+final class MeterStore: ObservableObject {
+    @Published var level: Float = 0.0
+    @Published var spectrumBars: [Float] = Array(repeating: 0.0, count: DrumbaConstants.spectrumBarCount)
+}
+
+// MARK: - Audio Taper & Conversion Math (Shared Between UI, Engine & AUv3)
+
+enum DrumbaMath {
+    static func faderGain(for normalized: Float) -> Float {
+        let v = min(max(normalized, 0.0), 1.0)
+        if v <= 0.001 { return 0.0 }
+        let db = faderDb(for: v)
+        return pow(10.0, db / 20.0)
+    }
+
+    static func faderDb(for normalized: Float) -> Float {
+        let v = min(max(normalized, 0.0), 1.0)
+        if v <= 0.001 { return -96.0 }
+        let unity = DrumbaConstants.unityFaderPosition
+        if v >= unity {
+            let t = (v - unity) / (1.0 - unity)
+            return t * 6.0
+        } else {
+            let t = v / unity
+            return -60.0 * pow(1.0 - t, 1.8)
+        }
+    }
+
+    static func faderDbLabel(for normalized: Float) -> String {
+        if normalized <= 0.001 { return "-∞ dB" }
+        let db = faderDb(for: normalized)
+        if abs(db) < 0.05 { return "0.0 dB" }
+        return String(format: "%+.1f dB", db)
+    }
+
+    static func octaveBandwidth(forQ q: Float) -> Float {
+        let safeQ = max(Double(q), 0.2)
+        let bw = (2.0 / log(2.0)) * asinh(1.0 / (2.0 * safeQ))
+        return Float(min(max(bw, 0.05), 5.0))
+    }
+}
+
+// MARK: - Codable Save State Schema v3 (Reusable for AUv3 fullState)
+
+struct LayerState: Codable {
+    var sampleName: String
+    var relativeSampleFile: String?
+    var isSyntheticStarter: Bool
+    var syntheticStarterIndex: Int?
+
+    var isEnabled: Bool
+    var eqEnabled: Bool
+    var pitchEnabled: Bool
+
+    var trimStart: Double
+    var trimEnd: Double
+    var loopEnabled: Bool
+    var reverseEnabled: Bool
+    var gainTrimDb: Float
+    var pitchSemitones: Float
+    var steppedPitch: Bool
+    var oneShotEnabled: Bool
+
+    var velocityMin: Int
+    var velocityMax: Int
+
+    var lowShelfFreq: Float
+    var lowShelfGain: Float
+    var lowShelfHardCut: Bool
+    var peakFreq: Float
+    var peakGain: Float
+    var peakQ: Float
+    var highShelfFreq: Float
+    var highShelfGain: Float
+    var highShelfHardCut: Bool
+
+    var attackMs: Double
+    var releaseMs: Double
+
+    init(from layer: ChannelLayer) {
+        self.sampleName = layer.sampleName
+        self.relativeSampleFile = layer.relativeSampleFile
+        self.isSyntheticStarter = layer.syntheticStarterIndex != nil
+        self.syntheticStarterIndex = layer.syntheticStarterIndex
+        self.isEnabled = layer.isEnabled
+        self.eqEnabled = layer.eqEnabled
+        self.pitchEnabled = layer.pitchEnabled
+        self.trimStart = layer.trimStart
+        self.trimEnd = layer.trimEnd
+        self.loopEnabled = layer.loopEnabled
+        self.reverseEnabled = layer.reverseEnabled
+        self.gainTrimDb = layer.gainTrimDb
+        self.pitchSemitones = layer.pitchSemitones
+        self.steppedPitch = layer.steppedPitch
+        self.oneShotEnabled = layer.oneShotEnabled
+        self.velocityMin = layer.velocityMin
+        self.velocityMax = layer.velocityMax
+        self.lowShelfFreq = layer.lowShelfFreq
+        self.lowShelfGain = layer.lowShelfGain
+        self.lowShelfHardCut = layer.lowShelfHardCut
+        self.peakFreq = layer.peakFreq
+        self.peakGain = layer.peakGain
+        self.peakQ = layer.peakQ
+        self.highShelfFreq = layer.highShelfFreq
+        self.highShelfGain = layer.highShelfGain
+        self.highShelfHardCut = layer.highShelfHardCut
+        self.attackMs = layer.attackMs
+        self.releaseMs = layer.releaseMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sampleName = try c.decodeIfPresent(String.self, forKey: .sampleName) ?? "Empty"
+        self.relativeSampleFile = try c.decodeIfPresent(String.self, forKey: .relativeSampleFile)
+        self.syntheticStarterIndex = try c.decodeIfPresent(Int.self, forKey: .syntheticStarterIndex)
+        self.isSyntheticStarter = try c.decodeIfPresent(Bool.self, forKey: .isSyntheticStarter) ?? (self.syntheticStarterIndex != nil)
+
+        self.trimStart = try c.decodeIfPresent(Double.self, forKey: .trimStart) ?? 0.0
+        self.trimEnd = try c.decodeIfPresent(Double.self, forKey: .trimEnd) ?? 1.0
+        self.loopEnabled = try c.decodeIfPresent(Bool.self, forKey: .loopEnabled) ?? false
+        self.reverseEnabled = try c.decodeIfPresent(Bool.self, forKey: .reverseEnabled) ?? false
+        self.gainTrimDb = try c.decodeIfPresent(Float.self, forKey: .gainTrimDb) ?? 0.0
+        self.pitchSemitones = try c.decodeIfPresent(Float.self, forKey: .pitchSemitones) ?? 0.0
+        self.steppedPitch = try c.decodeIfPresent(Bool.self, forKey: .steppedPitch) ?? false
+        self.oneShotEnabled = try c.decodeIfPresent(Bool.self, forKey: .oneShotEnabled) ?? true
+
+        self.velocityMin = try c.decodeIfPresent(Int.self, forKey: .velocityMin) ?? 1
+        self.velocityMax = try c.decodeIfPresent(Int.self, forKey: .velocityMax) ?? 127
+
+        self.lowShelfFreq = try c.decodeIfPresent(Float.self, forKey: .lowShelfFreq) ?? 80.0
+        self.lowShelfGain = try c.decodeIfPresent(Float.self, forKey: .lowShelfGain) ?? 0.0
+        self.lowShelfHardCut = try c.decodeIfPresent(Bool.self, forKey: .lowShelfHardCut) ?? false
+        self.peakFreq = try c.decodeIfPresent(Float.self, forKey: .peakFreq) ?? 1200.0
+        self.peakGain = try c.decodeIfPresent(Float.self, forKey: .peakGain) ?? 0.0
+        self.peakQ = try c.decodeIfPresent(Float.self, forKey: .peakQ) ?? 1.2
+        self.highShelfFreq = try c.decodeIfPresent(Float.self, forKey: .highShelfFreq) ?? 8500.0
+        self.highShelfGain = try c.decodeIfPresent(Float.self, forKey: .highShelfGain) ?? 0.0
+        self.highShelfHardCut = try c.decodeIfPresent(Bool.self, forKey: .highShelfHardCut) ?? false
+
+        self.attackMs = try c.decodeIfPresent(Double.self, forKey: .attackMs) ?? 0.0
+        self.releaseMs = try c.decodeIfPresent(Double.self, forKey: .releaseMs) ?? ChannelLayer.fullReleaseSentinelMs
+
+        let hasSavedSample = (self.relativeSampleFile != nil) || self.isSyntheticStarter || (self.syntheticStarterIndex != nil)
+        let nonDefaultEQ =
+            self.lowShelfHardCut || abs(self.lowShelfGain) >= 0.1 ||
+            abs(self.peakGain) >= 0.1 ||
+            self.highShelfHardCut || abs(self.highShelfGain) >= 0.1
+        let nonDefaultPitch = abs(self.pitchSemitones) >= 0.01
+
+        self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? hasSavedSample
+        self.eqEnabled = try c.decodeIfPresent(Bool.self, forKey: .eqEnabled) ?? (hasSavedSample && nonDefaultEQ)
+        self.pitchEnabled = try c.decodeIfPresent(Bool.self, forKey: .pitchEnabled) ?? (hasSavedSample && nonDefaultPitch)
+    }
+}
+
+struct AuditionSlotState: Codable {
+    var activeLayerIndex: Int
+    var editLayerIndex: Int
+    var layerPlayMode: LayerPlayMode
+    var autoSplitVelocity: Bool
+    var velocityToVolume: Bool
+    var testVelocity: Int
+    var monoRetrigger: Bool
+    var layers: [LayerState]
+
+    init(from slot: AuditionSlotData) {
+        self.activeLayerIndex = slot.activeLayerIndex
+        self.editLayerIndex = slot.editLayerIndex
+        self.layerPlayMode = slot.layerPlayMode
+        self.autoSplitVelocity = slot.autoSplitVelocity
+        self.velocityToVolume = slot.velocityToVolume
+        self.testVelocity = slot.testVelocity
+        self.monoRetrigger = slot.monoRetrigger
+        self.layers = slot.layers.map { LayerState(from: $0) }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.activeLayerIndex = try c.decodeIfPresent(Int.self, forKey: .activeLayerIndex) ?? 0
+        self.editLayerIndex = try c.decodeIfPresent(Int.self, forKey: .editLayerIndex) ?? 0
+        self.layerPlayMode = try c.decodeIfPresent(LayerPlayMode.self, forKey: .layerPlayMode) ?? .stack
+        self.autoSplitVelocity = try c.decodeIfPresent(Bool.self, forKey: .autoSplitVelocity) ?? true
+        self.velocityToVolume = try c.decodeIfPresent(Bool.self, forKey: .velocityToVolume) ?? true
+        self.testVelocity = try c.decodeIfPresent(Int.self, forKey: .testVelocity) ?? 100
+        self.monoRetrigger = try c.decodeIfPresent(Bool.self, forKey: .monoRetrigger) ?? true
+        self.layers = try c.decodeIfPresent([LayerState].self, forKey: .layers) ?? []
+    }
+}
+
+struct ChannelState: Codable {
+    var id: Int
+    var name: String
+    var chokeGroup: Int?
+    var outputBus: Int
+    var volume: Float
+    var pan: Float
+    var isMuted: Bool
+    var isSoloed: Bool
+    var envelopeLocked: Bool
+    var auditionSlots: [AuditionSlotState]
+
+    init(from ch: DrumChannel) {
+        self.id = ch.id
+        self.name = ch.name
+        self.chokeGroup = ch.chokeGroup
+        self.outputBus = ch.outputBus
+        self.volume = ch.volume
+        self.pan = ch.pan
+        self.isMuted = ch.isMuted
+        self.isSoloed = ch.isSoloed
+        self.envelopeLocked = ch.envelopeLocked
+        self.auditionSlots = ch.slots.map { AuditionSlotState(from: $0) }
+    }
+
+    private enum LegacyKeys: String, CodingKey {
+        case monoRetrigger, activeLayerIndex, editLayerIndex, layerPlayMode
+        case autoSplitVelocity, velocityToVolume, testVelocity, layers
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(Int.self, forKey: .id)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? "CH \(self.id + 1)"
+        self.chokeGroup = try c.decodeIfPresent(Int.self, forKey: .chokeGroup)
+        self.outputBus = try c.decodeIfPresent(Int.self, forKey: .outputBus) ?? self.id
+        self.volume = try c.decodeIfPresent(Float.self, forKey: .volume) ?? DrumbaConstants.unityFaderPosition
+        self.pan = try c.decodeIfPresent(Float.self, forKey: .pan) ?? 0.0
+        self.isMuted = try c.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        self.isSoloed = try c.decodeIfPresent(Bool.self, forKey: .isSoloed) ?? false
+        self.envelopeLocked = try c.decodeIfPresent(Bool.self, forKey: .envelopeLocked) ?? false
+
+        if let slots = try c.decodeIfPresent([AuditionSlotState].self, forKey: .auditionSlots), !slots.isEmpty {
+            self.auditionSlots = slots
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+            var mainSlot = AuditionSlotData.empty()
+            mainSlot.activeLayerIndex = try legacy.decodeIfPresent(Int.self, forKey: .activeLayerIndex) ?? 0
+            mainSlot.editLayerIndex = try legacy.decodeIfPresent(Int.self, forKey: .editLayerIndex) ?? 0
+            mainSlot.layerPlayMode = try legacy.decodeIfPresent(LayerPlayMode.self, forKey: .layerPlayMode) ?? .stack
+            mainSlot.autoSplitVelocity = try legacy.decodeIfPresent(Bool.self, forKey: .autoSplitVelocity) ?? true
+            mainSlot.velocityToVolume = try legacy.decodeIfPresent(Bool.self, forKey: .velocityToVolume) ?? true
+            mainSlot.testVelocity = try legacy.decodeIfPresent(Int.self, forKey: .testVelocity) ?? 100
+            mainSlot.monoRetrigger = try legacy.decodeIfPresent(Bool.self, forKey: .monoRetrigger) ?? true
+            var slotState = AuditionSlotState(from: mainSlot)
+            slotState.layers = try legacy.decodeIfPresent([LayerState].self, forKey: .layers) ?? []
+            self.auditionSlots = [
+                slotState,
+                AuditionSlotState(from: .empty()),
+                AuditionSlotState(from: .empty()),
+                AuditionSlotState(from: .empty())
+            ]
+        }
+    }
+}
+
+struct KitState: Codable {
+    var schemaVersion: Int
+    var kitName: String
+    var savedAt: Date
+    var bpm: Double
+    var selectedChannelId: Int
+    var selectedBank: Int
+    var globalAuditionSlot: AuditionSlot
+    var channels: [ChannelState]
+
+    init(
+        schemaVersion: Int,
+        kitName: String,
+        savedAt: Date,
+        bpm: Double,
+        selectedChannelId: Int,
+        selectedBank: Int,
+        globalAuditionSlot: AuditionSlot,
+        channels: [ChannelState]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.kitName = kitName
+        self.savedAt = savedAt
+        self.bpm = bpm
+        self.selectedChannelId = selectedChannelId
+        self.selectedBank = selectedBank
+        self.globalAuditionSlot = globalAuditionSlot
+        self.channels = channels
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.kitName = try c.decodeIfPresent(String.self, forKey: .kitName) ?? "SONG KIT"
+        self.savedAt = try c.decodeIfPresent(Date.self, forKey: .savedAt) ?? Date()
+        self.bpm = try c.decodeIfPresent(Double.self, forKey: .bpm) ?? 133.0
+        self.selectedChannelId = try c.decodeIfPresent(Int.self, forKey: .selectedChannelId) ?? 0
+        self.selectedBank = try c.decodeIfPresent(Int.self, forKey: .selectedBank) ?? 0
+        self.globalAuditionSlot = try c.decodeIfPresent(AuditionSlot.self, forKey: .globalAuditionSlot) ?? .main
+        self.channels = try c.decodeIfPresent([ChannelState].self, forKey: .channels) ?? []
+    }
+}
