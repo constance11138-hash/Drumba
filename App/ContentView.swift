@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVFoundation
 import UniformTypeIdentifiers
 
@@ -422,65 +423,68 @@ struct ContentView: View {
         let isTriggered = audio.activePads.contains(idx)
         let activeCount = slotData.activeLayerCount
 
-        return Button(action: {
-            audio.selectChannel(idx)
-            audio.triggerChannel(idx)
-        }) {
-            HStack(spacing: 6) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(ch.name)
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor((ch.isMuted || activeCount == 0) ? .gray : .white)
-                        .lineLimit(1)
-                    HStack(spacing: 4) {
-                        Text("CH \(idx + 1)")
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundColor(.gray)
-                        if slotData.activeLayerIndex == -1 && slotData.layerPlayMode != .stack {
-                            Text(slotData.layerPlayMode.shortLabel)
-                                .font(.system(size: 7, weight: .bold))
-                                .foregroundColor(.cyan)
-                        }
-                        if ch.isSoloed {
-                            Text("S")
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundColor(.black)
-                                .padding(.horizontal, 3)
-                                .background(amber)
-                                .cornerRadius(2)
-                        }
-                        if ch.isMuted {
-                            Text("M")
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 3)
-                                .background(Color.red.opacity(0.8))
-                                .cornerRadius(2)
-                        }
+        return HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(ch.name)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor((ch.isMuted || activeCount == 0) ? .gray : .white)
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text("CH \(idx + 1)")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(.gray)
+                    if slotData.activeLayerIndex == -1 && slotData.layerPlayMode != .stack {
+                        Text(slotData.layerPlayMode.shortLabel)
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundColor(.cyan)
+                    }
+                    if ch.isSoloed {
+                        Text("S")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 3)
+                            .background(amber)
+                            .cornerRadius(2)
+                    }
+                    if ch.isMuted {
+                        Text("M")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 3)
+                            .background(Color.red.opacity(0.8))
+                            .cornerRadius(2)
                     }
                 }
-                Spacer()
-                Capsule()
-                    .fill(
-                        activeCount == 0
-                        ? Color.white.opacity(0.12)
-                        : (isTriggered ? amber : Color(hex: ch.colorHex).opacity(isSelected ? 0.9 : 0.35))
-                    )
-                    .frame(width: 4, height: 22)
             }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(
-                isTriggered
-                ? amber.opacity(0.28)
-                : (isSelected ? Color(red: 0.18, green: 0.15, blue: 0.11) : panelDark)
-            )
-            .cornerRadius(6)
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(isSelected ? amber : borderDark, lineWidth: isSelected ? 1.5 : 1)
-            )
+            Spacer()
+            Capsule()
+                .fill(
+                    activeCount == 0
+                    ? Color.white.opacity(0.12)
+                    : (isTriggered ? amber : Color(hex: ch.colorHex).opacity(isSelected ? 0.9 : 0.35))
+                )
+                .frame(width: 4, height: 22)
         }
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            isTriggered
+            ? amber.opacity(0.28)
+            : (isSelected ? Color(red: 0.18, green: 0.15, blue: 0.11) : panelDark)
+        )
+        .cornerRadius(6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isSelected ? amber : borderDark, lineWidth: isSelected ? 1.5 : 1)
+        )
+        .overlay(
+            TouchDownOverlay {
+                audio.triggerChannel(idx)
+                if audio.selectedChannelId != idx {
+                    audio.selectChannel(idx)
+                }
+            }
+        )
     }
 
     // MARK: - Center Panel
@@ -1661,48 +1665,49 @@ private struct AuditionManagerOverlay: View {
         let isSelected = audio.selectedChannelId == chIdx
 
         return HStack(spacing: 4) {
-            Button(action: {
-                handleSlotTap(ref, isOccupied: mainSlot.hasAudio)
-            }) {
-                HStack(spacing: 6) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(ch.name)
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(mainSlot.hasAudio ? .white : .gray)
-                            .lineLimit(1)
-                        Text(mainSlot.hasAudio ? "CH \(chIdx + 1) · MAIN" : "CH \(chIdx + 1) · EMPTY")
-                            .font(.system(size: 8, design: .monospaced))
-                            .foregroundColor(isMoving && !isSource ? amber : .gray)
-                    }
-                    Spacer(minLength: 2)
-                    if mainSlot.hasAudio {
-                        MiniWaveformView(
-                            bins: mainSlot.primaryWaveformBins,
-                            color: Color(hex: ch.colorHex),
-                            binStep: 3
-                        )
-                        .frame(width: 44, height: 22)
-                    } else {
-                        Image(systemName: "plus")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.gray.opacity(0.7))
-                    }
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(ch.name)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(mainSlot.hasAudio ? .white : .gray)
+                        .lineLimit(1)
+                    Text(mainSlot.hasAudio ? "CH \(chIdx + 1) · MAIN" : "CH \(chIdx + 1) · EMPTY")
+                        .font(.system(size: 8, design: .monospaced))
+                        .foregroundColor(isMoving && !isSource ? amber : .gray)
                 }
-                .padding(.horizontal, 8)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(
-                    isSource ? amber.opacity(0.28)
-                    : (isFlashing ? amber.opacity(0.32) : (isSelected ? Color(red: 0.16, green: 0.14, blue: 0.11) : panelDark))
-                )
-                .cornerRadius(6)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(
-                            isSource ? amber : (isMoving ? amber.opacity(0.55) : (isSelected ? Color(hex: ch.colorHex) : borderDark)),
-                            style: StrokeStyle(lineWidth: isSource ? 2 : 1, dash: (isMoving && !isSource) ? [4, 3] : [])
-                        )
-                )
+                Spacer(minLength: 2)
+                if mainSlot.hasAudio {
+                    MiniWaveformView(
+                        bins: mainSlot.primaryWaveformBins,
+                        color: Color(hex: ch.colorHex),
+                        binStep: 3
+                    )
+                    .frame(width: 44, height: 22)
+                } else {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.gray.opacity(0.7))
+                }
             }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                isSource ? amber.opacity(0.28)
+                : (isFlashing ? amber.opacity(0.32) : (isSelected ? Color(red: 0.16, green: 0.14, blue: 0.11) : panelDark))
+            )
+            .cornerRadius(6)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(
+                        isSource ? amber : (isMoving ? amber.opacity(0.55) : (isSelected ? Color(hex: ch.colorHex) : borderDark)),
+                        style: StrokeStyle(lineWidth: isSource ? 2 : 1, dash: (isMoving && !isSource) ? [4, 3] : [])
+                    )
+            )
+            .overlay(
+                TouchDownOverlay {
+                    handleSlotTap(ref, isOccupied: mainSlot.hasAudio)
+                }
+            )
 
             if mainSlot.hasAudio && !isMoving {
                 Button(action: {
@@ -1761,30 +1766,31 @@ private struct AuditionManagerOverlay: View {
             }
         } else {
             ZStack(alignment: .bottomLeading) {
-                Button(action: {
-                    handleSlotTap(ref, isOccupied: true)
-                }) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(
-                                isSource ? amber.opacity(0.22)
-                                : (isFlashing ? amber.opacity(0.25) : panelDark)
-                            )
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(
+                            isSource ? amber.opacity(0.22)
+                            : (isFlashing ? amber.opacity(0.25) : panelDark)
+                        )
 
-                        MiniWaveformView(bins: data.primaryWaveformBins, color: waveColor, binStep: 2)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .opacity(isSource ? 0.55 : 0.92)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7)
-                            .stroke(
-                                isSource ? amber : (isMoving ? amber.opacity(0.55) : borderDark),
-                                style: StrokeStyle(lineWidth: isSource ? 2 : 1, dash: (isMoving && !isSource) ? [4, 3] : [])
-                            )
-                    )
+                    MiniWaveformView(bins: data.primaryWaveformBins, color: waveColor, binStep: 2)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .opacity(isSource ? 0.55 : 0.92)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(
+                            isSource ? amber : (isMoving ? amber.opacity(0.55) : borderDark),
+                            style: StrokeStyle(lineWidth: isSource ? 2 : 1, dash: (isMoving && !isSource) ? [4, 3] : [])
+                        )
+                )
+                .overlay(
+                    TouchDownOverlay {
+                        handleSlotTap(ref, isOccupied: true)
+                    }
+                )
                 .contextMenu {
                     Button {
                         moveSource = ref
@@ -1883,10 +1889,14 @@ private struct AuditionManagerOverlay: View {
         }
 
         if isOccupied {
-            audio.selectChannel(ref.channelIndex)
             audio.triggerChannel(ref.channelIndex, slotOverride: ref.slot)
+            if audio.selectedChannelId != ref.channelIndex {
+                audio.selectChannel(ref.channelIndex)
+            }
         } else {
-            onRequestImport(ImportTarget(channelIndex: ref.channelIndex, slot: ref.slot, layerIndex: 0))
+            DispatchQueue.main.async {
+                onRequestImport(ImportTarget(channelIndex: ref.channelIndex, slot: ref.slot, layerIndex: 0))
+            }
         }
     }
 }
@@ -2761,6 +2771,42 @@ struct VerticalFaderView: View {
     }
 }
 
+// MARK: - Zero-Latency Multi-Touch Press Overlay (Fires on Contact)
+
+private struct TouchDownOverlay: UIViewRepresentable {
+    let onTouchDown: () -> Void
+
+    func makeUIView(context: Context) -> TouchDownUIView {
+        let view = TouchDownUIView()
+        view.onTouchDown = onTouchDown
+        return view
+    }
+
+    func updateUIView(_ uiView: TouchDownUIView, context: Context) {
+        uiView.onTouchDown = onTouchDown
+    }
+
+    final class TouchDownUIView: UIView {
+        var onTouchDown: (() -> Void)?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isMultipleTouchEnabled = true
+            isExclusiveTouch = false
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesBegan(touches, with: event)
+            onTouchDown?()
+        }
+    }
+}
+
 extension Color {
     init(hex: String) {
         let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
@@ -2771,4 +2817,4 @@ extension Color {
         let b = Double(int & 0xFF) / 255.0
         self.init(red: r, green: g, blue: b)
     }
-} 
+}
