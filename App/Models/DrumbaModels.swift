@@ -77,7 +77,6 @@ struct LayerSoundData {
     var relativeSampleFile: String?
     var syntheticStarterIndex: Int?
     var rawBuffer: AVAudioPCMBuffer?
-    var renderedBuffer: AVAudioPCMBuffer?
     var waveformBins: [Float]
     var trimStart: Double
     var trimEnd: Double
@@ -131,7 +130,6 @@ struct ChannelLayer {
     var relativeSampleFile: String? = nil
     var syntheticStarterIndex: Int? = nil
     var rawBuffer: AVAudioPCMBuffer? = nil
-    var renderedBuffer: AVAudioPCMBuffer? = nil
     var waveformBins: [Float] = []
 
     var isEnabled: Bool = false
@@ -163,8 +161,13 @@ struct ChannelLayer {
     var attackMs: Double = 0.0
     var releaseMs: Double = ChannelLayer.fullReleaseSentinelMs
 
+    /// Compatibility alias (zero extra RAM: DSP reads rawBuffer live with trim/reverse/AR)
+    var renderedBuffer: AVAudioPCMBuffer? {
+        rawBuffer
+    }
+
     var hasAudio: Bool {
-        renderedBuffer != nil || rawBuffer != nil
+        rawBuffer != nil
     }
 
     var isFullRelease: Bool {
@@ -230,7 +233,7 @@ struct AuditionSlotData {
     }
 
     var activeLayerCount: Int {
-        layers.filter { $0.isEnabled && $0.renderedBuffer != nil }.count
+        layers.filter { $0.isEnabled && $0.hasAudio }.count
     }
 }
 
@@ -254,11 +257,13 @@ enum CenterViewMode {
     case preEQ
 }
 
-// MARK: - Isolated Metering Store (Prevents Full-Screen SwiftUI Redraws)
+// MARK: - Isolated Metering & Telemetry Store (Prevents Full-Screen SwiftUI Redraws)
 
 final class MeterStore: ObservableObject {
     @Published var level: Float = 0.0
     @Published var spectrumBars: [Float] = Array(repeating: 0.0, count: DrumbaConstants.spectrumBarCount)
+    @Published var dspLoad: Float = 0.0
+    @Published var cpuUsage: Float = 0.0
 }
 
 // MARK: - Audio Taper & Conversion Math (Shared Between UI, Engine & AUv3)

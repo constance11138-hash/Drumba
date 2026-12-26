@@ -2,80 +2,71 @@ import Foundation
 import AVFoundation
 import AudioToolbox
 import Accelerate
+import QuartzCore
 import Darwin
 
-// MARK: - Internal Audio Graph (16 ch × 4 layers + Master Safety Peak Limiter)
+// MARK: - CADisplayLink Proxy (Avoids Retain Cycles While Driving 60 FPS Meters)
 
-private struct LayerNodeChain {
-    let player: AVAudioPlayerNode
-    let eq: AVAudioUnitEQ
-    let varispeed: AVAudioUnitVarispeed
-}
+private final class DisplayLinkProxy: NSObject {
+    private weak var owner: AudioEngine?
+    private var displayLink: CADisplayLink?
 
-private final class ChannelGraph {
-    let layers: [LayerNodeChain]
-    let layerMixer: AVAudioMixerNode
-    let outMixer: AVAudioMixerNode
-
-    init(
-        layers: [LayerNodeChain],
-        layerMixer: AVAudioMixerNode,
-        outMixer: AVAudioMixerNode
-    ) {
-        self.layers = layers
-        self.layerMixer = layerMixer
-        self.outMixer = outMixer
+    init(owner: AudioEngine) {
+        self.owner = owner
+        super.init()
+        let link = CADisplayLink(target: self, selector: #selector(handleTick))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
     }
-}
 
-private struct RenderJobKey: Hashable {
-    let channelIndex: Int
-    let slotRaw: Int
-    let layerIndex: Int
+    @objc private func handleTick() {
+        owner?.pollMetersAndTelemetry()
+    }
+
+    func invalidate() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
 }
 
 final class AudioEngine: ObservableObject {
     static let channelCount = DrumbaConstants.channelCount
     static let layerCount = DrumbaConstants.layerCount
     static let unityFaderPosition: Float = DrumbaConstants.unityFaderPosition
-    private static let sampleRate: Double = 44100.0
+    private static let starterSampleRate: Double = 44100.0
     private static let fftSize: Int = 1024
     private static let spectrumBarCount: Int = DrumbaConstants.spectrumBarCount
     private static let waveformBinCount: Int = DrumbaConstants.waveformBinCount
 
     private let storage: KitStorage
+    private let attachHardwareOutput: Bool
+    private let dsp: OpaquePointer
     private let engine = AVAudioEngine()
-    private let masterBusMixer = AVAudioMixerNode()
-    private let masterLimiter: AVAudioUnitEffect
-    private let canonicalFormat = AVAudioFormat(
+    private var sourceNode: AVAudioSourceNode?
+    private var activeSampleRate: Double = 44100.0
+
+    private let starterFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
-        sampleRate: sampleRate,
+        sampleRate: starterSampleRate,
         channels: 2,
         interleaved: false
     )!
 
-    private var graphs: [ChannelGraph] = []
-    private var loadedGraphSlot: [Int] = Array(repeating: 0, count: channelCount)
+    // Safe main-thread buffer retirement (keeps replaced AVAudioPCMBuffer alive for >= 2 RT blocks)
+    private var retiredBuffers: [(epoch: UInt64, buffer: AVAudioPCMBuffer)] = []
 
-    // Queues & thread-safe state
-    private let tapQueue = DispatchQueue(label: "com.drumba.tapQueue", qos: .userInteractive)
-    private let renderQueue = DispatchQueue(label: "com.drumba.renderQueue", qos: .userInitiated)
-
-    // Accessed ONLY on tapQueue
-    private var tappedChannelIndex: Int? = nil
-    private var isSpectrumVisible: Bool = false
-
-    // Accessed on main thread
-    private var renderGenerations: [RenderJobKey: Int] = [:]
+    // Main-thread UI timers & lifecycle observers
+    private var displayLinkProxy: DisplayLinkProxy?
+    private var perfPollCounter: Int = 0
     private var flashTokens: [Int: Int] = [:]
     private var auditionFlashToken: Int = 0
     private var isRestoringState = false
     private var autosaveWorkItem: DispatchWorkItem?
     private var statusClearWorkItem: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
-    private var hostTimebase = mach_timebase_info_data_t()
 
-    // Pre-allocated Accelerate FFT scratch buffers (used exclusively on tapQueue -> zero heap churn)
+    // Pre-allocated Accelerate FFT scratch buffers (used exclusively on main thread at 60 Hz)
     private let log2n = vDSP_Length(10) // 2^10 = 1024
     private var fftSetup: FFTSetup?
     private var hannWindow: [Float]
@@ -85,9 +76,8 @@ final class AudioEngine: ObservableObject {
     private var tapImag: [Float]
     private var tapMagnitudes: [Float]
     private var smoothedBars: [Float]
-    private var smoothedMeter: Float = 0.0
 
-    // Isolated meter store (does NOT trigger AudioEngine.objectWillChange)
+    // Isolated meter & telemetry store (does NOT trigger AudioEngine.objectWillChange)
     let meters = MeterStore()
 
     @Published private(set) var isReady = false
@@ -116,18 +106,13 @@ final class AudioEngine: ObservableObject {
         "E63946", "F77F00", "FCBF49", "2A9D8F", "457B9D", "1D3557", "8338EC", "FF006E"
     ]
 
-    init(storage: KitStorage = KitStorage()) {
+    init(storage: KitStorage = KitStorage(), attachHardwareOutput: Bool = true) {
         self.storage = storage
-        mach_timebase_info(&hostTimebase)
-
-        let limiterDesc = AudioComponentDescription(
-            componentType: kAudioUnitType_Effect,
-            componentSubType: kAudioUnitSubType_PeakLimiter,
-            componentManufacturer: kAudioUnitManufacturer_Apple,
-            componentFlags: 0,
-            componentFlagsMask: 0
-        )
-        masterLimiter = AVAudioUnitEffect(audioComponentDescription: limiterDesc)
+        self.attachHardwareOutput = attachHardwareOutput
+        guard let created = drumba_dsp_create() else {
+            fatalError("Failed to initialize DrumbaDSP")
+        }
+        self.dsp = created
 
         let halfSize = Self.fftSize / 2
         fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
@@ -142,32 +127,49 @@ final class AudioEngine: ObservableObject {
 
         storage.ensureDirectories()
         setupChannels()
-        setupEngine()
-        registerEngineConfigObserver()
+
+        if attachHardwareOutput {
+            setupOrUpdateHardwareGraph(forceReconnect: true)
+            registerEngineConfigObserver()
+        } else {
+            drumba_dsp_prepare(dsp, activeSampleRate, 1024)
+            isReady = true
+        }
+
         refreshSavedKitList()
 
-        // Avoid wasted startup synthesis when a saved session restores cleanly
         if !restoreLastSessionIfAvailable() {
             populateDefaultStarterBuffers()
         }
-        installMeterTap(on: selectedChannelId)
+
+        drumba_dsp_set_meter_channel(dsp, Int32(selectedChannelId))
+        displayLinkProxy = DisplayLinkProxy(owner: self)
     }
 
     deinit {
+        displayLinkProxy?.invalidate()
         autosaveWorkItem?.cancel()
         statusClearWorkItem?.cancel()
         for obs in observers {
             NotificationCenter.default.removeObserver(obs)
         }
-        tapQueue.sync {
-            if let tapped = tappedChannelIndex, tapped < graphs.count {
-                graphs[tapped].outMixer.removeTap(onBus: 0)
-            }
-            tappedChannelIndex = nil
+        if attachHardwareOutput {
+            engine.stop()
         }
+        drumba_dsp_destroy(dsp)
+        retiredBuffers.removeAll()
         if let setup = fftSetup {
             vDSP_destroy_fftsetup(setup)
         }
+    }
+
+    // MARK: - AUv3 / Direct Host Render Bridge
+
+    var dspHandle: OpaquePointer { dsp }
+
+    func prepareForHostRender(sampleRate: Double, maxFrames: Int32) {
+        activeSampleRate = sampleRate
+        drumba_dsp_prepare(dsp, sampleRate, maxFrames)
     }
 
     // MARK: - Audio Taper & Conversion Helpers (Forwarding to DrumbaMath)
@@ -188,15 +190,6 @@ final class AudioEngine: ObservableObject {
         DrumbaMath.octaveBandwidth(forQ: q)
     }
 
-    private func futureAudioTime(offsetMs: Double) -> AVAudioTime {
-        guard hostTimebase.numer > 0 else {
-            return AVAudioTime(hostTime: mach_absolute_time())
-        }
-        let nanos = UInt64(max(0.0, offsetMs) * 1_000_000.0)
-        let ticks = (nanos &* UInt64(hostTimebase.denom)) / UInt64(hostTimebase.numer)
-        return AVAudioTime(hostTime: mach_absolute_time() &+ ticks)
-    }
-
     private func showStatus(_ text: String) {
         statusClearWorkItem?.cancel()
         statusMessage = text
@@ -215,20 +208,22 @@ final class AudioEngine: ObservableObject {
 
     func suspendAudio() {
         stopAll()
-        engine.pause()
+        if attachHardwareOutput {
+            engine.pause()
+        }
     }
 
     func resumeAudio() {
+        guard attachHardwareOutput else { return }
         startEngineIfNeeded()
-        reinstallCurrentMeterTap()
     }
 
     func recoverAudioAfterRouteChange() {
         stopAll()
-        startEngineIfNeeded()
-        syncAllGraphsToGlobalSlot()
+        guard attachHardwareOutput else { return }
+        engine.stop()
+        setupOrUpdateHardwareGraph(forceReconnect: true)
         applyMixStates()
-        reinstallCurrentMeterTap()
     }
 
     func togglePlayback() {
@@ -238,88 +233,70 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    // MARK: - Default Channel & Audio Graph Setup
+    // MARK: - Standalone Hardware Output Graph (Single AVAudioSourceNode)
 
-    private func makeDefaultChannelArray() -> [DrumChannel] {
-        return (0..<Self.channelCount).map { i in
-            var ch = DrumChannel(
-                id: i,
-                name: Self.defaultNames[i],
-                colorHex: Self.defaultColors[i],
-                chokeGroup: (i == 2 || i == 3) ? 2 : (i == 8 ? 1 : nil),
-                outputBus: i
-            )
-            ch.slots[0].layers[0].sampleName = "\(Self.defaultNames[i].replacingOccurrences(of: "/", with: "_"))_Init.wav"
-            ch.slots[0].layers[0].syntheticStarterIndex = i
-            ch.slots[0].layers[0].isEnabled = true
-            return ch
+    private func setupOrUpdateHardwareGraph(forceReconnect: Bool) {
+        let hwSR = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        let targetSR = (hwSR >= 8000.0 && hwSR <= 384000.0) ? hwSR : 44100.0
+
+        if !forceReconnect, sourceNode != nil, abs(activeSampleRate - targetSR) < 1.0 {
+            startEngineIfNeeded()
+            return
         }
-    }
 
-    private func setupChannels() {
-        channels = makeDefaultChannelArray()
-    }
+        if engine.isRunning {
+            engine.stop()
+        }
 
-    private func setupEngine() {
-        let mainMixer = engine.mainMixerNode
+        if let existing = sourceNode {
+            engine.detach(existing)
+            sourceNode = nil
+        }
 
-        AudioUnitSetParameter(masterLimiter.audioUnit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.002, 0)
-        AudioUnitSetParameter(masterLimiter.audioUnit, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.04, 0)
-        AudioUnitSetParameter(masterLimiter.audioUnit, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, 0.0, 0)
+        activeSampleRate = targetSR
+        drumba_dsp_prepare(dsp, targetSR, 4096)
 
-        engine.attach(masterBusMixer)
-        engine.attach(masterLimiter)
+        guard let renderFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: targetSR,
+            channels: 2,
+            interleaved: false
+        ) else {
+            lastError = "Could not create render format."
+            return
+        }
 
-        for _ in 0..<Self.channelCount {
-            let layerMixer = AVAudioMixerNode()
-            let outMixer = AVAudioMixerNode()
-
-            engine.attach(layerMixer)
-            engine.attach(outMixer)
-
-            var chains: [LayerNodeChain] = []
-            for _ in 0..<Self.layerCount {
-                let player = AVAudioPlayerNode()
-                let eq = AVAudioUnitEQ(numberOfBands: 3)
-                let varispeed = AVAudioUnitVarispeed()
-
-                eq.bypass = true
-                varispeed.rate = 1.0
-                varispeed.bypass = true
-
-                engine.attach(player)
-                engine.attach(eq)
-                engine.attach(varispeed)
-
-                engine.connect(player, to: eq, format: canonicalFormat)
-                engine.connect(eq, to: varispeed, format: canonicalFormat)
-                engine.connect(varispeed, to: layerMixer, format: canonicalFormat)
-
-                chains.append(LayerNodeChain(player: player, eq: eq, varispeed: varispeed))
+        // Capture raw OpaquePointer directly so the real-time audio callback performs zero ARC retains
+        let dspPtr = self.dsp
+        let node = AVAudioSourceNode(format: renderFormat) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            if abl.count >= 2,
+               let leftPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
+               let rightPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) {
+                drumba_dsp_render_stereo(dspPtr, leftPtr, rightPtr, Int32(frameCount))
+            } else {
+                for buf in abl {
+                    if let mData = buf.mData {
+                        memset(mData, 0, Int(buf.mDataByteSize))
+                    }
+                }
             }
-
-            engine.connect(layerMixer, to: outMixer, format: canonicalFormat)
-            engine.connect(outMixer, to: masterBusMixer, format: canonicalFormat)
-
-            graphs.append(ChannelGraph(layers: chains, layerMixer: layerMixer, outMixer: outMixer))
+            return noErr
         }
 
-        engine.connect(masterBusMixer, to: masterLimiter, format: canonicalFormat)
-        engine.connect(masterLimiter, to: mainMixer, format: canonicalFormat)
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: renderFormat)
+        sourceNode = node
 
         applyMixStates()
         startEngineIfNeeded()
     }
 
-    private func populateDefaultStarterBuffers() {
-        for i in 0..<Self.channelCount {
-            channels[i].slots[0].layers[0].rawBuffer = makeSyntheticSample(for: i, format: canonicalFormat)
-            rebuildLayerBufferSync(channelIndex: i, slot: .main, layerIndex: 0)
-            syncGraph(for: i, to: .main)
-        }
-    }
-
     private func startEngineIfNeeded() {
+        guard attachHardwareOutput else {
+            isReady = true
+            return
+        }
         guard !engine.isRunning else {
             isReady = true
             return
@@ -343,6 +320,132 @@ final class AudioEngine: ObservableObject {
             self?.recoverAudioAfterRouteChange()
         }
         observers = [cfgObs]
+    }
+
+    // MARK: - Default Channel Setup & DSP State Synchronization
+
+    private func makeDefaultChannelArray() -> [DrumChannel] {
+        return (0..<Self.channelCount).map { i in
+            var ch = DrumChannel(
+                id: i,
+                name: Self.defaultNames[i],
+                colorHex: Self.defaultColors[i],
+                chokeGroup: (i == 2 || i == 3) ? 2 : (i == 8 ? 1 : nil),
+                outputBus: i
+            )
+            ch.slots[0].layers[0].sampleName = "\(Self.defaultNames[i].replacingOccurrences(of: "/", with: "_"))_Init.wav"
+            ch.slots[0].layers[0].syntheticStarterIndex = i
+            ch.slots[0].layers[0].isEnabled = true
+            return ch
+        }
+    }
+
+    private func setupChannels() {
+        channels = makeDefaultChannelArray()
+    }
+
+    private func populateDefaultStarterBuffers() {
+        for i in 0..<Self.channelCount {
+            let oldBuf = channels[i].slots[0].layers[0].rawBuffer
+            let starter = makeSyntheticSample(for: i, format: starterFormat)
+            channels[i].slots[0].layers[0].rawBuffer = starter
+            channels[i].slots[0].layers[0].waveformBins =
+                Self.computeWaveformBins(from: starter, binCount: Self.waveformBinCount)
+            pushLayerSampleToDSP(channelIndex: i, slot: .main, layerIndex: 0)
+            pushLayerParamsToDSP(channelIndex: i, slot: .main, layerIndex: 0)
+            retireBuffer(oldBuf)
+        }
+        applyMixStates()
+    }
+
+    private func retireBuffer(_ buffer: AVAudioPCMBuffer?) {
+        guard let buffer = buffer else { return }
+        if attachHardwareOutput && !engine.isRunning { return }
+        let epoch = drumba_dsp_render_epoch(dsp)
+        retiredBuffers.append((epoch: epoch, buffer: buffer))
+    }
+
+    private func flushRetiredBuffers() {
+        guard !retiredBuffers.isEmpty else { return }
+        if attachHardwareOutput && !engine.isRunning {
+            retiredBuffers.removeAll()
+            return
+        }
+        let currentEpoch = drumba_dsp_render_epoch(dsp)
+        retiredBuffers.removeAll { currentEpoch >= ($0.epoch &+ 2) }
+    }
+
+    private static func makeLayerParams(from layer: ChannelLayer) -> DrumbaLayerParams {
+        var p = DrumbaLayerParams()
+        p.isEnabled = layer.isEnabled
+        p.eqEnabled = layer.eqEnabled
+        p.pitchEnabled = layer.pitchEnabled
+        p.loopEnabled = layer.loopEnabled
+        p.reverseEnabled = layer.reverseEnabled
+        p.oneShotEnabled = layer.oneShotEnabled
+        p.trimStart = Float(layer.trimStart)
+        p.trimEnd = Float(layer.trimEnd)
+        p.gainTrimDb = layer.gainTrimDb
+        p.pitchSemitones = layer.pitchSemitones
+        p.lowShelfFreq = layer.lowShelfFreq
+        p.lowShelfGain = layer.lowShelfGain
+        p.lowShelfHardCut = layer.lowShelfHardCut
+        p.peakFreq = layer.peakFreq
+        p.peakGain = layer.peakGain
+        p.peakQ = layer.peakQ
+        p.highShelfFreq = layer.highShelfFreq
+        p.highShelfGain = layer.highShelfGain
+        p.highShelfHardCut = layer.highShelfHardCut
+        p.attackMs = Float(layer.attackMs)
+        p.releaseMs = Float(layer.releaseMs)
+        p.isFullRelease = layer.isFullRelease
+        return p
+    }
+
+    private static func makeSampleRef(from buffer: AVAudioPCMBuffer?) -> DrumbaSampleRef {
+        var ref = DrumbaSampleRef()
+        guard let buffer = buffer,
+              let data = buffer.floatChannelData,
+              buffer.frameLength > 0 else {
+            return ref
+        }
+        ref.left = UnsafePointer(data[0])
+        ref.right = (buffer.format.channelCount > 1) ? UnsafePointer(data[1]) : nil
+        ref.frameCount = Int32(buffer.frameLength)
+        ref.sampleRate = buffer.format.sampleRate > 1.0 ? buffer.format.sampleRate : 44100.0
+        return ref
+    }
+
+    private func pushLayerParamsToDSP(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let layer = channels[channelIndex].slots[slot.rawValue].layers[layerIndex]
+        let params = Self.makeLayerParams(from: layer)
+        drumba_dsp_set_layer_params(dsp, Int32(channelIndex), Int32(slot.rawValue), Int32(layerIndex), params)
+    }
+
+    private func pushLayerSampleToDSP(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let buf = channels[channelIndex].slots[slot.rawValue].layers[layerIndex].rawBuffer
+        let ref = Self.makeSampleRef(from: buf)
+        drumba_dsp_set_layer_sample(dsp, Int32(channelIndex), Int32(slot.rawValue), Int32(layerIndex), ref)
+    }
+
+    private func pushSlotToDSP(channelIndex: Int, slot: AuditionSlot) {
+        for l in 0..<Self.layerCount {
+            pushLayerSampleToDSP(channelIndex: channelIndex, slot: slot, layerIndex: l)
+            pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: l)
+        }
+    }
+
+    private func pushAllStateToDSP() {
+        applyMixStates()
+        for ch in 0..<channels.count {
+            for slot in AuditionSlot.allCases {
+                pushSlotToDSP(channelIndex: ch, slot: slot)
+            }
+        }
     }
 
     // MARK: - Centralized Parameter & State Setters (UI + Future AUParameterTree Funnel)
@@ -397,12 +500,14 @@ final class AudioEngine: ObservableObject {
     func setChannelChokeGroup(_ group: Int?, channelIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
         channels[channelIndex].chokeGroup = group
+        applyMixStates()
         scheduleAutosave()
     }
 
     func setChannelOutputBus(_ bus: Int, channelIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
         channels[channelIndex].outputBus = min(max(bus, 0), Self.channelCount - 1)
+        applyMixStates()
         scheduleAutosave()
     }
 
@@ -443,6 +548,7 @@ final class AudioEngine: ObservableObject {
     func toggleMonoRetrigger(channelIndex: Int, slot: AuditionSlot) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
         channels[channelIndex].slots[slot.rawValue].monoRetrigger.toggle()
+        applyMixStates()
         scheduleAutosave()
     }
 
@@ -450,7 +556,7 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         channels[channelIndex].slots[slot.rawValue].layers[layerIndex].gainTrimDb = min(max(db, -24.0), 12.0)
-        updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -466,7 +572,7 @@ final class AudioEngine: ObservableObject {
             let curStart = channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart
             channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd = max(min(end, 1.0), curStart + 0.03)
         }
-        scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -474,7 +580,7 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         channels[channelIndex].slots[slot.rawValue].layers[layerIndex].attackMs = min(max(ms, 0.0), 500.0)
-        scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -483,7 +589,7 @@ final class AudioEngine: ObservableObject {
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let clamped = min(max(ms, 5.0), ChannelLayer.fullReleaseSentinelMs)
         channels[channelIndex].slots[slot.rawValue].layers[layerIndex].releaseMs = clamped
-        scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -500,6 +606,7 @@ final class AudioEngine: ObservableObject {
             channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnabled = false
             stopChannel(channelIndex)
         }
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -512,6 +619,7 @@ final class AudioEngine: ObservableObject {
         if !enabled {
             stopChannel(channelIndex)
         }
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -519,7 +627,7 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         channels[channelIndex].slots[slot.rawValue].layers[layerIndex].reverseEnabled.toggle()
-        scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -532,7 +640,7 @@ final class AudioEngine: ObservableObject {
         if autoEnable && abs(clamped) >= 0.01 && !channels[channelIndex].slots[sIdx].layers[layerIndex].pitchEnabled {
             channels[channelIndex].slots[sIdx].layers[layerIndex].pitchEnabled = true
         }
-        updatePitchNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -544,7 +652,7 @@ final class AudioEngine: ObservableObject {
         if channels[channelIndex].slots[sIdx].layers[layerIndex].steppedPitch {
             channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones =
                 round(channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones)
-            updatePitchNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+            pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         }
         scheduleAutosave()
     }
@@ -576,7 +684,7 @@ final class AudioEngine: ObservableObject {
         if !channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
             channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
         }
-        updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -596,7 +704,7 @@ final class AudioEngine: ObservableObject {
         if !channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
             channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
         }
-        updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -612,7 +720,7 @@ final class AudioEngine: ObservableObject {
         if !channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
             channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
         }
-        updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -620,9 +728,9 @@ final class AudioEngine: ObservableObject {
 
     func setCenterViewMode(_ mode: CenterViewMode) {
         centerViewMode = mode
-        let wantSpectrum = (mode == .preEQ)
-        tapQueue.async { [weak self] in
-            self?.isSpectrumVisible = wantSpectrum
+        if mode != .preEQ {
+            for i in 0..<smoothedBars.count { smoothedBars[i] = 0.0 }
+            meters.spectrumBars = smoothedBars
         }
     }
 
@@ -630,24 +738,13 @@ final class AudioEngine: ObservableObject {
         guard globalAuditionSlot != slot else { return }
         stopAll()
         globalAuditionSlot = slot
-        syncAllGraphsToGlobalSlot()
+        applyMixStates()
         showStatus("Kit Slot: \(slot.label)")
         scheduleAutosave()
     }
 
     func syncAllGraphsToGlobalSlot() {
-        for i in 0..<graphs.count {
-            syncGraph(for: i, to: globalAuditionSlot)
-        }
-    }
-
-    func syncGraph(for channelIndex: Int, to slot: AuditionSlot) {
-        guard channelIndex >= 0, channelIndex < graphs.count else { return }
-        loadedGraphSlot[channelIndex] = slot.rawValue
-        for l in 0..<Self.layerCount {
-            updateEQNode(for: channelIndex, slot: slot, layerIndex: l)
-            updatePitchNode(for: channelIndex, slot: slot, layerIndex: l)
-        }
+        applyMixStates()
     }
 
     // MARK: - Audition Manager: Move, Swap, Replace & Clear (Cross-Bank)
@@ -660,6 +757,8 @@ final class AudioEngine: ObservableObject {
         stopChannel(src.channelIndex)
         stopChannel(dst.channelIndex)
 
+        let oldDstBuffers = channels[dst.channelIndex].slots[dst.slot.rawValue].layers.compactMap { $0.rawBuffer }
+
         var moved = channels[src.channelIndex].slots[src.slot.rawValue]
         moved.roundRobinCursor = 0
         moved.lastTriggeredLayer = nil
@@ -667,8 +766,10 @@ final class AudioEngine: ObservableObject {
         channels[dst.channelIndex].slots[dst.slot.rawValue] = moved
         channels[src.channelIndex].slots[src.slot.rawValue] = .empty()
 
-        syncGraph(for: src.channelIndex, to: globalAuditionSlot)
-        syncGraph(for: dst.channelIndex, to: globalAuditionSlot)
+        pushSlotToDSP(channelIndex: src.channelIndex, slot: src.slot)
+        pushSlotToDSP(channelIndex: dst.channelIndex, slot: dst.slot)
+        for buf in oldDstBuffers { retireBuffer(buf) }
+
         showStatus(statusText)
         scheduleAutosave()
     }
@@ -699,8 +800,9 @@ final class AudioEngine: ObservableObject {
         channels[a.channelIndex].slots[a.slot.rawValue] = slotB
         channels[b.channelIndex].slots[b.slot.rawValue] = slotA
 
-        syncGraph(for: a.channelIndex, to: globalAuditionSlot)
-        syncGraph(for: b.channelIndex, to: globalAuditionSlot)
+        pushSlotToDSP(channelIndex: a.channelIndex, slot: a.slot)
+        pushSlotToDSP(channelIndex: b.channelIndex, slot: b.slot)
+
         showStatus("Swapped \(shortRefLabel(a)) ⇄ \(shortRefLabel(b))")
         scheduleAutosave()
     }
@@ -708,8 +810,10 @@ final class AudioEngine: ObservableObject {
     func clearSlot(_ ref: AuditionSlotRef) {
         guard ref.channelIndex >= 0, ref.channelIndex < channels.count else { return }
         stopChannel(ref.channelIndex)
+        let oldBuffers = channels[ref.channelIndex].slots[ref.slot.rawValue].layers.compactMap { $0.rawBuffer }
         channels[ref.channelIndex].slots[ref.slot.rawValue] = .empty()
-        syncGraph(for: ref.channelIndex, to: globalAuditionSlot)
+        pushSlotToDSP(channelIndex: ref.channelIndex, slot: ref.slot)
+        for buf in oldBuffers { retireBuffer(buf) }
         showStatus("Cleared \(shortRefLabel(ref))")
         scheduleAutosave()
     }
@@ -733,7 +837,6 @@ final class AudioEngine: ObservableObject {
             relativeSampleFile: layer.relativeSampleFile,
             syntheticStarterIndex: layer.syntheticStarterIndex,
             rawBuffer: layer.rawBuffer,
-            renderedBuffer: layer.renderedBuffer,
             waveformBins: layer.waveformBins,
             trimStart: layer.trimStart,
             trimEnd: layer.trimEnd,
@@ -781,7 +884,9 @@ final class AudioEngine: ObservableObject {
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
 
         var applied = false
+        var soundChanged = false
         let sIdx = slot.rawValue
+        let oldBuf = channels[channelIndex].slots[sIdx].layers[layerIndex].rawBuffer
 
         if (scope == .sound || scope == .soundAndSettings), let s = clipboard.sound {
             channels[channelIndex].slots[sIdx].layers[layerIndex].sampleName = s.sampleName
@@ -796,6 +901,7 @@ final class AudioEngine: ObservableObject {
             channels[channelIndex].slots[sIdx].layers[layerIndex].oneShotEnabled = s.oneShotEnabled
             channels[channelIndex].slots[sIdx].layers[layerIndex].isEnabled = (s.rawBuffer != nil)
             applied = true
+            soundChanged = true
         }
 
         if (scope == .settings || scope == .soundAndSettings), let cfg = clipboard.settings {
@@ -824,17 +930,14 @@ final class AudioEngine: ObservableObject {
 
         guard applied else { return }
 
-        if channels[channelIndex].slots[sIdx].layers[layerIndex].rawBuffer != nil {
-            scheduleLayerBufferRebuild(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
-        } else {
-            channels[channelIndex].slots[sIdx].layers[layerIndex].renderedBuffer = nil
-            channels[channelIndex].slots[sIdx].layers[layerIndex].waveformBins = []
+        if soundChanged {
+            if channels[channelIndex].slots[sIdx].layers[layerIndex].rawBuffer == nil {
+                channels[channelIndex].slots[sIdx].layers[layerIndex].waveformBins = []
+            }
+            pushLayerSampleToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+            retireBuffer(oldBuf)
         }
-
-        if loadedGraphSlot[channelIndex] == sIdx {
-            updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-            updatePitchNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-        }
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
 
         let target = "CH\(channelIndex + 1) \(slot.label) L\(layerIndex + 1)"
         switch scope {
@@ -945,6 +1048,7 @@ final class AudioEngine: ObservableObject {
         isRestoringState = true
         defer { isRestoringState = false }
 
+        let oldBuffers = collectAllRawBuffers()
         channels = makeDefaultChannelArray()
         currentKitName = "SONG KIT"
         bpm = 133.0
@@ -953,8 +1057,11 @@ final class AudioEngine: ObservableObject {
         globalAuditionSlot = .main
 
         populateDefaultStarterBuffers()
-        applyMixStates()
-        installMeterTap(on: 0)
+        pushAllStateToDSP()
+        for buf in oldBuffers { retireBuffer(buf) }
+
+        drumba_dsp_set_meter_channel(dsp, 0)
+        resetMeterDisplays()
         writeSessionFileAsync()
         lastError = nil
         showStatus("Reset to Init Kit")
@@ -972,11 +1079,26 @@ final class AudioEngine: ObservableObject {
         }
     }
 
+    private func collectAllRawBuffers() -> [AVAudioPCMBuffer] {
+        var result: [AVAudioPCMBuffer] = []
+        for ch in channels {
+            for slot in ch.slots {
+                for layer in slot.layers {
+                    if let buf = layer.rawBuffer {
+                        result.append(buf)
+                    }
+                }
+            }
+        }
+        return result
+    }
+
     func applyKitState(_ state: KitState) {
         stopAll()
         isRestoringState = true
         defer { isRestoringState = false }
 
+        let oldBuffers = collectAllRawBuffers()
         var missingFiles: [String] = []
         var rebuilt = makeDefaultChannelArray()
 
@@ -1047,8 +1169,9 @@ final class AudioEngine: ObservableObject {
 
                     if let rel = s.relativeSampleFile {
                         let sampleURL = storage.sampleFileURL(for: rel)
-                        if let buf = readAndConvertAudioFile(at: sampleURL) {
+                        if let buf = readAudioFile(at: sampleURL) {
                             layer.rawBuffer = buf
+                            layer.waveformBins = Self.computeWaveformBins(from: buf, binCount: Self.waveformBinCount)
                         } else {
                             missingFiles.append(s.sampleName)
                             layer.isEnabled = false
@@ -1056,7 +1179,10 @@ final class AudioEngine: ObservableObject {
                             layer.pitchEnabled = false
                         }
                     } else if let starterIdx = layer.syntheticStarterIndex {
-                        layer.rawBuffer = makeSyntheticSample(for: starterIdx, format: canonicalFormat)
+                        if let buf = makeSyntheticSample(for: starterIdx, format: starterFormat) {
+                            layer.rawBuffer = buf
+                            layer.waveformBins = Self.computeWaveformBins(from: buf, binCount: Self.waveformBinCount)
+                        }
                     }
 
                     if layer.rawBuffer == nil {
@@ -1077,19 +1203,11 @@ final class AudioEngine: ObservableObject {
         selectedChannelId = min(max(state.selectedChannelId, 0), Self.channelCount - 1)
         globalAuditionSlot = state.globalAuditionSlot
 
-        for i in 0..<Self.channelCount {
-            for slot in AuditionSlot.allCases {
-                for l in 0..<Self.layerCount {
-                    if channels[i].slots[slot.rawValue].layers[l].rawBuffer != nil {
-                        rebuildLayerBufferSync(channelIndex: i, slot: slot, layerIndex: l)
-                    }
-                }
-            }
-            syncGraph(for: i, to: globalAuditionSlot)
-        }
+        pushAllStateToDSP()
+        for buf in oldBuffers { retireBuffer(buf) }
 
-        applyMixStates()
-        installMeterTap(on: selectedChannelId)
+        drumba_dsp_set_meter_channel(dsp, Int32(selectedChannelId))
+        resetMeterDisplays()
 
         if !missingFiles.isEmpty {
             lastError = "Missing sample(s): \(missingFiles.prefix(2).joined(separator: ", "))"
@@ -1103,7 +1221,8 @@ final class AudioEngine: ObservableObject {
     func selectChannel(_ idx: Int) {
         guard idx >= 0, idx < channels.count else { return }
         selectedChannelId = idx
-        installMeterTap(on: idx)
+        drumba_dsp_set_meter_channel(dsp, Int32(idx))
+        resetMeterDisplays()
         scheduleAutosave()
     }
 
@@ -1122,13 +1241,10 @@ final class AudioEngine: ObservableObject {
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let sIdx = slot.rawValue
         channels[channelIndex].slots[sIdx].layers[layerIndex].isEnabled.toggle()
-        if !channels[channelIndex].slots[sIdx].layers[layerIndex].isEnabled && loadedGraphSlot[channelIndex] == sIdx {
-            graphs[channelIndex].layers[layerIndex].player.stop()
+        if !channels[channelIndex].slots[sIdx].layers[layerIndex].isEnabled {
+            drumba_dsp_stop_layer(dsp, Int32(channelIndex), Int32(layerIndex))
         }
-        if loadedGraphSlot[channelIndex] == sIdx {
-            updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-            updatePitchNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-        }
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -1136,9 +1252,7 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         channels[channelIndex].slots[slot.rawValue].layers[layerIndex].eqEnabled = enabled
-        if loadedGraphSlot[channelIndex] == slot.rawValue {
-            updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-        }
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -1146,9 +1260,7 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         channels[channelIndex].slots[slot.rawValue].layers[layerIndex].pitchEnabled = enabled
-        if loadedGraphSlot[channelIndex] == slot.rawValue {
-            updatePitchNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-        }
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -1173,9 +1285,8 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let sIdx = slot.rawValue
-        if loadedGraphSlot[channelIndex] == sIdx {
-            graphs[channelIndex].layers[layerIndex].player.stop()
-        }
+        let oldBuf = channels[channelIndex].slots[sIdx].layers[layerIndex].rawBuffer
+
         let defaultZones: [(Int, Int)] = [(1, 32), (33, 64), (65, 96), (97, 127)]
         var empty = ChannelLayer()
         empty.velocityMin = defaultZones[layerIndex].0
@@ -1185,10 +1296,10 @@ final class AudioEngine: ObservableObject {
         if channels[channelIndex].slots[sIdx].lastTriggeredLayer == layerIndex {
             channels[channelIndex].slots[sIdx].lastTriggeredLayer = nil
         }
-        if loadedGraphSlot[channelIndex] == sIdx {
-            updateEQNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-            updatePitchNode(for: channelIndex, slot: slot, layerIndex: layerIndex)
-        }
+
+        pushLayerSampleToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        retireBuffer(oldBuf)
         scheduleAutosave()
     }
 
@@ -1197,7 +1308,7 @@ final class AudioEngine: ObservableObject {
         let s = channels[channelIndex].slots[slot.rawValue]
         return (0..<Self.layerCount).filter {
             let l = s.layers[$0]
-            return l.isEnabled && l.renderedBuffer != nil
+            return l.isEnabled && l.hasAudio
         }
     }
 
@@ -1207,11 +1318,11 @@ final class AudioEngine: ObservableObject {
 
         if slotData.activeLayerIndex >= 0 && slotData.activeLayerIndex < Self.layerCount {
             let l = slotData.layers[slotData.activeLayerIndex]
-            if l.isEnabled && l.renderedBuffer != nil {
+            if l.isEnabled && l.hasAudio {
                 return [slotData.activeLayerIndex]
             }
             if slot != globalAuditionSlot, let primary = slotData.primaryLayerIndex,
-               slotData.layers[primary].isEnabled, slotData.layers[primary].renderedBuffer != nil {
+               slotData.layers[primary].isEnabled, slotData.layers[primary].hasAudio {
                 return [primary]
             }
             return []
@@ -1263,105 +1374,40 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    // MARK: - Zero-Allocation Live Tap & FFT Spectrum (Channel Sum)
+    // MARK: - 60 FPS Lock-Free Metering, FFT Spectrum & Performance Telemetry
 
-    private func installMeterTap(on channelIndex: Int) {
-        guard channelIndex >= 0, channelIndex < graphs.count else { return }
-
-        tapQueue.async { [weak self] in
-            guard let self = self else { return }
-            if self.tappedChannelIndex == channelIndex { return }
-
-            if let old = self.tappedChannelIndex, old < self.graphs.count {
-                self.graphs[old].outMixer.removeTap(onBus: 0)
-            }
-
-            self.smoothedMeter = 0.0
-            for i in 0..<self.smoothedBars.count { self.smoothedBars[i] = 0.0 }
-            let zeros = self.smoothedBars
-            DispatchQueue.main.async { [weak self] in
-                self?.meters.level = 0.0
-                self?.meters.spectrumBars = zeros
-            }
-
-            let targetMixer = self.graphs[channelIndex].outMixer
-            targetMixer.removeTap(onBus: 0)
-            targetMixer.installTap(
-                onBus: 0,
-                bufferSize: AVAudioFrameCount(Self.fftSize),
-                format: nil
-            ) { [weak self] buffer, _ in
-                self?.tapQueue.async {
-                    self?.processTapBufferOnTapQueue(buffer)
-                }
-            }
-            self.tappedChannelIndex = channelIndex
-        }
+    private func resetMeterDisplays() {
+        for i in 0..<smoothedBars.count { smoothedBars[i] = 0.0 }
+        meters.level = 0.0
+        meters.spectrumBars = smoothedBars
     }
 
-    private func reinstallCurrentMeterTap() {
-        let target = selectedChannelId
-        tapQueue.async { [weak self] in
-            guard let self = self else { return }
-            if let old = self.tappedChannelIndex, old < self.graphs.count {
-                self.graphs[old].outMixer.removeTap(onBus: 0)
-            }
-            self.tappedChannelIndex = nil
-            DispatchQueue.main.async { [weak self] in
-                self?.installMeterTap(on: target)
-            }
-        }
-    }
+    fileprivate func pollMetersAndTelemetry() {
+        flushRetiredBuffers()
 
-    private func processTapBufferOnTapQueue(_ buffer: AVAudioPCMBuffer) {
-        guard let channelData = buffer.floatChannelData else { return }
-        let frameCount = Int(buffer.frameLength)
-        guard frameCount > 0 else { return }
-
-        let ch0 = channelData[0]
-        let hasCh1 = buffer.format.channelCount > 1
-        let ch1 = hasCh1 ? channelData[1] : ch0
-
-        var maxAbs: Float = 0.0
-        var maxIdx: Int = 0
-        var sumSq: Float = 0.0
-        for i in 0..<frameCount {
-            let s = 0.5 * (ch0[i] + ch1[i])
-            let a = abs(s)
-            if a > maxAbs {
-                maxAbs = a
-                maxIdx = i
-            }
-            sumSq += s * s
+        let level = drumba_dsp_read_meter_level(dsp)
+        if abs(meters.level - level) > 0.002 || (level < 0.001 && meters.level != 0.0) {
+            meters.level = level < 0.001 ? 0.0 : level
         }
 
-        let rms = sqrt(sumSq / Float(frameCount))
-        let levelMetric = max(rms * 1.4, maxAbs * 0.78)
-        let db = 20.0 * log10(max(levelMetric, 1e-5))
-        let normMeter = min(1.0, max(0.0, (db + 54.0) / 54.0))
-
-        if normMeter > smoothedMeter {
-            smoothedMeter = normMeter
-        } else {
-            smoothedMeter = smoothedMeter * 0.78 + normMeter * 0.22
+        perfPollCounter += 1
+        if perfPollCounter >= 10 {
+            perfPollCounter = 0
+            meters.dspLoad = drumba_dsp_read_dsp_load(dsp)
+            meters.cpuUsage = Self.currentProcessCPUUsage()
         }
 
-        let meterOut = smoothedMeter
+        guard centerViewMode == .preEQ, let setup = fftSetup else { return }
 
-        guard isSpectrumVisible, let setup = fftSetup else {
-            DispatchQueue.main.async { [weak self] in
-                self?.meters.level = meterOut
-            }
+        let readCount = Int(drumba_dsp_read_meter_ring(dsp, &tapMono, Int32(Self.fftSize)))
+        guard readCount == Self.fftSize else { return }
+
+        // Skip FFT work completely when both ring buffer and bar display are silent
+        var ringPeak: Float = 0.0
+        vDSP_maxmgv(tapMono, 1, &ringPeak, vDSP_Length(Self.fftSize))
+        let anyBarLit = smoothedBars.contains(where: { $0 > 0.002 })
+        if ringPeak < 1e-6 && !anyBarLit {
             return
-        }
-
-        let winStart = max(0, min(frameCount - Self.fftSize, maxIdx - (Self.fftSize / 4)))
-        let copyCount = min(Self.fftSize, frameCount - winStart)
-        for i in 0..<copyCount {
-            tapMono[i] = 0.5 * (ch0[winStart + i] + ch1[winStart + i])
-        }
-        if copyCount < Self.fftSize {
-            for i in copyCount..<Self.fftSize { tapMono[i] = 0.0 }
         }
 
         let halfSize = Self.fftSize / 2
@@ -1383,8 +1429,8 @@ final class AudioEngine: ObservableObject {
         }
 
         let scale: Float = 4.0 / Float(Self.fftSize * Self.fftSize)
-        let sr = Float(buffer.format.sampleRate > 0 ? buffer.format.sampleRate : Self.sampleRate)
-        let nyquist = sr * 0.5
+        let sr = Float(drumba_dsp_sample_rate(dsp))
+        let nyquist = max(1000.0, sr * 0.5)
         let minHz: Float = 25.0
         let maxHz: Float = min(20000.0, nyquist)
 
@@ -1408,23 +1454,51 @@ final class AudioEngine: ObservableObject {
             if normBar > smoothedBars[bar] {
                 smoothedBars[bar] = normBar
             } else {
-                smoothedBars[bar] = smoothedBars[bar] * 0.76 + normBar * 0.24
+                let decayed = smoothedBars[bar] * 0.84 + normBar * 0.16
+                smoothedBars[bar] = decayed < 0.002 ? 0.0 : decayed
             }
         }
 
-        let barsOut = smoothedBars
-        DispatchQueue.main.async { [weak self] in
-            self?.meters.level = meterOut
-            self?.meters.spectrumBars = barsOut
+        meters.spectrumBars = smoothedBars
+    }
+
+    private static func currentProcessCPUUsage() -> Float {
+        var threadList: thread_act_array_t?
+        var threadCount: mach_msg_type_number_t = 0
+        let kr = task_threads(mach_task_self_, &threadList, &threadCount)
+        guard kr == KERN_SUCCESS, let threads = threadList else { return 0.0 }
+        defer {
+            let size = vm_size_t(Int(threadCount) * MemoryLayout<thread_t>.stride)
+            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: threads), size)
         }
+
+        var totalUsage: Float = 0.0
+        for i in 0..<Int(threadCount) {
+            var info = thread_basic_info()
+            var infoCount = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<natural_t>.size)
+            let infoKr = withUnsafeMutablePointer(to: &info) { ptr in
+                ptr.withMemoryRebound(to: integer_t.self, capacity: Int(infoCount)) { intPtr in
+                    thread_info(threads[i], thread_flavor_t(THREAD_BASIC_INFO), intPtr, &infoCount)
+                }
+            }
+            if infoKr == KERN_SUCCESS && (info.flags & TH_FLAGS_IDLE) == 0 {
+                totalUsage += Float(info.cpu_usage) / Float(TH_USAGE_SCALE)
+            }
+        }
+        return totalUsage
     }
 
     // MARK: - Triggering, Sample-Accurate Stacking & Choke Groups
 
-    func triggerChannel(_ channelIndex: Int, velocity: Float? = nil, slotOverride: AuditionSlot? = nil) {
-        guard channelIndex >= 0, channelIndex < graphs.count else { return }
+    func triggerChannel(
+        _ channelIndex: Int,
+        velocity: Float? = nil,
+        slotOverride: AuditionSlot? = nil,
+        sampleOffset: Int32 = 0
+    ) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
 
-        if !engine.isRunning {
+        if attachHardwareOutput && !engine.isRunning {
             startEngineIfNeeded()
         }
 
@@ -1435,41 +1509,28 @@ final class AudioEngine: ObservableObject {
         let clampedVel = min(max(velocity ?? (Float(slotData.testVelocity) / 127.0), 0.0), 1.0)
         let midiVel = max(1, min(127, Int(round(clampedVel * 127.0))))
 
-        if slotOverride == nil, let group = ch.chokeGroup {
-            for other in channels where other.chokeGroup == group && other.id != channelIndex {
-                stopChannel(other.id)
-            }
-        }
-
-        if loadedGraphSlot[channelIndex] != sIdx {
-            stopChannel(channelIndex)
-            syncGraph(for: channelIndex, to: slot)
-        }
-
         let targets = resolveLayersToTrigger(channelIndex: channelIndex, slot: slot, velocity: clampedVel)
         channels[channelIndex].slots[sIdx].lastVelocity = midiVel
 
         guard !targets.isEmpty else { return }
 
-        let graph = graphs[channelIndex]
-        if slotData.monoRetrigger {
-            for chain in graph.layers { chain.player.stop() }
-        } else {
-            for lIdx in targets { graph.layers[lIdx].player.stop() }
+        var layerMask: UInt32 = 0
+        for lIdx in targets {
+            layerMask |= (1 << UInt32(lIdx))
         }
 
         let velGain = slotData.velocityToVolume ? max(0.04, pow(clampedVel, 1.8)) : 1.0
-        let sharedStartTime: AVAudioTime? = (targets.count > 1) ? futureAudioTime(offsetMs: 1.5) : nil
 
-        for lIdx in targets {
-            let layer = channels[channelIndex].slots[sIdx].layers[lIdx]
-            guard layer.isEnabled, let buf = layer.renderedBuffer else { continue }
-            let player = graph.layers[lIdx].player
-            player.volume = velGain
-            let opts: AVAudioPlayerNodeBufferOptions = layer.loopEnabled ? [.interrupts, .loops] : [.interrupts]
-            player.scheduleBuffer(buf, at: nil, options: opts, completionHandler: nil)
-            player.play(at: sharedStartTime)
-        }
+        drumba_dsp_trigger_layers(
+            dsp,
+            Int32(channelIndex),
+            Int32(sIdx),
+            layerMask,
+            velGain,
+            sampleOffset,
+            slotOverride == nil,
+            slotData.monoRetrigger
+        )
 
         channels[channelIndex].slots[sIdx].lastTriggeredLayer = targets.last
 
@@ -1496,106 +1557,32 @@ final class AudioEngine: ObservableObject {
     }
 
     func stopChannel(_ channelIndex: Int) {
-        guard channelIndex >= 0, channelIndex < graphs.count else { return }
-        for chain in graphs[channelIndex].layers {
-            chain.player.stop()
-        }
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        drumba_dsp_stop_channel(dsp, Int32(channelIndex))
     }
 
     func stopAll() {
-        for i in 0..<graphs.count {
-            stopChannel(i)
-        }
+        drumba_dsp_stop_all(dsp)
     }
 
-    // MARK: - Per-Layer DSP Parameters (Gain Trim Decoupled From EQ Bypass)
-
-    func updateEQNode(for channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
-        guard channelIndex >= 0, channelIndex < graphs.count,
-              layerIndex >= 0, layerIndex < Self.layerCount,
-              loadedGraphSlot[channelIndex] == slot.rawValue else { return }
-
-        let eq = graphs[channelIndex].layers[layerIndex].eq
-        let layer = channels[channelIndex].slots[slot.rawValue].layers[layerIndex]
-
-        guard layer.isEnabled else {
-            eq.bypass = true
-            return
-        }
-
-        let clampedGain = min(max(layer.gainTrimDb, -24.0), 12.0)
-        eq.globalGain = clampedGain
-        let gainActive = abs(clampedGain) >= 0.05
-
-        let b0 = eq.bands[0]
-        let b1 = eq.bands[1]
-        let b2 = eq.bands[2]
-
-        if layer.eqEnabled {
-            b0.frequency = min(max(layer.lowShelfFreq, 20.0), 20000.0)
-            if layer.lowShelfHardCut || layer.lowShelfGain <= -23.5 {
-                b0.filterType = .highPass
-                b0.bypass = false
-            } else {
-                b0.filterType = .lowShelf
-                b0.gain = layer.lowShelfGain
-                b0.bypass = abs(layer.lowShelfGain) < 0.1
-            }
-
-            b1.filterType = .parametric
-            b1.frequency = min(max(layer.peakFreq, 20.0), 20000.0)
-            b1.bandwidth = Self.octaveBandwidth(forQ: layer.peakQ)
-            b1.gain = layer.peakGain
-            b1.bypass = abs(layer.peakGain) < 0.1
-
-            b2.frequency = min(max(layer.highShelfFreq, 20.0), 20000.0)
-            if layer.highShelfHardCut || layer.highShelfGain <= -23.5 {
-                b2.filterType = .lowPass
-                b2.bypass = false
-            } else {
-                b2.filterType = .highShelf
-                b2.gain = layer.highShelfGain
-                b2.bypass = abs(layer.highShelfGain) < 0.1
-            }
-        } else {
-            b0.bypass = true
-            b1.bypass = true
-            b2.bypass = true
-        }
-
-        eq.bypass = b0.bypass && b1.bypass && b2.bypass && !gainActive
-    }
-
-    func updatePitchNode(for channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
-        guard channelIndex >= 0, channelIndex < graphs.count,
-              layerIndex >= 0, layerIndex < Self.layerCount,
-              loadedGraphSlot[channelIndex] == slot.rawValue else { return }
-
-        let varispeed = graphs[channelIndex].layers[layerIndex].varispeed
-        let layer = channels[channelIndex].slots[slot.rawValue].layers[layerIndex]
-
-        guard layer.isEnabled && layer.pitchEnabled && abs(layer.pitchSemitones) >= 0.01 else {
-            varispeed.rate = 1.0
-            varispeed.bypass = true
-            return
-        }
-
-        let ratio = pow(2.0, layer.pitchSemitones / 12.0)
-        varispeed.rate = min(max(ratio, 0.25), 4.0)
-        varispeed.bypass = false
-    }
+    // MARK: - Channel Mix State Sync
 
     func applyMixStates() {
         let anySolo = channels.contains(where: { $0.isSoloed })
-        for i in 0..<min(channels.count, graphs.count) {
+        for i in 0..<channels.count {
             let ch = channels[i]
             let audible = anySolo ? (ch.isSoloed && !ch.isMuted) : !ch.isMuted
-            graphs[i].outMixer.outputVolume = audible ? Self.faderGain(for: ch.volume) : 0.0
-            graphs[i].outMixer.pan = min(max(ch.pan, -1.0), 1.0)
+            var params = DrumbaChannelParams()
+            params.gain = audible ? Self.faderGain(for: ch.volume) : 0.0
+            params.pan = min(max(ch.pan, -1.0), 1.0)
+            params.chokeGroup = Int32(ch.chokeGroup ?? 0)
+            params.outputBus = Int32(ch.outputBus)
+            params.monoRetrigger = ch.slots[globalAuditionSlot.rawValue].monoRetrigger
+            drumba_dsp_set_channel_params(dsp, Int32(i), params)
         }
     }
 
-    // MARK: - Background vDSP Trim, Reverse & One-Shot AR Rendering
+    // MARK: - Waveform Preview Extraction & Native-Rate WAV Loading
 
     private static func computeWaveformBins(from buffer: AVAudioPCMBuffer?, binCount: Int) -> [Float] {
         guard let buffer = buffer,
@@ -1619,172 +1606,7 @@ final class AudioEngine: ObservableObject {
         return result
     }
 
-    private static func renderBuffer(
-        raw: AVAudioPCMBuffer,
-        format: AVAudioFormat,
-        trimStart: Double,
-        trimEnd: Double,
-        attackMs: Double,
-        releaseMs: Double,
-        reverseEnabled: Bool,
-        pitchRatio: Double
-    ) -> AVAudioPCMBuffer? {
-        guard let srcData = raw.floatChannelData else { return nil }
-        let totalFrames = Int(raw.frameLength)
-        guard totalFrames > 2 else { return raw }
-
-        let startFrame = min(max(Int(trimStart * Double(totalFrames)), 0), totalFrames - 2)
-        let endFrame = min(max(Int(trimEnd * Double(totalFrames)), startFrame + 2), totalFrames)
-        let outFrames = endFrame - startFrame
-
-        guard let out = AVAudioPCMBuffer(
-            pcmFormat: format,
-            frameCapacity: AVAudioFrameCount(outFrames)
-        ), let dstData = out.floatChannelData else {
-            return nil
-        }
-        out.frameLength = AVAudioFrameCount(outFrames)
-
-        let sr = format.sampleRate
-        let srcChCount = Int(raw.format.channelCount)
-        let dstL = dstData[0]
-        let dstR = dstData[1]
-
-        if reverseEnabled {
-            for i in 0..<outFrames {
-                let srcIdx = endFrame - 1 - i
-                dstL[i] = srcData[0][srcIdx]
-                dstR[i] = srcChCount > 1 ? srcData[1][srcIdx] : srcData[0][srcIdx]
-            }
-        } else {
-            let byteCount = outFrames * MemoryLayout<Float>.stride
-            memcpy(dstL, srcData[0].advanced(by: startFrame), byteCount)
-            if srcChCount > 1 {
-                memcpy(dstR, srcData[1].advanced(by: startFrame), byteCount)
-            } else {
-                memcpy(dstR, srcData[0].advanced(by: startFrame), byteCount)
-            }
-        }
-
-        let declickScale = max(1.0, pitchRatio)
-        let minAttackFrames = (startFrame > 0 || reverseEnabled) ? Int(sr * 0.0004 * declickScale) : 0
-        let attackFrames = min(outFrames, max(minAttackFrames, Int((attackMs / 1000.0) * sr)))
-
-        if attackFrames > 1 {
-            var env = [Float](repeating: 0.0, count: attackFrames)
-            var startVal: Float = 0.0
-            var stepVal: Float = 1.0 / Float(attackFrames)
-            vDSP_vramp(&startVal, &stepVal, &env, 1, vDSP_Length(attackFrames))
-            vDSP_vmul(dstL, 1, env, 1, dstL, 1, vDSP_Length(attackFrames))
-            vDSP_vmul(dstR, 1, env, 1, dstR, 1, vDSP_Length(attackFrames))
-        }
-
-        if releaseMs < (ChannelLayer.fullReleaseSentinelMs - 5.0) {
-            let relStart = min(attackFrames, outFrames)
-            let availableRelFrames = max(0, outFrames - relStart)
-            let relFrames = min(max(16, availableRelFrames), max(16, Int((releaseMs / 1000.0) * sr)))
-            let activeRel = min(relFrames, availableRelFrames)
-
-            if activeRel > 1 {
-                var env = [Float](repeating: 0.0, count: activeRel)
-                let denom = Float(max(1, relFrames - 1))
-                for i in 0..<activeRel {
-                    let p = Float(i) / denom
-                    env[i] = pow(max(0.0, 1.0 - p), 2.2)
-                }
-                vDSP_vmul(dstL.advanced(by: relStart), 1, env, 1, dstL.advanced(by: relStart), 1, vDSP_Length(activeRel))
-                vDSP_vmul(dstR.advanced(by: relStart), 1, env, 1, dstR.advanced(by: relStart), 1, vDSP_Length(activeRel))
-            }
-
-            let tailEnd = min(outFrames, relStart + activeRel)
-            if tailEnd < outFrames {
-                out.frameLength = AVAudioFrameCount(max(2, tailEnd))
-            }
-        }
-
-        let finalFrames = Int(out.frameLength)
-        let tailFade = min(finalFrames / 2, max(16, Int(sr * 0.0005 * declickScale)))
-        if tailFade > 1 {
-            let fadeStart = finalFrames - tailFade
-            var env = [Float](repeating: 0.0, count: tailFade)
-            var startVal: Float = 1.0
-            var stepVal: Float = -1.0 / Float(tailFade - 1)
-            vDSP_vramp(&startVal, &stepVal, &env, 1, vDSP_Length(tailFade))
-            vDSP_vmul(dstL.advanced(by: fadeStart), 1, env, 1, dstL.advanced(by: fadeStart), 1, vDSP_Length(tailFade))
-            vDSP_vmul(dstR.advanced(by: fadeStart), 1, env, 1, dstR.advanced(by: fadeStart), 1, vDSP_Length(tailFade))
-        }
-
-        return out
-    }
-
-    private func rebuildLayerBufferSync(channelIndex chIdx: Int, slot: AuditionSlot, layerIndex lIdx: Int) {
-        let sIdx = slot.rawValue
-        guard chIdx >= 0, chIdx < channels.count,
-              lIdx >= 0, lIdx < Self.layerCount,
-              let raw = channels[chIdx].slots[sIdx].layers[lIdx].rawBuffer else { return }
-
-        if channels[chIdx].slots[sIdx].layers[lIdx].waveformBins.isEmpty {
-            channels[chIdx].slots[sIdx].layers[lIdx].waveformBins =
-                Self.computeWaveformBins(from: raw, binCount: Self.waveformBinCount)
-        }
-
-        let l = channels[chIdx].slots[sIdx].layers[lIdx]
-        let pitchRatio = (l.pitchEnabled && abs(l.pitchSemitones) >= 0.01) ? pow(2.0, Double(l.pitchSemitones) / 12.0) : 1.0
-        channels[chIdx].slots[sIdx].layers[lIdx].renderedBuffer = Self.renderBuffer(
-            raw: raw,
-            format: canonicalFormat,
-            trimStart: l.trimStart,
-            trimEnd: l.trimEnd,
-            attackMs: l.attackMs,
-            releaseMs: l.releaseMs,
-            reverseEnabled: l.reverseEnabled,
-            pitchRatio: pitchRatio
-        )
-    }
-
-    func scheduleLayerBufferRebuild(channelIndex chIdx: Int, slot: AuditionSlot, layerIndex lIdx: Int) {
-        let sIdx = slot.rawValue
-        guard chIdx >= 0, chIdx < channels.count,
-              lIdx >= 0, lIdx < Self.layerCount,
-              let raw = channels[chIdx].slots[sIdx].layers[lIdx].rawBuffer else { return }
-
-        let l = channels[chIdx].slots[sIdx].layers[lIdx]
-        let trimStart = l.trimStart
-        let trimEnd = l.trimEnd
-        let attackMs = l.attackMs
-        let releaseMs = l.releaseMs
-        let reverseEnabled = l.reverseEnabled
-        let pitchRatio = (l.pitchEnabled && abs(l.pitchSemitones) >= 0.01) ? pow(2.0, Double(l.pitchSemitones) / 12.0) : 1.0
-        let format = canonicalFormat
-
-        let key = RenderJobKey(channelIndex: chIdx, slotRaw: sIdx, layerIndex: lIdx)
-        let gen = (renderGenerations[key] ?? 0) + 1
-        renderGenerations[key] = gen
-
-        renderQueue.async { [weak self] in
-            guard let rendered = Self.renderBuffer(
-                raw: raw,
-                format: format,
-                trimStart: trimStart,
-                trimEnd: trimEnd,
-                attackMs: attackMs,
-                releaseMs: releaseMs,
-                reverseEnabled: reverseEnabled,
-                pitchRatio: pitchRatio
-            ) else { return }
-
-            DispatchQueue.main.async {
-                guard let self = self,
-                      self.renderGenerations[key] == gen,
-                      chIdx < self.channels.count else { return }
-                self.channels[chIdx].slots[sIdx].layers[lIdx].renderedBuffer = rendered
-            }
-        }
-    }
-
-    // MARK: - Sandbox Sample Copy & Format-Safe WAV Import
-
-    private func readAndConvertAudioFile(at url: URL) -> AVAudioPCMBuffer? {
+    private func readAudioFile(at url: URL) -> AVAudioPCMBuffer? {
         do {
             let file = try AVAudioFile(forReading: url)
             let srcFormat = file.processingFormat
@@ -1796,18 +1618,20 @@ final class AudioEngine: ObservableObject {
             }
             try file.read(into: srcBuffer)
 
-            if srcFormat == canonicalFormat {
+            // Keep native sample rate and mono/stereo layout directly (zero resampling overhead)
+            if srcFormat.commonFormat == .pcmFormatFloat32 && !srcFormat.isInterleaved && srcFormat.channelCount >= 1 {
                 return srcBuffer
             }
 
-            guard let converter = AVAudioConverter(from: srcFormat, to: canonicalFormat) else {
+            let targetChannels: AVAudioChannelCount = srcFormat.channelCount > 1 ? 2 : 1
+            guard let targetFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: srcFormat.sampleRate > 1.0 ? srcFormat.sampleRate : 44100.0,
+                channels: targetChannels,
+                interleaved: false
+            ), let converter = AVAudioConverter(from: srcFormat, to: targetFormat),
+               let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: srcBuffer.frameLength + 128) else {
                 lastError = "Could not create audio converter."
-                return nil
-            }
-            let ratio = canonicalFormat.sampleRate / max(1.0, srcFormat.sampleRate)
-            let estCapacity = AVAudioFrameCount(ceil(Double(srcBuffer.frameLength) * ratio)) + 128
-            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: canonicalFormat, frameCapacity: estCapacity) else {
-                lastError = "Could not allocate audio buffer."
                 return nil
             }
 
@@ -1846,13 +1670,15 @@ final class AudioEngine: ObservableObject {
             return
         }
 
-        guard let converted = readAndConvertAudioFile(at: localURL) else {
+        guard let loaded = readAudioFile(at: localURL) else {
             return
         }
 
-        channels[chIdx].slots[sIdx].layers[lIdx].rawBuffer = converted
+        let oldBuf = channels[chIdx].slots[sIdx].layers[lIdx].rawBuffer
+
+        channels[chIdx].slots[sIdx].layers[lIdx].rawBuffer = loaded
         channels[chIdx].slots[sIdx].layers[lIdx].waveformBins =
-            Self.computeWaveformBins(from: converted, binCount: Self.waveformBinCount)
+            Self.computeWaveformBins(from: loaded, binCount: Self.waveformBinCount)
         channels[chIdx].slots[sIdx].layers[lIdx].relativeSampleFile = localURL.lastPathComponent
         channels[chIdx].slots[sIdx].layers[lIdx].syntheticStarterIndex = nil
         channels[chIdx].slots[sIdx].layers[lIdx].sampleName = url.lastPathComponent
@@ -1865,11 +1691,10 @@ final class AudioEngine: ObservableObject {
             channels[chIdx].slots[sIdx].layers[lIdx].releaseMs = ChannelLayer.fullReleaseSentinelMs
         }
 
-        rebuildLayerBufferSync(channelIndex: chIdx, slot: slot, layerIndex: lIdx)
-        if loadedGraphSlot[chIdx] == sIdx {
-            updateEQNode(for: chIdx, slot: slot, layerIndex: lIdx)
-            updatePitchNode(for: chIdx, slot: slot, layerIndex: lIdx)
-        }
+        pushLayerSampleToDSP(channelIndex: chIdx, slot: slot, layerIndex: lIdx)
+        pushLayerParamsToDSP(channelIndex: chIdx, slot: slot, layerIndex: lIdx)
+        retireBuffer(oldBuf)
+
         lastError = nil
         showStatus("Loaded \(url.lastPathComponent) → [\(slot.label)] L\(lIdx + 1)")
         scheduleAutosave()
