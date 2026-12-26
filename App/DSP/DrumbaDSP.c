@@ -50,6 +50,21 @@ static inline float flush_denormal(float x) {
     return (fabsf(x) < 1e-18f) ? 0.0f : x;
 }
 
+// Symmetric decay slope: -1.0 = snappy exponential, 0.0 = linear, +1.0 = punchy log hold
+static inline float eval_decay_curve(float p, float curve) {
+    float cp = clampf_val(p, 0.0f, 1.0f);
+    float c = clampf_val(curve, -1.0f, 1.0f);
+    if (c < -0.001f) {
+        float expVal = 1.0f + 3.0f * (-c);
+        return powf(1.0f - cp, expVal);
+    } else if (c > 0.001f) {
+        float expVal = 1.0f + 3.0f * c;
+        return 1.0f - powf(cp, expVal);
+    } else {
+        return 1.0f - cp;
+    }
+}
+
 // 4-point, 3rd-order Hermite interpolation
 static inline float hermite_sample(const float *buf, int32_t lo, int32_t hi, double pos) {
     int32_t i1 = (int32_t)floor(pos);
@@ -420,8 +435,9 @@ static DrumbaLayerParams default_layer_params(void) {
     p.highShelfGain = 0.0f;
     p.highShelfHardCut = false;
     p.attackMs = 0.0f;
-    p.releaseMs = 60000.0f;
-    p.isFullRelease = true;
+    p.decayMs = 60000.0f;
+    p.decayCurve = 0.0f;
+    p.isFullDecay = true;
     return p;
 }
 
@@ -931,7 +947,7 @@ static void render_subblock(
                     float sampleL = hermite_sample(sL, lo, hiIdx, v->readPos);
                     float sampleR = (sR == sL) ? sampleL : hermite_sample(sR, lo, hiIdx, v->readPos);
 
-                    // Live One-Shot AR Envelope (computed in source frames to match waveform display)
+                    // Live One-Shot AD Envelope (computed in source frames to match waveform display)
                     float env = 1.0f;
                     double minAttackSrc = (lo > 0 || v->reverse) ? (srcSR * 0.0004) : 0.0;
                     double attackSrc = ((double)lp->attackMs / 1000.0) * srcSR;
@@ -942,23 +958,23 @@ static void render_subblock(
                         env *= (float)(v->traversedSrcFrames / attackSrc);
                     }
 
-                    bool finishedByRelease = false;
-                    if (!v->loop && !lp->isFullRelease) {
-                        double relStart = attackSrc;
-                        double availRel = trimmedLen - relStart;
-                        if (availRel < 0.0) availRel = 0.0;
-                        double reqRel = ((double)lp->releaseMs / 1000.0) * srcSR;
-                        double relFrames = reqRel;
-                        if (relFrames < 16.0) relFrames = 16.0;
-                        if (availRel >= 16.0 && relFrames > availRel) relFrames = availRel;
+                    bool finishedByDecay = false;
+                    if (!v->loop && !lp->isFullDecay) {
+                        double decayStart = attackSrc;
+                        double availDecay = trimmedLen - decayStart;
+                        if (availDecay < 0.0) availDecay = 0.0;
+                        double reqDecay = ((double)lp->decayMs / 1000.0) * srcSR;
+                        double decayFrames = reqDecay;
+                        if (decayFrames < 16.0) decayFrames = 16.0;
+                        if (availDecay >= 16.0 && decayFrames > availDecay) decayFrames = availDecay;
 
-                        if (v->traversedSrcFrames >= relStart) {
-                            double p = (v->traversedSrcFrames - relStart) / (relFrames > 1.0 ? relFrames : 1.0);
+                        if (v->traversedSrcFrames >= decayStart) {
+                            double p = (v->traversedSrcFrames - decayStart) / (decayFrames > 1.0 ? decayFrames : 1.0);
                             if (p >= 1.0) {
                                 env = 0.0f;
-                                finishedByRelease = true;
+                                finishedByDecay = true;
                             } else {
-                                env *= powf((float)(1.0 - p), 2.2f);
+                                env *= eval_decay_curve((float)p, lp->decayCurve);
                             }
                         }
                     }
@@ -1000,7 +1016,7 @@ static void render_subblock(
                     chR += sampleR;
 
                     // Advance playhead
-                    if (finishedByRelease) {
+                    if (finishedByDecay) {
                         v->active = false;
                     } else if (v->active) {
                         v->traversedSrcFrames += step;

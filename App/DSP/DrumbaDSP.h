@@ -49,8 +49,9 @@ typedef struct {
     bool highShelfHardCut;
 
     float attackMs;
-    float releaseMs;
-    bool isFullRelease;
+    float decayMs;
+    float decayCurve; // -1.0 (EXP snappy) .. 0.0 (LIN) .. +1.0 (LOG punchy)
+    bool isFullDecay;
 } DrumbaLayerParams;
 
 typedef struct {
