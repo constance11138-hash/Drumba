@@ -50,19 +50,28 @@ static inline float flush_denormal(float x) {
     return (fabsf(x) < 1e-18f) ? 0.0f : x;
 }
 
-// Symmetric decay slope: -1.0 = snappy exponential, 0.0 = linear, +1.0 = punchy log hold
-static inline float eval_decay_curve(float p, float curve) {
-    float cp = clampf_val(p, 0.0f, 1.0f);
-    float c = clampf_val(curve, -1.0f, 1.0f);
-    if (c < -0.001f) {
-        float expVal = 1.0f + 3.0f * (-c);
-        return powf(1.0f - cp, expVal);
-    } else if (c > 0.001f) {
-        float expVal = 1.0f + 3.0f * c;
-        return 1.0f - powf(cp, expVal);
-    } else {
-        return 1.0f - cp;
+static inline float smooth_meter_level(float *state, float peak, double sumSq, int32_t frameCount, float meterDecay) {
+    if (peak <= 0.0f && sumSq <= 0.0 && *state <= 0.0f) {
+        return 0.0f;
     }
+
+    float normMeter = 0.0f;
+    if (peak > 1e-6f || sumSq > 1e-12) {
+        float rms = sqrtf((float)(sumSq / (double)frameCount));
+        float levelMetric = fmaxf(rms * 1.4f, peak * 0.78f);
+        float db = 20.0f * log10f(fmaxf(levelMetric, 1e-5f));
+        normMeter = clampf_val((db + 54.0f) / 54.0f, 0.0f, 1.0f);
+    }
+
+    if (normMeter > *state) {
+        *state = normMeter;
+    } else {
+        *state = normMeter + (*state - normMeter) * meterDecay;
+    }
+    if (*state < 0.001f) {
+        *state = 0.0f;
+    }
+    return *state;
 }
 
 // 4-point, 3rd-order Hermite interpolation
@@ -344,6 +353,8 @@ typedef struct {
     int32_t slot;
     int32_t layer;
 
+    int64_t delaySamplesRemaining; // Sample-accurate delayed trigger countdown
+
     DrumbaSampleRef sample;
     double readPos;
     double traversedSrcFrames;
@@ -397,11 +408,17 @@ struct DrumbaDSP {
     float limiterReleaseCoeff;
     float paramSmoothCoeff;
 
-    // Lock-free metering & telemetry
+    // Lock-free metering & telemetry (selected stereo strip + all 16 channel mini VU meters)
     _Atomic int32_t meterChannel;
     _Atomic bool meterResetPending;
-    _Atomic uint32_t meterLevelBits;
-    float meterSmoothed;
+    _Atomic uint32_t meterLevelBitsL;
+    _Atomic uint32_t meterLevelBitsR;
+    float meterSmoothedL;
+    float meterSmoothedR;
+
+    _Atomic uint32_t channelMeterBits[DRUMBA_MAX_CHANNELS];
+    float channelMeterSmoothed[DRUMBA_MAX_CHANNELS];
+
     float meterRing[DRUMBA_METER_RING_SIZE];
     _Atomic uint32_t meterRingWritePos;
 
@@ -425,6 +442,7 @@ static DrumbaLayerParams default_layer_params(void) {
     p.trimEnd = 1.0f;
     p.gainTrimDb = 0.0f;
     p.pitchSemitones = 0.0f;
+    p.offsetMs = 0.0f;
     p.lowShelfFreq = 80.0f;
     p.lowShelfGain = 0.0f;
     p.lowShelfHardCut = false;
@@ -435,8 +453,8 @@ static DrumbaLayerParams default_layer_params(void) {
     p.highShelfGain = 0.0f;
     p.highShelfHardCut = false;
     p.attackMs = 0.0f;
+    p.holdMs = 0.0f;
     p.decayMs = 60000.0f;
-    p.decayCurve = 0.0f;
     p.isFullDecay = true;
     return p;
 }
@@ -472,6 +490,8 @@ DrumbaDSP *drumba_dsp_create(void) {
         dsp->smoothedGain[ch] = cp.gain;
         dsp->smoothedPan[ch] = cp.pan;
         atomic_init(&dsp->sharedChParams[ch].seq, 0);
+        atomic_init(&dsp->channelMeterBits[ch], 0);
+        dsp->channelMeterSmoothed[ch] = 0.0f;
 
         for (int32_t s = 0; s < DRUMBA_MAX_SLOTS; s++) {
             for (int32_t l = 0; l < DRUMBA_MAX_LAYERS; l++) {
@@ -490,7 +510,8 @@ DrumbaDSP *drumba_dsp_create(void) {
     atomic_init(&dsp->cmdTail, 0);
     atomic_init(&dsp->meterChannel, 0);
     atomic_init(&dsp->meterResetPending, false);
-    atomic_init(&dsp->meterLevelBits, 0);
+    atomic_init(&dsp->meterLevelBitsL, 0);
+    atomic_init(&dsp->meterLevelBitsR, 0);
     atomic_init(&dsp->meterRingWritePos, 0);
     atomic_init(&dsp->dspLoadBits, 0);
     atomic_init(&dsp->renderEpoch, 0);
@@ -526,8 +547,14 @@ void drumba_dsp_reset(DrumbaDSP *dsp) {
     if (!dsp) return;
     memset(dsp->voices, 0, sizeof(dsp->voices));
     dsp->limiterGain = 1.0f;
-    dsp->meterSmoothed = 0.0f;
-    atomic_store_explicit(&dsp->meterLevelBits, 0, memory_order_relaxed);
+    dsp->meterSmoothedL = 0.0f;
+    dsp->meterSmoothedR = 0.0f;
+    atomic_store_explicit(&dsp->meterLevelBitsL, 0, memory_order_relaxed);
+    atomic_store_explicit(&dsp->meterLevelBitsR, 0, memory_order_relaxed);
+    for (int32_t ch = 0; ch < DRUMBA_MAX_CHANNELS; ch++) {
+        dsp->channelMeterSmoothed[ch] = 0.0f;
+        atomic_store_explicit(&dsp->channelMeterBits[ch], 0, memory_order_relaxed);
+    }
     atomic_store_explicit(&dsp->meterResetPending, true, memory_order_release);
 }
 
@@ -581,7 +608,7 @@ void drumba_dsp_set_layer_sample(DrumbaDSP *dsp, int32_t channel, int32_t slotId
     target->data = sample;
     atomic_store_explicit(&target->seq, s + 2, memory_order_release);
 
-    // Stop any playing voice referencing the previous sample pointer on this (ch, slot, layer)
+    // Stop any playing/delayed voice referencing the previous sample pointer on this (ch, slot, layer)
     DrumbaCmd cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.type = CMD_STOP_SLOT_LAYER;
@@ -701,6 +728,13 @@ static void sync_sample_rt(DrumbaDSP *dsp, int32_t ch, int32_t slotIdx, int32_t 
 
 static void begin_voice_fadeout(DrumbaDSP *dsp, DrumbaVoice *v) {
     if (!v->active || v->fadingOut) return;
+    // Cancel pending unstarted delayed voices instantly
+    if (v->delaySamplesRemaining > 0) {
+        v->active = false;
+        v->fadingOut = false;
+        v->delaySamplesRemaining = 0;
+        return;
+    }
     int32_t fadeLen = (int32_t)(dsp->sampleRate * 0.002); // 2 ms anti-click fade
     if (fadeLen < 8) fadeLen = 8;
     v->fadingOut = true;
@@ -716,6 +750,7 @@ static void stop_channel_voices_rt(DrumbaDSP *dsp, int32_t ch, bool hardImmediat
             if (hardImmediate) {
                 v->active = false;
                 v->fadingOut = false;
+                v->delaySamplesRemaining = 0;
             } else {
                 begin_voice_fadeout(dsp, v);
             }
@@ -762,11 +797,15 @@ static void start_layer_voice_rt(
         target = slot1;
     }
 
+    double clampedOffsetMs = clampd_val((double)lp->offsetMs, 0.0, 500.0);
+    int64_t delaySamples = (int64_t)llround((clampedOffsetMs / 1000.0) * dsp->sampleRate);
+
     memset(target, 0, sizeof(DrumbaVoice));
     target->active = true;
     target->fadingOut = false;
     target->slot = slotIdx;
     target->layer = l;
+    target->delaySamplesRemaining = delaySamples;
     target->sample = *smp;
     target->startFrame = startFrame;
     target->endFrame = endFrame;
@@ -826,6 +865,7 @@ static void execute_cmd_rt(DrumbaDSP *dsp, const DrumbaCmd *cmd) {
                 if (v->active && v->slot == cmd->slot) {
                     v->active = false;
                     v->fadingOut = false;
+                    v->delaySamplesRemaining = 0;
                 }
             }
             break;
@@ -848,8 +888,12 @@ static void render_subblock(
     int32_t startOffset,
     int32_t count,
     int32_t meterCh,
-    float *meterPeakOut,
-    double *meterSumSqOut
+    float *chPeak,
+    double *chSumSq,
+    float *meterPeakLOut,
+    float *meterPeakROut,
+    double *meterSumSqLOut,
+    double *meterSumSqROut
 ) {
     if (count <= 0) return;
 
@@ -925,6 +969,13 @@ static void render_subblock(
                     // Respect live layer power bypass
                     if (!lp->isEnabled && !v->fadingOut) {
                         begin_voice_fadeout(dsp, v);
+                        if (!v->active) continue;
+                    }
+
+                    // Sample-accurate delayed trigger countdown (Offset 0..500 ms)
+                    if (v->delaySamplesRemaining > 0) {
+                        v->delaySamplesRemaining -= 1;
+                        continue;
                     }
 
                     // Live trim bounds (keeps active loops responsive when dragging START/END)
@@ -947,7 +998,7 @@ static void render_subblock(
                     float sampleL = hermite_sample(sL, lo, hiIdx, v->readPos);
                     float sampleR = (sR == sL) ? sampleL : hermite_sample(sR, lo, hiIdx, v->readPos);
 
-                    // Live One-Shot AD Envelope (computed in source frames to match waveform display)
+                    // Live One-Shot AHD Envelope (Attack -> Hold -> Decay in source frames)
                     float env = 1.0f;
                     double minAttackSrc = (lo > 0 || v->reverse) ? (srcSR * 0.0004) : 0.0;
                     double attackSrc = ((double)lp->attackMs / 1000.0) * srcSR;
@@ -958,23 +1009,32 @@ static void render_subblock(
                         env *= (float)(v->traversedSrcFrames / attackSrc);
                     }
 
+                    double maxHoldSrc = trimmedLen - attackSrc;
+                    if (maxHoldSrc < 0.0) maxHoldSrc = 0.0;
+                    double holdSrc = ((double)lp->holdMs / 1000.0) * srcSR;
+                    if (holdSrc < 0.0) holdSrc = 0.0;
+                    if (holdSrc > maxHoldSrc) holdSrc = maxHoldSrc;
+
                     bool finishedByDecay = false;
                     if (!v->loop && !lp->isFullDecay) {
-                        double decayStart = attackSrc;
+                        double decayStart = attackSrc + holdSrc;
                         double availDecay = trimmedLen - decayStart;
                         if (availDecay < 0.0) availDecay = 0.0;
-                        double reqDecay = ((double)lp->decayMs / 1000.0) * srcSR;
-                        double decayFrames = reqDecay;
-                        if (decayFrames < 16.0) decayFrames = 16.0;
-                        if (availDecay >= 16.0 && decayFrames > availDecay) decayFrames = availDecay;
 
-                        if (v->traversedSrcFrames >= decayStart) {
-                            double p = (v->traversedSrcFrames - decayStart) / (decayFrames > 1.0 ? decayFrames : 1.0);
-                            if (p >= 1.0) {
-                                env = 0.0f;
-                                finishedByDecay = true;
-                            } else {
-                                env *= eval_decay_curve((float)p, lp->decayCurve);
+                        if (availDecay >= 16.0) {
+                            double reqDecay = ((double)lp->decayMs / 1000.0) * srcSR;
+                            double decayFrames = reqDecay;
+                            if (decayFrames < 16.0) decayFrames = 16.0;
+                            if (decayFrames > availDecay) decayFrames = availDecay;
+
+                            if (v->traversedSrcFrames >= decayStart) {
+                                double p = (v->traversedSrcFrames - decayStart) / decayFrames;
+                                if (p >= 1.0) {
+                                    env = 0.0f;
+                                    finishedByDecay = true;
+                                } else {
+                                    env *= powf((float)(1.0 - p), 2.2f);
+                                }
                             }
                         }
                     }
@@ -1057,12 +1117,21 @@ static void render_subblock(
             outL[n] += postL;
             outR[n] += postR;
 
+            // Per-channel mini VU accumulation
+            float absL = fabsf(postL);
+            float absR = fabsf(postR);
+            float maxLR = fmaxf(absL, absR);
+            if (maxLR > chPeak[ch]) chPeak[ch] = maxLR;
+            float mono = 0.5f * (postL + postR);
+            chSumSq[ch] += (double)mono * (double)mono;
+
+            // Selected channel stereo L/R strip meter + Pre-EQ FFT ring buffer
             if (ch == meterCh) {
-                float mono = 0.5f * (postL + postR);
                 dsp->meterRing[(ringWrite + (uint32_t)n) & DRUMBA_METER_RING_MASK] = mono;
-                float a = fabsf(mono);
-                if (a > *meterPeakOut) *meterPeakOut = a;
-                *meterSumSqOut += (double)mono * (double)mono;
+                if (absL > *meterPeakLOut) *meterPeakLOut = absL;
+                if (absR > *meterPeakROut) *meterPeakROut = absR;
+                *meterSumSqLOut += (double)postL * (double)postL;
+                *meterSumSqROut += (double)postR * (double)postR;
             }
         }
 
@@ -1095,8 +1164,10 @@ void drumba_dsp_render_multibus(
     // Handle meter channel switch reset safely on audio thread
     if (atomic_exchange_explicit(&dsp->meterResetPending, false, memory_order_acquire)) {
         memset(dsp->meterRing, 0, sizeof(dsp->meterRing));
-        dsp->meterSmoothed = 0.0f;
-        atomic_store_explicit(&dsp->meterLevelBits, 0, memory_order_relaxed);
+        dsp->meterSmoothedL = 0.0f;
+        dsp->meterSmoothedR = 0.0f;
+        atomic_store_explicit(&dsp->meterLevelBitsL, 0, memory_order_relaxed);
+        atomic_store_explicit(&dsp->meterLevelBitsR, 0, memory_order_relaxed);
     }
 
     // Drain pending commands into stack buffer
@@ -1115,8 +1186,15 @@ void drumba_dsp_render_multibus(
     atomic_store_explicit(&dsp->cmdTail, tail, memory_order_release);
 
     int32_t meterCh = atomic_load_explicit(&dsp->meterChannel, memory_order_relaxed);
-    float blockPeak = 0.0f;
-    double blockSumSq = 0.0;
+    float chPeak[DRUMBA_MAX_CHANNELS];
+    double chSumSq[DRUMBA_MAX_CHANNELS];
+    memset(chPeak, 0, sizeof(chPeak));
+    memset(chSumSq, 0, sizeof(chSumSq));
+
+    float blockPeakL = 0.0f;
+    float blockPeakR = 0.0f;
+    double blockSumSqL = 0.0;
+    double blockSumSqR = 0.0;
 
     // Sample-accurate sub-block rendering around command timestamps
     int32_t cursor = 0;
@@ -1141,8 +1219,12 @@ void drumba_dsp_render_multibus(
             cursor,
             slice,
             meterCh,
-            &blockPeak,
-            &blockSumSq
+            chPeak,
+            chSumSq,
+            &blockPeakL,
+            &blockPeakR,
+            &blockSumSqL,
+            &blockSumSqR
         );
         cursor += slice;
     }
@@ -1180,20 +1262,19 @@ void drumba_dsp_render_multibus(
         dsp->limiterGain = g;
     }
 
-    // Update channel LED meter level (time-constant normalized across buffer sizes & sample rates)
-    float rms = sqrtf((float)(blockSumSq / (double)frameCount));
-    float levelMetric = fmaxf(rms * 1.4f, blockPeak * 0.78f);
-    float db = 20.0f * log10f(fmaxf(levelMetric, 1e-5f));
-    float normMeter = clampf_val((db + 54.0f) / 54.0f, 0.0f, 1.0f);
-
+    // Update stereo L/R strip meter and all 16 channel mini VU meters
     double blockSec = (double)frameCount / dsp->sampleRate;
     float meterDecay = expf((float)(-blockSec / 0.14)); // ~140 ms smooth LED release
-    if (normMeter > dsp->meterSmoothed) {
-        dsp->meterSmoothed = normMeter;
-    } else {
-        dsp->meterSmoothed = normMeter + (dsp->meterSmoothed - normMeter) * meterDecay;
+
+    float levelL = smooth_meter_level(&dsp->meterSmoothedL, blockPeakL, blockSumSqL, frameCount, meterDecay);
+    float levelR = smooth_meter_level(&dsp->meterSmoothedR, blockPeakR, blockSumSqR, frameCount, meterDecay);
+    atomic_store_explicit(&dsp->meterLevelBitsL, float_to_u32(levelL), memory_order_relaxed);
+    atomic_store_explicit(&dsp->meterLevelBitsR, float_to_u32(levelR), memory_order_relaxed);
+
+    for (int32_t ch = 0; ch < DRUMBA_MAX_CHANNELS; ch++) {
+        float chLevel = smooth_meter_level(&dsp->channelMeterSmoothed[ch], chPeak[ch], chSumSq[ch], frameCount, meterDecay);
+        atomic_store_explicit(&dsp->channelMeterBits[ch], float_to_u32(chLevel), memory_order_relaxed);
     }
-    atomic_store_explicit(&dsp->meterLevelBits, float_to_u32(dsp->meterSmoothed), memory_order_relaxed);
 
     // Update real-time DSP load % (render wall time / audio buffer time budget)
     uint64_t tEnd = mach_absolute_time();
@@ -1227,10 +1308,31 @@ void drumba_dsp_set_meter_channel(DrumbaDSP *dsp, int32_t channel) {
     }
 }
 
+void drumba_dsp_read_meter_stereo(const DrumbaDSP *dsp, float *outLeft, float *outRight) {
+    if (!dsp) {
+        if (outLeft) *outLeft = 0.0f;
+        if (outRight) *outRight = 0.0f;
+        return;
+    }
+    uint32_t bitsL = atomic_load_explicit(&((DrumbaDSP *)dsp)->meterLevelBitsL, memory_order_relaxed);
+    uint32_t bitsR = atomic_load_explicit(&((DrumbaDSP *)dsp)->meterLevelBitsR, memory_order_relaxed);
+    if (outLeft) *outLeft = u32_to_float(bitsL);
+    if (outRight) *outRight = u32_to_float(bitsR);
+}
+
 float drumba_dsp_read_meter_level(const DrumbaDSP *dsp) {
-    if (!dsp) return 0.0f;
-    uint32_t bits = atomic_load_explicit(&((DrumbaDSP *)dsp)->meterLevelBits, memory_order_relaxed);
-    return u32_to_float(bits);
+    float l = 0.0f, r = 0.0f;
+    drumba_dsp_read_meter_stereo(dsp, &l, &r);
+    return fmaxf(l, r);
+}
+
+void drumba_dsp_read_channel_meters(const DrumbaDSP *dsp, float *outLevels, int32_t count) {
+    if (!dsp || !outLevels || count <= 0) return;
+    int32_t n = (count > DRUMBA_MAX_CHANNELS) ? DRUMBA_MAX_CHANNELS : count;
+    for (int32_t ch = 0; ch < n; ch++) {
+        uint32_t bits = atomic_load_explicit(&((DrumbaDSP *)dsp)->channelMeterBits[ch], memory_order_relaxed);
+        outLevels[ch] = u32_to_float(bits);
+    }
 }
 
 int32_t drumba_dsp_read_meter_ring(const DrumbaDSP *dsp, float *dest, int32_t count) {

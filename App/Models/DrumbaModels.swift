@@ -8,6 +8,7 @@ enum DrumbaConstants {
     static let unityFaderPosition: Float = 0.78
     static let spectrumBarCount = 32
     static let waveformBinCount = 100
+    static let maxOffsetMs: Double = 500.0
 }
 
 enum AuditionSlot: Int, CaseIterable, Identifiable, Codable {
@@ -100,9 +101,10 @@ struct LayerSettingsData {
     var pitchEnabled: Bool
     var pitchSemitones: Float
     var steppedPitch: Bool
+    var offsetMs: Double
     var attackMs: Double
+    var holdMs: Double
     var decayMs: Double
-    var decayCurve: Float
     var velocityMin: Int
     var velocityMax: Int
 }
@@ -145,6 +147,7 @@ struct ChannelLayer {
     var pitchSemitones: Float = 0.0
     var steppedPitch: Bool = false
     var oneShotEnabled: Bool = true
+    var offsetMs: Double = 0.0 // Unipolar delayed trigger: 0..500 ms
 
     var velocityMin: Int = 1
     var velocityMax: Int = 127
@@ -160,10 +163,10 @@ struct ChannelLayer {
     var highShelfHardCut: Bool = false
 
     var attackMs: Double = 0.0
+    var holdMs: Double = 0.0
     var decayMs: Double = ChannelLayer.fullDecaySentinelMs
-    var decayCurve: Float = 0.0 // -1.0 (EXP snappy) .. 0.0 (LIN) .. +1.0 (LOG punchy)
 
-    /// Compatibility alias (zero extra RAM: DSP reads rawBuffer live with trim/reverse/AD)
+    /// Compatibility alias (zero extra RAM: DSP reads rawBuffer live with trim/reverse/AHD)
     var renderedBuffer: AVAudioPCMBuffer? {
         rawBuffer
     }
@@ -185,8 +188,17 @@ struct ChannelLayer {
         max(5.0, rawDurationMs * max(0.01, trimEnd - trimStart))
     }
 
+    var maxHoldMs: Double {
+        max(0.0, trimmedDurationMs - min(attackMs, trimmedDurationMs))
+    }
+
+    var effectiveHoldMs: Double {
+        min(max(holdMs, 0.0), maxHoldMs)
+    }
+
     var maxDecayMs: Double {
-        max(5.0, trimmedDurationMs - min(attackMs, max(0.0, trimmedDurationMs - 5.0)))
+        let consumed = min(attackMs + effectiveHoldMs, max(0.0, trimmedDurationMs - 5.0))
+        return max(5.0, trimmedDurationMs - consumed)
     }
 }
 
@@ -263,6 +275,9 @@ enum CenterViewMode {
 
 final class MeterStore: ObservableObject {
     @Published var level: Float = 0.0
+    @Published var levelL: Float = 0.0
+    @Published var levelR: Float = 0.0
+    @Published var channelLevels: [Float] = Array(repeating: 0.0, count: DrumbaConstants.channelCount)
     @Published var spectrumBars: [Float] = Array(repeating: 0.0, count: DrumbaConstants.spectrumBarCount)
     @Published var dspLoad: Float = 0.0
     @Published var cpuUsage: Float = 0.0
@@ -304,29 +319,14 @@ enum DrumbaMath {
         return Float(min(max(bw, 0.05), 5.0))
     }
 
-    /// Mirrors DrumbaDSP.c eval_decay_curve exactly so the waveform overlay matches audio output
-    static func decayCurveGain(progress p: Double, curve: Float) -> Double {
+    /// Mirrors DrumbaDSP.c AHD decay slope so the waveform overlay matches audio output
+    static func ahdDecayGain(progress p: Double) -> Double {
         let cp = min(max(p, 0.0), 1.0)
-        let c = Double(min(max(curve, -1.0), 1.0))
-        if c < -0.001 {
-            let expVal = 1.0 + 3.0 * (-c)
-            return pow(1.0 - cp, expVal)
-        } else if c > 0.001 {
-            let expVal = 1.0 + 3.0 * c
-            return 1.0 - pow(cp, expVal)
-        } else {
-            return 1.0 - cp
-        }
-    }
-
-    static func decayCurveLabel(for curve: Float) -> String {
-        let pct = Int(round(min(max(curve, -1.0), 1.0) * 100.0))
-        if abs(pct) <= 2 { return "LIN" }
-        return pct < 0 ? "EXP \(pct)%" : "LOG +\(pct)%"
+        return pow(1.0 - cp, 2.2)
     }
 }
 
-// MARK: - Codable Save State Schema v4 (Backward-Compatible with Legacy releaseMs)
+// MARK: - Codable Save State Schema v5 (AHD Envelope + Offset, Legacy-Compatible)
 
 struct LayerState: Codable {
     var sampleName: String
@@ -346,6 +346,7 @@ struct LayerState: Codable {
     var pitchSemitones: Float
     var steppedPitch: Bool
     var oneShotEnabled: Bool
+    var offsetMs: Double
 
     var velocityMin: Int
     var velocityMax: Int
@@ -361,8 +362,8 @@ struct LayerState: Codable {
     var highShelfHardCut: Bool
 
     var attackMs: Double
+    var holdMs: Double
     var decayMs: Double
-    var decayCurve: Float
 
     private enum LegacyKeys: String, CodingKey {
         case releaseMs
@@ -384,6 +385,7 @@ struct LayerState: Codable {
         self.pitchSemitones = layer.pitchSemitones
         self.steppedPitch = layer.steppedPitch
         self.oneShotEnabled = layer.oneShotEnabled
+        self.offsetMs = layer.offsetMs
         self.velocityMin = layer.velocityMin
         self.velocityMax = layer.velocityMax
         self.lowShelfFreq = layer.lowShelfFreq
@@ -396,8 +398,8 @@ struct LayerState: Codable {
         self.highShelfGain = layer.highShelfGain
         self.highShelfHardCut = layer.highShelfHardCut
         self.attackMs = layer.attackMs
+        self.holdMs = layer.holdMs
         self.decayMs = layer.decayMs
-        self.decayCurve = layer.decayCurve
     }
 
     init(from decoder: Decoder) throws {
@@ -415,6 +417,7 @@ struct LayerState: Codable {
         self.pitchSemitones = try c.decodeIfPresent(Float.self, forKey: .pitchSemitones) ?? 0.0
         self.steppedPitch = try c.decodeIfPresent(Bool.self, forKey: .steppedPitch) ?? false
         self.oneShotEnabled = try c.decodeIfPresent(Bool.self, forKey: .oneShotEnabled) ?? true
+        self.offsetMs = try c.decodeIfPresent(Double.self, forKey: .offsetMs) ?? 0.0
 
         self.velocityMin = try c.decodeIfPresent(Int.self, forKey: .velocityMin) ?? 1
         self.velocityMax = try c.decodeIfPresent(Int.self, forKey: .velocityMax) ?? 127
@@ -430,15 +433,13 @@ struct LayerState: Codable {
         self.highShelfHardCut = try c.decodeIfPresent(Bool.self, forKey: .highShelfHardCut) ?? false
 
         self.attackMs = try c.decodeIfPresent(Double.self, forKey: .attackMs) ?? 0.0
+        self.holdMs = try c.decodeIfPresent(Double.self, forKey: .holdMs) ?? 0.0
 
         if let savedDecay = try c.decodeIfPresent(Double.self, forKey: .decayMs) {
             self.decayMs = savedDecay
-            self.decayCurve = try c.decodeIfPresent(Float.self, forKey: .decayCurve) ?? 0.0
         } else {
             let legacy = try decoder.container(keyedBy: LegacyKeys.self)
-            let legacyRel = try legacy.decodeIfPresent(Double.self, forKey: .releaseMs) ?? ChannelLayer.fullDecaySentinelMs
-            self.decayMs = legacyRel
-            self.decayCurve = try c.decodeIfPresent(Float.self, forKey: .decayCurve) ?? -0.4
+            self.decayMs = try legacy.decodeIfPresent(Double.self, forKey: .releaseMs) ?? ChannelLayer.fullDecaySentinelMs
         }
 
         let hasSavedSample = (self.relativeSampleFile != nil) || self.isSyntheticStarter || (self.syntheticStarterIndex != nil)

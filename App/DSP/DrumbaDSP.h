@@ -35,6 +35,7 @@ typedef struct {
     float trimEnd;
     float gainTrimDb;
     float pitchSemitones;
+    float offsetMs; // Unipolar delayed trigger: 0.0 (far left) .. 500.0 ms (far right)
 
     float lowShelfFreq;
     float lowShelfGain;
@@ -49,8 +50,8 @@ typedef struct {
     bool highShelfHardCut;
 
     float attackMs;
+    float holdMs;
     float decayMs;
-    float decayCurve; // -1.0 (EXP snappy) .. 0.0 (LIN) .. +1.0 (LOG punchy)
     bool isFullDecay;
 } DrumbaLayerParams;
 
@@ -102,6 +103,8 @@ void drumba_dsp_render_multibus(
 // Lock-Free Metering & Performance Telemetry
 void drumba_dsp_set_meter_channel(DrumbaDSP *dsp, int32_t channel);
 float drumba_dsp_read_meter_level(const DrumbaDSP *dsp);
+void drumba_dsp_read_meter_stereo(const DrumbaDSP *dsp, float *outLeft, float *outRight);
+void drumba_dsp_read_channel_meters(const DrumbaDSP *dsp, float *outLevels, int32_t count);
 int32_t drumba_dsp_read_meter_ring(const DrumbaDSP *dsp, float *dest, int32_t count);
 float drumba_dsp_read_dsp_load(const DrumbaDSP *dsp);
 uint64_t drumba_dsp_render_epoch(const DrumbaDSP *dsp);

@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - Waveform Display with True-Edge Trim Handles & Live AD Curve
+// MARK: - Single-Layer Waveform Display (True-Edge Trim Handles & Live AHD Curve)
 
 struct WaveformDisplayView: View {
     private enum TrimHandle {
@@ -13,16 +13,26 @@ struct WaveformDisplayView: View {
     let slot: AuditionSlot
     let layerIndex: Int
     let amber: Color
+    var compact: Bool = false
+    var isSelectedForEdit: Bool = false
+    var isFlashing: Bool = false
+    var onSelectLayer: (() -> Void)? = nil
+    var onRequestImport: (() -> Void)? = nil
 
     @State private var activeTrimHandle: TrimHandle? = nil
 
     private let markerColor = Color(red: 0.88, green: 0.30, blue: 0.22)
+
+    private var coordSpaceName: String {
+        "waveformSpace-\(channelIndex)-\(slot.rawValue)-\(layerIndex)-\(compact ? "c" : "f")"
+    }
 
     var body: some View {
         let sIdx = slot.rawValue
         let layer = audio.channels[channelIndex].slots[sIdx].layers[layerIndex]
         let bins = layer.waveformBins
         let trimmedMs = layer.trimmedDurationMs
+        let displayedHoldMs = layer.effectiveHoldMs
         let displayedDecayMs = min(layer.decayMs, layer.maxDecayMs)
 
         GeometryReader { geo in
@@ -36,15 +46,7 @@ struct WaveformDisplayView: View {
                 Color.black.opacity(0.55).cornerRadius(6)
 
                 if bins.isEmpty {
-                    Rectangle()
-                        .fill(amber.opacity(0.22))
-                        .frame(height: 1)
-                        .position(x: w / 2, y: midY)
-
-                    Text("[\(slot.label)] Layer \(layerIndex + 1) empty (BYPASSED) — tap Options → Load WAV")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.gray.opacity(0.75))
-                        .position(x: w / 2, y: midY)
+                    emptyLayerView(w: w, h: h)
                 } else {
                     Canvas { context, size in
                         let cw = max(1, size.width)
@@ -70,31 +72,38 @@ struct WaveformDisplayView: View {
                                 srcI = i
                             }
                             let x = CGFloat(i) * stepX
-                            let barH = max(2, CGFloat(bins[srcI]) * (ch * 0.43))
+                            let barH = max(1.5, CGFloat(bins[srcI]) * (ch * 0.42))
                             wavePath.move(to: CGPoint(x: x, y: cMidY - barH))
                             wavePath.addLine(to: CGPoint(x: x, y: cMidY + barH))
                         }
                         context.stroke(
                             wavePath,
-                            with: .color(layer.isEnabled ? amber.opacity(0.88) : Color.gray.opacity(0.45)),
-                            lineWidth: 2
+                            with: .color(layer.isEnabled ? amber.opacity(0.88) : Color.gray.opacity(0.42)),
+                            lineWidth: compact ? 1.5 : 2
                         )
 
-                        let curve = adCurvePath(
+                        let curveResult = ahdCurvePath(
                             startX: cStartX,
                             endX: cEndX,
                             height: ch,
                             totalMs: trimmedMs,
                             attackMs: layer.attackMs,
+                            holdMs: displayedHoldMs,
                             decayMs: layer.decayMs,
-                            decayCurve: layer.decayCurve,
                             isFullDecay: layer.isFullDecay
                         )
                         context.stroke(
-                            curve,
+                            curveResult.path,
                             with: .color(Color.white.opacity(layer.isEnabled ? 0.85 : 0.35)),
-                            lineWidth: 2
+                            lineWidth: compact ? 1.5 : 2
                         )
+
+                        // Subtle Hold node marker so dragging Hold gives instant visual feedback
+                        if displayedHoldMs > 0.5, let holdPt = curveResult.holdPoint {
+                            let dotR: CGFloat = compact ? 2.5 : 3.2
+                            let dotRect = CGRect(x: holdPt.x - dotR, y: holdPt.y - dotR, width: dotR * 2, height: dotR * 2)
+                            context.fill(Path(ellipseIn: dotRect), with: .color(.white))
+                        }
 
                         if cStartX > 0 {
                             context.fill(
@@ -109,7 +118,6 @@ struct WaveformDisplayView: View {
                             )
                         }
 
-                        // True-edge vertical trim lines (flush at 0% and 100%)
                         let startLineX = min(max(cStartX, 1), cw - 1)
                         let endLineX = min(max(cEndX, 1), cw - 1)
 
@@ -119,7 +127,7 @@ struct WaveformDisplayView: View {
                         context.stroke(
                             startLine,
                             with: .color(markerColor),
-                            lineWidth: activeTrimHandle == .start ? 3 : 2
+                            lineWidth: activeTrimHandle == .start ? 3 : (compact ? 1.5 : 2)
                         )
 
                         var endLine = Path()
@@ -128,50 +136,71 @@ struct WaveformDisplayView: View {
                         context.stroke(
                             endLine,
                             with: .color(markerColor),
-                            lineWidth: activeTrimHandle == .end ? 3 : 2
+                            lineWidth: activeTrimHandle == .end ? 3 : (compact ? 1.5 : 2)
                         )
                     }
                     .allowsHitTesting(false)
 
-                    let revTag = layer.reverseEnabled ? "  [REV]" : ""
-                    let offTag = layer.isEnabled ? "" : "  [OFF]"
+                    let revTag = layer.reverseEnabled ? " [REV]" : ""
+                    let offTag = layer.isEnabled ? "" : " [OFF]"
                     Text("\(layer.sampleName)\(revTag)\(offTag)")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: compact ? 9 : 11, weight: .medium))
                         .foregroundColor(.white.opacity(layer.isEnabled ? 0.85 : 0.55))
                         .lineLimit(1)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, compact ? 5 : 8)
                         .padding(.vertical, 2)
-                        .background(Color.black.opacity(0.45))
+                        .background(Color.black.opacity(0.48))
                         .cornerRadius(4)
-                        .position(x: w / 2, y: 14)
+                        .position(x: w / 2, y: compact ? 11 : 14)
                         .allowsHitTesting(false)
 
-                    trimPill(label: "START")
-                        .position(x: min(max(startX, 20), w - 20), y: 10)
+                    if compact {
+                        // Layer number corner badge in ALL 2x2 mode
+                        Text("\(layerIndex + 1)")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(isFlashing ? .black : (isSelectedForEdit ? .black : .white.opacity(0.85)))
+                            .frame(width: 18, height: 18)
+                            .background(isFlashing ? Color.cyan : (isSelectedForEdit ? amber : Color(red: 0.16, green: 0.17, blue: 0.20)))
+                            .cornerRadius(4)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(isSelectedForEdit ? amber : Color.white.opacity(0.18), lineWidth: 1)
+                            )
+                            .padding(5)
+                            .allowsHitTesting(false)
+                    } else {
+                        trimPill(label: "START")
+                            .position(x: min(max(startX, 20), w - 20), y: 10)
 
-                    trimPill(label: "END")
-                        .position(x: min(max(endX, 16), w - 16), y: h - 10)
+                        trimPill(label: "END")
+                            .position(x: min(max(endX, 16), w - 16), y: h - 10)
+                    }
 
                     let decStr = layer.isFullDecay ? "FULL" : "\(Int(round(displayedDecayMs)))ms"
-                    let curveTag = layer.isFullDecay ? "" : " · \(DrumbaMath.decayCurveLabel(for: layer.decayCurve))"
-                    Text("A: \(Int(layer.attackMs))ms  ·  D: \(decStr)\(curveTag)")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    let holdSeg = displayedHoldMs > 0.5 ? " · H: \(Int(round(displayedHoldMs)))ms" : ""
+                    let offsetSeg = layer.offsetMs >= 0.5 ? " · +\(Int(round(layer.offsetMs)))ms" : ""
+                    Text("A: \(Int(layer.attackMs))ms\(holdSeg) · D: \(decStr)\(offsetSeg)")
+                        .font(.system(size: compact ? 8 : 9, weight: .bold, design: .monospaced))
                         .foregroundColor(.white.opacity(0.9))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Color.black.opacity(0.6))
+                        .lineLimit(1)
+                        .padding(.horizontal, compact ? 5 : 6)
+                        .padding(.vertical, compact ? 2 : 3)
+                        .background(Color.black.opacity(0.62))
                         .cornerRadius(4)
-                        .position(x: min(max(startX + 96, 98), w - 98), y: h - 14)
+                        .position(
+                            x: compact ? (w - min(w * 0.45, 76)) : min(max(startX + 108, 110), w - 110),
+                            y: h - (compact ? 11 : 14)
+                        )
                         .allowsHitTesting(false)
 
                     Color.clear
                         .contentShape(Rectangle())
                         .gesture(
-                            DragGesture(minimumDistance: 0, coordinateSpace: .named("waveformSpace"))
+                            DragGesture(minimumDistance: 0, coordinateSpace: .named(coordSpaceName))
                                 .onChanged { value in
                                     let currentLayer = audio.channels[channelIndex].slots[sIdx].layers[layerIndex]
                                     if activeTrimHandle == nil {
-                                        let grabRadius: CGFloat = 44
+                                        let grabRadius: CGFloat = compact ? 26 : 44
                                         let sx = CGFloat(currentLayer.trimStart) * w
                                         let ex = CGFloat(currentLayer.trimEnd) * w
                                         let distStart = abs(value.startLocation.x - sx)
@@ -190,8 +219,10 @@ struct WaveformDisplayView: View {
                                         } else if nearEnd {
                                             activeTrimHandle = .end
                                         } else {
+                                            onSelectLayer?()
                                             return
                                         }
+                                        onSelectLayer?()
                                     }
 
                                     guard let handle = activeTrimHandle else { return }
@@ -210,8 +241,94 @@ struct WaveformDisplayView: View {
                         )
                 }
             }
-            .coordinateSpace(name: "waveformSpace")
+            .coordinateSpace(name: coordSpaceName)
             .clipped()
+            .cornerRadius(6)
+            .overlay(
+                Group {
+                    if compact {
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(
+                                isFlashing
+                                ? Color.cyan
+                                : (isSelectedForEdit ? amber.opacity(0.9) : Color.white.opacity(bins.isEmpty ? 0.0 : 0.14)),
+                                lineWidth: (isFlashing || isSelectedForEdit) ? 1.5 : 1
+                            )
+                    }
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func emptyLayerView(w: CGFloat, h: CGFloat) -> some View {
+        let midY = h / 2.0
+
+        if compact {
+            Button(action: {
+                onSelectLayer?()
+                onRequestImport?()
+            }) {
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color(red: 0.08, green: 0.09, blue: 0.11))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(
+                                    isSelectedForEdit ? amber.opacity(0.7) : Color.white.opacity(0.16),
+                                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                                )
+                        )
+
+                    Text("\(layerIndex + 1)")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(isSelectedForEdit ? .black : .gray)
+                        .frame(width: 18, height: 18)
+                        .background(isSelectedForEdit ? amber : Color(red: 0.15, green: 0.16, blue: 0.19))
+                        .cornerRadius(4)
+                        .padding(5)
+
+                    VStack(spacing: 3) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.gray.opacity(0.75))
+                        Text("TAP TO LOAD SOUND")
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .foregroundColor(.gray.opacity(0.72))
+                        Text("EMPTY")
+                            .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.gray.opacity(0.48))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .buttonStyle(.plain)
+        } else {
+            ZStack {
+                Rectangle()
+                    .fill(amber.opacity(0.22))
+                    .frame(height: 1)
+                    .position(x: w / 2, y: midY)
+
+                Button(action: {
+                    onRequestImport?()
+                }) {
+                    VStack(spacing: 5) {
+                        Image(systemName: "plus.circle")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundColor(amber.opacity(0.8))
+                        Text("[\(slot.label)] Layer \(layerIndex + 1) empty — Tap to load WAV")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.gray.opacity(0.85))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.45))
+                    .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                .position(x: w / 2, y: midY)
+            }
         }
     }
 
@@ -226,24 +343,27 @@ struct WaveformDisplayView: View {
             .allowsHitTesting(false)
     }
 
-    /// Matches DrumbaDSP.c one-shot AD envelope (decay rolls back directly from END with adjustable curve)
-    private func adCurvePath(
+    /// Matches DrumbaDSP.c one-shot AHD envelope (Attack -> Hold -> Decay)
+    private func ahdCurvePath(
         startX: CGFloat,
         endX: CGFloat,
         height: CGFloat,
         totalMs: Double,
         attackMs: Double,
+        holdMs: Double,
         decayMs: Double,
-        decayCurve: Float,
         isFullDecay: Bool
-    ) -> Path {
+    ) -> (path: Path, holdPoint: CGPoint?) {
         let span = max(1, endX - startX)
-        let topY: CGFloat = 22
-        let botY: CGFloat = height - 10
-        let ampH = botY - topY
+        let topY: CGFloat = compact ? 16 : 22
+        let botY: CGFloat = height - (compact ? 8 : 10)
+        let ampH = max(4, botY - topY)
 
         let atkFrac = min(1.0, max(0.0, attackMs / totalMs))
         let peakX = startX + CGFloat(atkFrac) * span
+
+        let holdSpanX = min(max(0, endX - peakX), CGFloat(max(0.0, holdMs) / totalMs) * span)
+        let holdEndX = peakX + holdSpanX
 
         var path = Path()
         if atkFrac <= 0.002 {
@@ -253,27 +373,33 @@ struct WaveformDisplayView: View {
             path.addLine(to: CGPoint(x: peakX, y: topY))
         }
 
-        if isFullDecay {
-            path.addLine(to: CGPoint(x: endX, y: topY))
-            return path
+        if holdSpanX > 0.5 {
+            path.addLine(to: CGPoint(x: holdEndX, y: topY))
         }
 
-        let availableSpanX = max(0, endX - peakX)
+        let holdMarker = holdSpanX > 0.5 ? CGPoint(x: holdEndX, y: topY) : nil
+
+        if isFullDecay {
+            path.addLine(to: CGPoint(x: endX, y: topY))
+            return (path, holdMarker)
+        }
+
+        let availableSpanX = max(0, endX - holdEndX)
         let rawDecaySpanX = CGFloat(decayMs / totalMs) * span
         let decaySpanX = min(availableSpanX, rawDecaySpanX)
-        let decayEndX = peakX + decaySpanX
+        let decayEndX = holdEndX + decaySpanX
 
         if decaySpanX > 0.5 {
-            let steps = 36
+            let steps = 32
             for i in 1...steps {
                 let t = Double(i) / Double(steps)
-                let x = peakX + decaySpanX * CGFloat(t)
-                let env = DrumbaMath.decayCurveGain(progress: t, curve: decayCurve)
+                let x = holdEndX + decaySpanX * CGFloat(t)
+                let env = DrumbaMath.ahdDecayGain(progress: t)
                 let y = botY - CGFloat(env) * ampH
                 path.addLine(to: CGPoint(x: x, y: y))
             }
         } else {
-            path.addLine(to: CGPoint(x: peakX, y: botY))
+            path.addLine(to: CGPoint(x: holdEndX, y: botY))
         }
 
         if decayEndX < endX {
@@ -281,6 +407,49 @@ struct WaveformDisplayView: View {
             path.addLine(to: CGPoint(x: endX, y: botY))
         }
 
-        return path
+        return (path, holdMarker)
+    }
+}
+
+// MARK: - ALL Mode 2x2 Quad-Layer Waveform Grid
+
+struct AllLayersWaveformGridView: View {
+    @ObservedObject var audio: AudioEngine
+    let channelIndex: Int
+    let slot: AuditionSlot
+    let editLayerIndex: Int
+    let amber: Color
+    let onSelectLayer: (Int) -> Void
+    let onRequestImport: (Int) -> Void
+
+    var body: some View {
+        let flashedLayers = audio.activeLayerFlash[channelIndex] ?? []
+
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                pane(layerIndex: 0, isFlashing: flashedLayers.contains(0))
+                pane(layerIndex: 1, isFlashing: flashedLayers.contains(1))
+            }
+            HStack(spacing: 6) {
+                pane(layerIndex: 2, isFlashing: flashedLayers.contains(2))
+                pane(layerIndex: 3, isFlashing: flashedLayers.contains(3))
+            }
+        }
+    }
+
+    private func pane(layerIndex: Int, isFlashing: Bool) -> some View {
+        WaveformDisplayView(
+            audio: audio,
+            channelIndex: channelIndex,
+            slot: slot,
+            layerIndex: layerIndex,
+            amber: amber,
+            compact: true,
+            isSelectedForEdit: editLayerIndex == layerIndex,
+            isFlashing: isFlashing,
+            onSelectLayer: { onSelectLayer(layerIndex) },
+            onRequestImport: { onRequestImport(layerIndex) }
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

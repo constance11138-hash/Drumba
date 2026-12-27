@@ -66,7 +66,8 @@ final class AudioEngine: ObservableObject {
     private var statusClearWorkItem: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
 
-    // Pre-allocated Accelerate FFT scratch buffers (used exclusively on main thread at 60 Hz)
+    // Pre-allocated metering & FFT scratch buffers (zero heap allocations at 60 Hz)
+    private var chMeterScratch: [Float]
     private let log2n = vDSP_Length(10) // 2^10 = 1024
     private var fftSetup: FFTSetup?
     private var hannWindow: [Float]
@@ -114,6 +115,7 @@ final class AudioEngine: ObservableObject {
         }
         self.dsp = created
 
+        chMeterScratch = [Float](repeating: 0.0, count: Self.channelCount)
         let halfSize = Self.fftSize / 2
         fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
         hannWindow = [Float](repeating: 0.0, count: Self.fftSize)
@@ -387,6 +389,7 @@ final class AudioEngine: ObservableObject {
         p.trimEnd = Float(layer.trimEnd)
         p.gainTrimDb = layer.gainTrimDb
         p.pitchSemitones = layer.pitchSemitones
+        p.offsetMs = Float(min(max(layer.offsetMs, 0.0), DrumbaConstants.maxOffsetMs))
         p.lowShelfFreq = layer.lowShelfFreq
         p.lowShelfGain = layer.lowShelfGain
         p.lowShelfHardCut = layer.lowShelfHardCut
@@ -397,8 +400,8 @@ final class AudioEngine: ObservableObject {
         p.highShelfGain = layer.highShelfGain
         p.highShelfHardCut = layer.highShelfHardCut
         p.attackMs = Float(layer.attackMs)
+        p.holdMs = Float(layer.holdMs)
         p.decayMs = Float(layer.decayMs)
-        p.decayCurve = layer.decayCurve
         p.isFullDecay = layer.isFullDecay
         return p
     }
@@ -473,7 +476,8 @@ final class AudioEngine: ObservableObject {
 
     func setChannelPan(_ value: Float, channelIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
-        channels[channelIndex].pan = min(max(value, -1.0), 1.0)
+        let clamped = min(max(value, -1.0), 1.0)
+        channels[channelIndex].pan = abs(clamped) < 0.02 ? 0.0 : clamped
         applyMixStates()
         scheduleAutosave()
     }
@@ -585,6 +589,15 @@ final class AudioEngine: ObservableObject {
         scheduleAutosave()
     }
 
+    func setLayerHold(_ ms: Double, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let clamped = min(max(ms, 0.0), ChannelLayer.fullDecaySentinelMs)
+        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].holdMs = clamped
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
+    }
+
     func setLayerDecay(_ ms: Double, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
@@ -598,12 +611,11 @@ final class AudioEngine: ObservableObject {
         setLayerDecay(ChannelLayer.fullDecaySentinelMs, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
     }
 
-    func setLayerDecayCurve(_ curve: Float, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+    func setLayerOffset(_ ms: Double, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
-        let clamped = min(max(curve, -1.0), 1.0)
-        // Gentle center snap so hitting true Linear (0.0) is effortless on touch
-        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].decayCurve = abs(clamped) < 0.025 ? 0.0 : clamped
+        let clamped = min(max(ms, 0.0), DrumbaConstants.maxOffsetMs)
+        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].offsetMs = clamped < 0.5 ? 0.0 : clamped
         pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
@@ -871,9 +883,10 @@ final class AudioEngine: ObservableObject {
             pitchEnabled: layer.pitchEnabled,
             pitchSemitones: layer.pitchSemitones,
             steppedPitch: layer.steppedPitch,
+            offsetMs: layer.offsetMs,
             attackMs: layer.attackMs,
+            holdMs: layer.holdMs,
             decayMs: layer.decayMs,
-            decayCurve: layer.decayCurve,
             velocityMin: layer.velocityMin,
             velocityMax: layer.velocityMax
         )
@@ -931,10 +944,11 @@ final class AudioEngine: ObservableObject {
             channels[channelIndex].slots[sIdx].layers[layerIndex].pitchEnabled = cfg.pitchEnabled
             channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones = cfg.pitchSemitones
             channels[channelIndex].slots[sIdx].layers[layerIndex].steppedPitch = cfg.steppedPitch
+            channels[channelIndex].slots[sIdx].layers[layerIndex].offsetMs = cfg.offsetMs
             if !channels[channelIndex].envelopeLocked || scope == .settings {
                 channels[channelIndex].slots[sIdx].layers[layerIndex].attackMs = cfg.attackMs
+                channels[channelIndex].slots[sIdx].layers[layerIndex].holdMs = cfg.holdMs
                 channels[channelIndex].slots[sIdx].layers[layerIndex].decayMs = cfg.decayMs
-                channels[channelIndex].slots[sIdx].layers[layerIndex].decayCurve = cfg.decayCurve
             }
             channels[channelIndex].slots[sIdx].layers[layerIndex].velocityMin = cfg.velocityMin
             channels[channelIndex].slots[sIdx].layers[layerIndex].velocityMax = cfg.velocityMax
@@ -970,7 +984,7 @@ final class AudioEngine: ObservableObject {
 
     func buildKitState(name: String? = nil) -> KitState {
         KitState(
-            schemaVersion: 4,
+            schemaVersion: 5,
             kitName: name ?? currentKitName,
             savedAt: Date(),
             bpm: bpm,
@@ -1161,6 +1175,7 @@ final class AudioEngine: ObservableObject {
                     layer.pitchSemitones = min(max(s.pitchSemitones, -12.0), 12.0)
                     layer.steppedPitch = s.steppedPitch
                     layer.oneShotEnabled = s.oneShotEnabled
+                    layer.offsetMs = min(max(s.offsetMs, 0.0), DrumbaConstants.maxOffsetMs)
                     layer.velocityMin = min(max(s.velocityMin, 1), 127)
                     layer.velocityMax = min(max(s.velocityMax, layer.velocityMin), 127)
                     layer.lowShelfFreq = min(max(s.lowShelfFreq, 20.0), 600.0)
@@ -1173,13 +1188,13 @@ final class AudioEngine: ObservableObject {
                     layer.highShelfGain = min(max(s.highShelfGain, -24.0), 12.0)
                     layer.highShelfHardCut = s.highShelfHardCut
                     layer.attackMs = min(max(s.attackMs, 0.0), 500.0)
+                    layer.holdMs = min(max(s.holdMs, 0.0), ChannelLayer.fullDecaySentinelMs)
 
                     if state.schemaVersion < 3 && s.decayMs >= 1995.0 {
                         layer.decayMs = ChannelLayer.fullDecaySentinelMs
                     } else {
                         layer.decayMs = min(max(s.decayMs, 5.0), ChannelLayer.fullDecaySentinelMs)
                     }
-                    layer.decayCurve = min(max(s.decayCurve, -1.0), 1.0)
 
                     if let rel = s.relativeSampleFile {
                         let sampleURL = storage.sampleFileURL(for: rel)
@@ -1236,7 +1251,7 @@ final class AudioEngine: ObservableObject {
         guard idx >= 0, idx < channels.count else { return }
         selectedChannelId = idx
         drumba_dsp_set_meter_channel(dsp, Int32(idx))
-        resetMeterDisplays()
+        resetSelectedStripMeterDisplays()
         scheduleAutosave()
     }
 
@@ -1247,6 +1262,15 @@ final class AudioEngine: ObservableObject {
         if index >= 0 && index < Self.layerCount {
             channels[channelIndex].slots[sIdx].editLayerIndex = index
         }
+        scheduleAutosave()
+    }
+
+    /// Used by the ALL 4-pane grid to pick which layer is shown in ENVELOPE / SAMPLE without leaving ALL mode
+    func setEditLayerIndex(_ layerIndex: Int, for channelIndex: Int, slot: AuditionSlot? = nil) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = (slot ?? globalAuditionSlot).rawValue
+        channels[channelIndex].slots[sIdx].editLayerIndex = layerIndex
         scheduleAutosave()
     }
 
@@ -1390,18 +1414,54 @@ final class AudioEngine: ObservableObject {
 
     // MARK: - 60 FPS Lock-Free Metering, FFT Spectrum & Performance Telemetry
 
-    private func resetMeterDisplays() {
+    private func resetSelectedStripMeterDisplays() {
         for i in 0..<smoothedBars.count { smoothedBars[i] = 0.0 }
         meters.level = 0.0
+        meters.levelL = 0.0
+        meters.levelR = 0.0
         meters.spectrumBars = smoothedBars
+    }
+
+    private func resetMeterDisplays() {
+        resetSelectedStripMeterDisplays()
+        for i in 0..<chMeterScratch.count { chMeterScratch[i] = 0.0 }
+        meters.channelLevels = chMeterScratch
     }
 
     fileprivate func pollMetersAndTelemetry() {
         flushRetiredBuffers()
 
-        let level = drumba_dsp_read_meter_level(dsp)
-        if abs(meters.level - level) > 0.002 || (level < 0.001 && meters.level != 0.0) {
-            meters.level = level < 0.001 ? 0.0 : level
+        // Selected channel stereo L/R strip meter
+        var rawL: Float = 0.0
+        var rawR: Float = 0.0
+        drumba_dsp_read_meter_stereo(dsp, &rawL, &rawR)
+        let cleanL: Float = rawL < 0.001 ? 0.0 : rawL
+        let cleanR: Float = rawR < 0.001 ? 0.0 : rawR
+        let peakLR = max(cleanL, cleanR)
+
+        if abs(meters.levelL - cleanL) > 0.002 || (cleanL == 0.0 && meters.levelL != 0.0) {
+            meters.levelL = cleanL
+        }
+        if abs(meters.levelR - cleanR) > 0.002 || (cleanR == 0.0 && meters.levelR != 0.0) {
+            meters.levelR = cleanR
+        }
+        if abs(meters.level - peakLR) > 0.002 || (peakLR == 0.0 && meters.level != 0.0) {
+            meters.level = peakLR
+        }
+
+        // All 16 per-channel mini VU meters (zero-allocation scratch read + idle change gate)
+        drumba_dsp_read_channel_meters(dsp, &chMeterScratch, Int32(Self.channelCount))
+        var anyChChanged = false
+        for i in 0..<Self.channelCount {
+            let val: Float = chMeterScratch[i] < 0.001 ? 0.0 : chMeterScratch[i]
+            chMeterScratch[i] = val
+            let prev = meters.channelLevels[i]
+            if abs(prev - val) > 0.003 || (val == 0.0 && prev != 0.0) {
+                anyChChanged = true
+            }
+        }
+        if anyChChanged {
+            meters.channelLevels = chMeterScratch
         }
 
         perfPollCounter += 1
@@ -1502,7 +1562,7 @@ final class AudioEngine: ObservableObject {
         return totalUsage
     }
 
-    // MARK: - Triggering, Sample-Accurate Stacking & Choke Groups
+    // MARK: - Triggering, Sample-Accurate Stacking, Offset & Choke Groups
 
     func triggerChannel(
         _ channelIndex: Int,
@@ -1558,24 +1618,55 @@ final class AudioEngine: ObservableObject {
             }
         }
 
+        // Pad flashes immediately; each layer badge flashes when its Offset delay fires
         let token = (flashTokens[channelIndex] ?? 0) + 1
         flashTokens[channelIndex] = token
         activePads.insert(channelIndex)
-        activeLayerFlash[channelIndex] = Set(targets)
+        activeLayerFlash[channelIndex] = nil
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
             guard let self = self, self.flashTokens[channelIndex] == token else { return }
             self.activePads.remove(channelIndex)
-            self.activeLayerFlash[channelIndex] = nil
+        }
+
+        for lIdx in targets {
+            let delaySec = max(0.0, slotData.layers[lIdx].offsetMs) / 1000.0
+            let fireFlash = { [weak self] in
+                guard let self = self, self.flashTokens[channelIndex] == token else { return }
+                var set = self.activeLayerFlash[channelIndex] ?? []
+                set.insert(lIdx)
+                self.activeLayerFlash[channelIndex] = set
+
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+                    guard let self = self, self.flashTokens[channelIndex] == token else { return }
+                    var cur = self.activeLayerFlash[channelIndex] ?? []
+                    cur.remove(lIdx)
+                    self.activeLayerFlash[channelIndex] = cur.isEmpty ? nil : cur
+                }
+            }
+
+            if delaySec < 0.002 {
+                fireFlash()
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delaySec, execute: fireFlash)
+            }
         }
     }
 
     func stopChannel(_ channelIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
+        flashTokens[channelIndex] = (flashTokens[channelIndex] ?? 0) + 1
+        activePads.remove(channelIndex)
+        activeLayerFlash[channelIndex] = nil
         drumba_dsp_stop_channel(dsp, Int32(channelIndex))
     }
 
     func stopAll() {
+        for i in 0..<channels.count {
+            flashTokens[i] = (flashTokens[i] ?? 0) + 1
+        }
+        activePads.removeAll()
+        activeLayerFlash.removeAll()
         drumba_dsp_stop_all(dsp)
     }
 
@@ -1702,8 +1793,8 @@ final class AudioEngine: ObservableObject {
 
         if !channels[chIdx].envelopeLocked {
             channels[chIdx].slots[sIdx].layers[lIdx].attackMs = 0.0
+            channels[chIdx].slots[sIdx].layers[lIdx].holdMs = 0.0
             channels[chIdx].slots[sIdx].layers[lIdx].decayMs = ChannelLayer.fullDecaySentinelMs
-            channels[chIdx].slots[sIdx].layers[lIdx].decayCurve = 0.0
         }
 
         pushLayerSampleToDSP(channelIndex: chIdx, slot: slot, layerIndex: lIdx)

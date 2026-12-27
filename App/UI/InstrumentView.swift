@@ -47,7 +47,7 @@ struct InstrumentView: View {
                     .frame(width: 108)
             }
             .padding(.horizontal, 10)
-            .padding(.top, 6)
+            .padding(.top, 8)
             .padding(.bottom, 10)
             .blur(radius: showAuditionManager ? 2 : 0)
 
@@ -100,34 +100,36 @@ struct InstrumentView: View {
         }
     }
 
-    // MARK: - Left Sidebar (Audition Kit Switcher + Bank 1/2 + 8 Lanes + Solo / Mute)
+    // MARK: - Left Sidebar (Prominent Audition Button + A/B/C + Bank 1/2 + 8 Mini-VU Lanes + Flush Solo/Mute)
 
     private var leftSidebar: some View {
         VStack(spacing: 6) {
-            VStack(spacing: 5) {
+            VStack(spacing: 6) {
                 Button(action: {
                     withAnimation(.easeOut(duration: 0.15)) {
                         showAuditionManager = true
                     }
                 }) {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 7) {
                         Image(systemName: "square.grid.3x3.fill")
-                            .font(.system(size: 9))
+                            .font(.system(size: 13))
                             .foregroundColor(amber)
                         Text("AUDITION")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                             .foregroundColor(.white)
-                            .tracking(0.8)
+                            .tracking(1.0)
+                        Spacer(minLength: 2)
                         Image(systemName: "arrow.up.right")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundColor(amber.opacity(0.85))
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(amber.opacity(0.9))
                     }
-                    .frame(maxWidth: .infinity, minHeight: 22)
-                    .background(Color(red: 0.18, green: 0.15, blue: 0.11))
-                    .cornerRadius(4)
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, minHeight: 34)
+                    .background(Color(red: 0.20, green: 0.15, blue: 0.09))
+                    .cornerRadius(6)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 4)
-                            .stroke(amber.opacity(0.55), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(amber.opacity(0.85), lineWidth: 1.2)
                     )
                 }
 
@@ -140,7 +142,7 @@ struct InstrumentView: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
                                 .foregroundColor(isSelected ? .black : .white.opacity(0.85))
-                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .frame(maxWidth: .infinity, minHeight: 30)
                                 .background(isSelected ? amber : Color(red: 0.17, green: 0.18, blue: 0.21))
                                 .cornerRadius(5)
                                 .overlay(
@@ -170,15 +172,15 @@ struct InstrumentView: View {
             }
             .frame(maxHeight: .infinity)
 
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 let ch = audio.channels[chIdx]
                 Button(action: {
                     audio.toggleChannelSolo(channelIndex: chIdx)
                 }) {
                     Text("SOLO")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(ch.isSoloed ? .black : .white.opacity(0.85))
-                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(ch.isSoloed ? .black : .white.opacity(0.88))
+                        .frame(maxWidth: .infinity, minHeight: 38)
                         .background(ch.isSoloed ? amber : panelDark)
                         .cornerRadius(6)
                         .overlay(
@@ -191,9 +193,9 @@ struct InstrumentView: View {
                     audio.toggleChannelMute(channelIndex: chIdx)
                 }) {
                     Text("MUTE")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(ch.isMuted ? .white : .white.opacity(0.85))
-                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(ch.isMuted ? .white : .white.opacity(0.88))
+                        .frame(maxWidth: .infinity, minHeight: 38)
                         .background(ch.isMuted ? Color.red.opacity(0.75) : panelDark)
                         .cornerRadius(6)
                         .overlay(
@@ -212,9 +214,9 @@ struct InstrumentView: View {
         }) {
             Text(title)
                 .font(.system(size: 11, weight: .bold))
-                .foregroundColor(isSelected ? amber : .gray)
-                .frame(maxWidth: .infinity, minHeight: 30)
-                .background(isSelected ? Color(red: 0.20, green: 0.15, blue: 0.09) : panelDark)
+                .foregroundColor(isSelected ? .black : .gray)
+                .frame(maxWidth: .infinity, minHeight: 28)
+                .background(isSelected ? amber : panelDark)
                 .cornerRadius(6)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
@@ -233,7 +235,7 @@ struct InstrumentView: View {
         return HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(ch.name)
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor((ch.isMuted || activeCount == 0) ? .gray : .white)
                     .lineLimit(1)
                 HStack(spacing: 4) {
@@ -263,16 +265,18 @@ struct InstrumentView: View {
                     }
                 }
             }
-            Spacer()
-            Capsule()
-                .fill(
-                    activeCount == 0
-                    ? Color.white.opacity(0.12)
-                    : (isTriggered ? amber : Color(hex: ch.colorHex).opacity(isSelected ? 0.9 : 0.35))
-                )
-                .frame(width: 4, height: 22)
+            Spacer(minLength: 4)
+            MiniChannelVUMeterView(
+                meters: audio.meters,
+                channelIndex: idx,
+                channelColor: Color(hex: ch.colorHex),
+                isSelected: isSelected,
+                hasActiveLayers: activeCount > 0,
+                amber: amber
+            )
+            .frame(width: 9, height: 26)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 9)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
             isTriggered
@@ -294,92 +298,126 @@ struct InstrumentView: View {
         )
     }
 
-    // MARK: - Center Panel
+    // MARK: - Center Panel (Re-Proportioned Waveform/EQ + Equal-Height Envelope & Sample Cards)
 
     private var centerPanel: some View {
-        let activeLayer = audio.channels[chIdx].slots[sIdx].layers[editLayerIdx]
+        let slotData = audio.channels[chIdx].slots[sIdx]
+        let activeLayer = slotData.layers[editLayerIdx]
+        let isAllMode = (slotData.activeLayerIndex == -1)
 
-        return VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                copyPasteMenuButton
-                actionButton("Save") {
-                    showSaveKitSheet = true
-                }
-                actionButton("Bounce") {}
+        return GeometryReader { geo in
+            let bottomCardsHeight = min(max(geo.size.height * 0.36, 218), 252)
 
-                Spacer()
-
-                if let err = audio.lastError {
-                    Text(err)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.red)
-                        .lineLimit(1)
-                } else if let msg = audio.statusMessage {
-                    Text(msg)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(.green)
-                        .lineLimit(1)
-                }
-
-                Button(action: {}) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 12))
-                        Text("TRACK FX")
-                            .font(.system(size: 12, weight: .bold))
+            VStack(spacing: 10) {
+                // Action toolbar (Sounds placed before Copy/Paste in matching style)
+                HStack(spacing: 8) {
+                    actionButton("Sounds") {
+                        importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                        showFileImporter = true
                     }
-                    .foregroundColor(amber)
-                    .padding(.horizontal, 14)
-                    .frame(height: 34)
-                    .background(Color(red: 0.20, green: 0.15, blue: 0.09))
-                    .cornerRadius(7)
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(amber.opacity(0.85), lineWidth: 1))
+                    copyPasteMenuButton
+                    actionButton("Save") {
+                        showSaveKitSheet = true
+                    }
+                    actionButton("Bounce") {}
+
+                    Spacer()
+
+                    if let err = audio.lastError {
+                        Text(err)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.red)
+                            .lineLimit(1)
+                    } else if let msg = audio.statusMessage {
+                        Text(msg)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(.green)
+                            .lineLimit(1)
+                    }
+
+                    Button(action: {}) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 12))
+                            Text("TRACK FX")
+                                .font(.system(size: 12, weight: .bold))
+                        }
+                        .foregroundColor(amber)
+                        .padding(.horizontal, 14)
+                        .frame(height: 34)
+                        .background(Color(red: 0.20, green: 0.15, blue: 0.09))
+                        .cornerRadius(7)
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(amber.opacity(0.85), lineWidth: 1))
+                    }
                 }
-            }
-            .padding(.horizontal, 4)
 
-            VStack(spacing: 8) {
-                layerHeaderStrip
+                // Shortened center display container (clean gap above bottom cards)
+                VStack(spacing: 8) {
+                    layerHeaderStrip
 
-                if audio.centerViewMode == .preEQ {
-                    PreEQDisplayView(
-                        audio: audio,
-                        channelIndex: chIdx,
-                        slot: activeSlot,
-                        layerIndex: editLayerIdx,
-                        amber: amber
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    WaveformDisplayView(
-                        audio: audio,
-                        channelIndex: chIdx,
-                        slot: activeSlot,
-                        layerIndex: editLayerIdx,
-                        amber: amber
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if audio.centerViewMode == .preEQ {
+                        PreEQDisplayView(
+                            audio: audio,
+                            channelIndex: chIdx,
+                            slot: activeSlot,
+                            layerIndex: editLayerIdx,
+                            amber: amber
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if isAllMode {
+                        AllLayersWaveformGridView(
+                            audio: audio,
+                            channelIndex: chIdx,
+                            slot: activeSlot,
+                            editLayerIndex: editLayerIdx,
+                            amber: amber,
+                            onSelectLayer: { targetLayer in
+                                audio.setEditLayerIndex(targetLayer, for: chIdx, slot: activeSlot)
+                            },
+                            onRequestImport: { targetLayer in
+                                audio.setEditLayerIndex(targetLayer, for: chIdx, slot: activeSlot)
+                                importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: targetLayer)
+                                showFileImporter = true
+                            }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        WaveformDisplayView(
+                            audio: audio,
+                            channelIndex: chIdx,
+                            slot: activeSlot,
+                            layerIndex: editLayerIdx,
+                            amber: amber,
+                            onRequestImport: {
+                                importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                                showFileImporter = true
+                            }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+
+                    modeAndLayersStrip
                 }
+                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(panelDark)
+                .cornerRadius(10)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderDark, lineWidth: 1))
 
-                modeAndLayersStrip
+                // Equal-height ENVELOPE (AHD) and SAMPLE cards
+                HStack(spacing: 10) {
+                    envelopeCard
+                        .opacity(activeLayer.isEnabled ? 1.0 : 0.6)
+                    sampleCard
+                        .opacity(activeLayer.isEnabled ? 1.0 : 0.6)
+                }
+                .frame(height: bottomCardsHeight)
             }
-            .padding(10)
-            .background(panelDark)
-            .cornerRadius(10)
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderDark, lineWidth: 1))
-
-            HStack(spacing: 10) {
-                envelopeCard
-                    .opacity(activeLayer.isEnabled ? 1.0 : 0.6)
-                sampleCard
-                    .opacity(activeLayer.isEnabled ? 1.0 : 0.6)
-            }
-            .frame(height: 196)
         }
     }
 
     private var copyPasteMenuButton: some View {
-        let targetTag = "L\(editLayerIdx + 1)"
+        let targetTag = "Layer \(editLayerIdx + 1)"
         return Menu {
             Section("Copy from \(activeSlot.label) · \(targetTag)") {
                 Button {
@@ -459,7 +497,7 @@ struct InstrumentView: View {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(.white.opacity(0.9))
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 15)
                 .frame(height: 34)
                 .background(cardDark)
                 .cornerRadius(7)
@@ -484,44 +522,46 @@ struct InstrumentView: View {
             : String(format: "%+.1f dB", layer.gainTrimDb)
 
         return HStack(spacing: 8) {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
+                // Font size matches channel names on left trigger pads (12pt bold)
                 Text("CH \(chIdx + 1): \(ch.name)")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.85)
 
                 if activeSlot != .main {
                     Text(activeSlot.label)
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundColor(.black)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 6)
+                        .frame(height: 30)
                         .background(Color.cyan)
-                        .cornerRadius(3)
+                        .cornerRadius(6)
                 }
 
+                // Height (30pt) matches Reverse button height in Sample section
                 Text("L\(editLayerIdx + 1)")
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundColor(.black)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
                     .background(layer.isEnabled ? amber : Color.gray)
-                    .cornerRadius(3)
+                    .cornerRadius(6)
 
                 Button(action: {
                     audio.toggleLayerEnabled(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 }) {
                     Text(layer.isEnabled ? "ON" : "OFF")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundColor(layer.isEnabled ? .green : .gray)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(layer.isEnabled ? Color.green.opacity(0.16) : cardDark)
-                        .cornerRadius(3)
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(layer.isEnabled ? .black : .gray)
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(layer.isEnabled ? Color(red: 0.20, green: 0.84, blue: 0.56) : cardDark)
+                        .cornerRadius(6)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 3)
-                                .stroke(layer.isEnabled ? Color.green.opacity(0.7) : borderDark, lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(layer.isEnabled ? Color(red: 0.20, green: 0.84, blue: 0.56) : borderDark, lineWidth: 1)
                         )
                 }
             }
@@ -530,12 +570,12 @@ struct InstrumentView: View {
 
             HStack(spacing: 6) {
                 Text("L\(editLayerIdx + 1) GAIN")
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundColor(.gray)
                     .lineLimit(1)
 
                 Slider(value: gainBinding, in: -24.0...12.0)
-                    .frame(minWidth: 90, maxWidth: 150)
+                    .frame(minWidth: 90, maxWidth: 145)
                     .tint(amber)
 
                 Button(action: {
@@ -543,7 +583,7 @@ struct InstrumentView: View {
                 }) {
                     Text(gainLabel)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(abs(layer.gainTrimDb) >= 0.05 ? amber : .white.opacity(0.75))
+                        .foregroundColor(abs(layer.gainTrimDb) >= 0.05 ? amber : .white.opacity(0.8))
                         .frame(width: 54, alignment: .trailing)
                 }
             }
@@ -575,10 +615,10 @@ struct InstrumentView: View {
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundColor(.cyan)
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .frame(height: 30)
                         .background(Color(red: 0.12, green: 0.18, blue: 0.22))
-                        .cornerRadius(5)
-                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.55), lineWidth: 1))
+                        .cornerRadius(6)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.cyan.opacity(0.55), lineWidth: 1))
                 }
             }
 
@@ -647,7 +687,7 @@ struct InstrumentView: View {
                     importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                     showFileImporter = true
                 } label: {
-                    Label("Load WAV into L\(editLayerIdx + 1)...", systemImage: "folder")
+                    Label("Load WAV into Layer \(editLayerIdx + 1)...", systemImage: "folder")
                 }
 
                 Menu("Load WAV into Layer") {
@@ -733,45 +773,54 @@ struct InstrumentView: View {
                 }
                 .foregroundColor(.white.opacity(0.9))
                 .padding(.horizontal, 10)
-                .padding(.vertical, 4)
+                .frame(height: 30)
                 .background(Color(red: 0.18, green: 0.19, blue: 0.22))
-                .cornerRadius(5)
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.15), lineWidth: 1))
+                .cornerRadius(6)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.15), lineWidth: 1))
             }
         }
     }
 
+    // MARK: - Stretched Layers Bar + PRE EQ + Center-Out Bipolar PAN + Quality
+
     private var modeAndLayersStrip: some View {
-        let slotData = audio.channels[chIdx].slots[sIdx]
+        let ch = audio.channels[chIdx]
+        let slotData = ch.slots[sIdx]
         let layer = slotData.layers[editLayerIdx]
         let bannerText = slotData.activeLayerIndex == -1
             ? "LAYERS · \(slotData.layerPlayMode.shortLabel)"
             : "LAYERS"
 
-        return HStack(alignment: .top, spacing: 10) {
-            VStack(spacing: 3) {
-                HStack(spacing: 4) {
+        let panBinding = Binding<Double>(
+            get: { Double(audio.channels[chIdx].pan) },
+            set: { audio.setChannelPan(Float($0), channelIndex: chIdx) }
+        )
+        let panLabel: String = {
+            let v = Int(round(ch.pan * 100))
+            if v == 0 { return "C" }
+            return v < 0 ? "L\(-v)" : "R\(v)"
+        }()
+
+        return HStack(alignment: .center, spacing: 10) {
+            // Enlarged & horizontally stretched Layer selectors + banner
+            VStack(spacing: 4) {
+                HStack(spacing: 5) {
                     layerButton(label: "ALL", index: -1)
                     ForEach(0..<4, id: \.self) { idx in
                         layerButton(label: "\(idx + 1)", index: idx)
                     }
                 }
                 Text(bannerText)
-                    .font(.system(size: 8, weight: .bold))
-                    .tracking(1.1)
+                    .font(.system(size: 9, weight: .bold))
+                    .tracking(1.2)
                     .foregroundColor(.black)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, minHeight: 17)
                     .background(amber)
-                    .cornerRadius(3)
+                    .cornerRadius(4)
             }
-            .frame(width: 215)
+            .frame(minWidth: 280, maxWidth: 360)
 
-            Rectangle().fill(borderDark).frame(width: 1, height: 32)
-
-            modeToggle("One-Shot", isActive: layer.oneShotEnabled) {
-                audio.setLayerOneShot(!layer.oneShotEnabled, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-            }
+            Rectangle().fill(borderDark).frame(width: 1, height: 40)
 
             Button(action: {
                 let nextMode: CenterViewMode = (audio.centerViewMode == .preEQ) ? .waveform : .preEQ
@@ -784,9 +833,9 @@ struct InstrumentView: View {
                     Text("PRE EQ")
                         .font(.system(size: 11, weight: .bold))
                 }
-                .foregroundColor(audio.centerViewMode == .preEQ ? amber : .gray)
+                .foregroundColor(audio.centerViewMode == .preEQ ? amber : .white.opacity(0.8))
                 .padding(.horizontal, 12)
-                .frame(height: 30)
+                .frame(height: 36)
                 .background(audio.centerViewMode == .preEQ ? Color(red: 0.22, green: 0.16, blue: 0.09) : cardDark)
                 .cornerRadius(6)
                 .overlay(
@@ -795,14 +844,37 @@ struct InstrumentView: View {
                 )
             }
 
-            Spacer()
+            // Center-out bipolar PAN control (styled like L1 GAIN)
+            VStack(spacing: 1) {
+                HStack {
+                    Text("PAN")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(.gray)
+                    Spacer()
+                    Button(action: {
+                        audio.setChannelPan(0.0, channelIndex: chIdx)
+                    }) {
+                        Text(panLabel)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(abs(ch.pan) > 0.01 ? amber : .white.opacity(0.85))
+                    }
+                }
+                BipolarPanSlider(
+                    value: panBinding,
+                    amber: amber,
+                    onReset: { audio.setChannelPan(0.0, channelIndex: chIdx) }
+                )
+            }
+            .frame(minWidth: 130, maxWidth: 200)
+
+            Spacer(minLength: 2)
 
             Button(action: {}) {
                 Text("Quality")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.gray)
+                    .foregroundColor(.white.opacity(0.8))
                     .padding(.horizontal, 12)
-                    .frame(height: 30)
+                    .frame(height: 36)
                     .background(cardDark)
                     .cornerRadius(6)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
@@ -815,7 +887,7 @@ struct InstrumentView: View {
         let isActive = slotData.activeLayerIndex == index
         let isEditing = (slotData.activeLayerIndex == -1) && (slotData.editLayerIndex == index)
         let isFlashing = (index >= 0) && (audio.activeLayerFlash[chIdx]?.contains(index) ?? false)
-        let isLoaded = (index >= 0) && (slotData.layers[index].renderedBuffer != nil)
+        let isLoaded = (index >= 0) && (slotData.layers[index].hasAudio)
         let isLayerOn = (index >= 0) && slotData.layers[index].isEnabled
         let isLastHit = (index >= 0) && (slotData.lastTriggeredLayer == index)
 
@@ -824,27 +896,27 @@ struct InstrumentView: View {
         }) {
             ZStack(alignment: .topTrailing) {
                 Text(label)
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(
                         isFlashing ? .black
-                        : (isActive ? amber : (index == -1 || (isLoaded && isLayerOn) ? .white.opacity(0.85) : .gray.opacity(0.45)))
+                        : (isActive ? .black : (index == -1 || (isLoaded && isLayerOn) ? .white.opacity(0.88) : .gray.opacity(0.5)))
                     )
-                    .frame(maxWidth: .infinity, minHeight: 28)
+                    .frame(maxWidth: .infinity, minHeight: 32)
                     .background(
                         isFlashing
                         ? Color.cyan
-                        : (isActive ? Color(red: 0.22, green: 0.16, blue: 0.09) : cardDark)
+                        : (isActive ? amber : cardDark)
                     )
                     .cornerRadius(5)
                     .overlay(
                         RoundedRectangle(cornerRadius: 5)
                             .stroke(
-                                isFlashing ? Color.cyan : (isActive ? amber : (isEditing ? amber.opacity(0.65) : (isLastHit ? Color.cyan.opacity(0.65) : borderDark))),
-                                lineWidth: (isActive || isFlashing) ? 1.2 : 1
+                                isFlashing ? Color.cyan : (isActive ? amber : (isEditing ? amber.opacity(0.75) : (isLastHit ? Color.cyan.opacity(0.65) : borderDark))),
+                                lineWidth: (isActive || isFlashing || isEditing) ? 1.2 : 1
                             )
                     )
 
-                if index >= 0 && isLoaded && !isFlashing {
+                if index >= 0 && isLoaded && !isFlashing && !isActive {
                     Circle()
                         .fill(!isLayerOn ? Color.gray.opacity(0.55) : (isLastHit ? Color.cyan : amber.opacity(0.85)))
                         .frame(width: 4, height: 4)
@@ -858,10 +930,9 @@ struct InstrumentView: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 11, weight: .bold))
-                .foregroundColor(isActive ? amber : .gray)
-                .padding(.horizontal, 12)
-                .frame(height: 30)
-                .background(isActive ? Color(red: 0.22, green: 0.16, blue: 0.09) : cardDark)
+                .foregroundColor(isActive ? .black : .white.opacity(0.75))
+                .frame(maxWidth: .infinity, minHeight: 30)
+                .background(isActive ? amber : cardDark)
                 .cornerRadius(6)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
@@ -870,18 +941,32 @@ struct InstrumentView: View {
         }
     }
 
-    // MARK: - Envelope Card (Per-Layer AD: Attack, Sample-Capped Decay & Decay Curve)
+    // MARK: - Envelope Card (Per-Layer AHD: Attack, Hold & Sample-Capped Decay)
 
     private var envelopeCard: some View {
         let ch = audio.channels[chIdx]
         let layer = ch.slots[sIdx].layers[editLayerIdx]
         let minDecay = 5.0
         let fullSnapThreshold = 0.985
+        let displayedHoldMs = layer.effectiveHoldMs
         let displayedDecayMs = min(layer.decayMs, layer.maxDecayMs)
 
         let attackBinding = Binding<Double>(
             get: { audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].attackMs },
             set: { audio.setLayerAttack($0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx) }
+        )
+        let holdBinding = Binding<Double>(
+            get: {
+                let current = audio.channels[chIdx].slots[sIdx].layers[editLayerIdx]
+                let maxH = current.maxHoldMs
+                guard maxH > 0.5 else { return 0.0 }
+                return min(max(current.holdMs / maxH, 0.0), 1.0)
+            },
+            set: { normVal in
+                let maxH = audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].maxHoldMs
+                let ms = min(max(normVal, 0.0), 1.0) * maxH
+                audio.setLayerHold(ms < 0.5 ? 0.0 : ms, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+            }
         )
         let decaySliderBinding = Binding<Double>(
             get: {
@@ -903,17 +988,13 @@ struct InstrumentView: View {
                 }
             }
         )
-        let decayCurveBinding = Binding<Double>(
-            get: { Double(audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].decayCurve) },
-            set: { audio.setLayerDecayCurve(Float($0), channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx) }
-        )
 
-        return VStack(alignment: .leading, spacing: 7) {
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("ENVELOPE")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.white)
-                Text("// AD · L\(editLayerIdx + 1)")
+                Text("// AHD · Layer \(editLayerIdx + 1)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.gray)
                 Spacer()
@@ -933,7 +1014,7 @@ struct InstrumentView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("ATTACK")
                         .font(.system(size: 10, weight: .bold))
@@ -951,7 +1032,25 @@ struct InstrumentView: View {
                     .tint(amber)
             }
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("HOLD")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.gray)
+                    Spacer()
+                    Button(action: {
+                        audio.setLayerHold(0.0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    }) {
+                        Text("H: \(Int(round(displayedHoldMs)))ms")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(displayedHoldMs > 0.5 ? amber : .white.opacity(0.75))
+                    }
+                }
+                Slider(value: holdBinding, in: 0.0...1.0)
+                    .tint(amber)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("DECAY")
                         .font(.system(size: 10, weight: .bold))
@@ -969,40 +1068,26 @@ struct InstrumentView: View {
                     .tint(amber)
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text("DECAY CURVE")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.gray)
-                    Spacer()
-                    Button(action: {
-                        audio.setLayerDecayCurve(0.0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                    }) {
-                        Text(DrumbaMath.decayCurveLabel(for: layer.decayCurve))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(layer.isFullDecay ? .gray : amber)
-                    }
-                }
-                Slider(value: decayCurveBinding, in: -1.0...1.0)
-                    .tint(layer.isFullDecay ? .gray : amber)
-            }
-            .opacity(layer.isFullDecay ? 0.55 : 1.0)
-
             Spacer(minLength: 0)
         }
-        .padding(12)
+        .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(panelDark)
         .cornerRadius(10)
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderDark, lineWidth: 1))
     }
 
-    // MARK: - Sample Card (Pure Varispeed with Explicit Bypass Switch)
+    // MARK: - Sample Card (One-Shot / Loop / Reverse + Unipolar 0-500ms Offset + Varispeed Pitch)
 
     private var sampleCard: some View {
         let layer = audio.channels[chIdx].slots[sIdx].layers[editLayerIdx]
         let pitchOn = layer.isEnabled && layer.pitchEnabled
         let speedRatio = pow(2.0, Double(layer.pitchSemitones) / 12.0)
+
+        let offsetBinding = Binding<Double>(
+            get: { audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].offsetMs },
+            set: { audio.setLayerOffset($0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx) }
+        )
         let pitchBinding = Binding<Double>(
             get: { Double(audio.channels[chIdx].slots[sIdx].layers[editLayerIdx].pitchSemitones) },
             set: { newVal in
@@ -1010,12 +1095,12 @@ struct InstrumentView: View {
             }
         )
 
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("SAMPLE")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.white)
-                Text("// RESMP · L\(editLayerIdx + 1)")
+                Text("// Layer \(editLayerIdx + 1)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.gray)
                 Spacer()
@@ -1026,7 +1111,7 @@ struct InstrumentView: View {
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundColor(pitchOn ? .green : .gray)
                         .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
+                        .frame(height: 24)
                         .background(pitchOn ? Color.green.opacity(0.16) : cardDark)
                         .cornerRadius(4)
                         .overlay(
@@ -1036,17 +1121,39 @@ struct InstrumentView: View {
                 }
             }
 
+            // One-Shot moved before Loop (all 30pt height matching L1 & ON buttons)
             HStack(spacing: 8) {
+                modeToggle("One-Shot", isActive: layer.oneShotEnabled) {
+                    audio.setLayerOneShot(!layer.oneShotEnabled, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                }
                 modeToggle("Loop", isActive: layer.loopEnabled) {
                     audio.setLayerLoop(!layer.loopEnabled, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 }
                 modeToggle("Reverse", isActive: layer.reverseEnabled) {
                     audio.toggleLayerReverse(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 }
-                Spacer()
             }
 
-            VStack(alignment: .leading, spacing: 4) {
+            // Unipolar Delayed Trigger Offset (0ms far left -> 500ms far right)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("OFFSET")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.gray)
+                    Spacer()
+                    Button(action: {
+                        audio.setLayerOffset(0.0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    }) {
+                        Text("\(Int(round(layer.offsetMs)))ms")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(layer.offsetMs >= 0.5 ? amber : .white.opacity(0.75))
+                    }
+                }
+                Slider(value: offsetBinding, in: 0...DrumbaConstants.maxOffsetMs)
+                    .tint(amber)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("PITCH")
                         .font(.system(size: 10, weight: .bold))
@@ -1075,8 +1182,20 @@ struct InstrumentView: View {
             }
 
             HStack(spacing: 8) {
-                modeToggle("Stepped", isActive: layer.steppedPitch) {
+                Button(action: {
                     audio.toggleLayerSteppedPitch(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                }) {
+                    Text("Stepped")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(layer.steppedPitch ? .black : .gray)
+                        .padding(.horizontal, 14)
+                        .frame(height: 26)
+                        .background(layer.steppedPitch ? amber : cardDark)
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(layer.steppedPitch ? amber : borderDark, lineWidth: 1)
+                        )
                 }
                 Spacer()
                 Text("VARISPEED")
@@ -1093,7 +1212,7 @@ struct InstrumentView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderDark, lineWidth: 1))
     }
 
-    // MARK: - Right Channel Strip (CH SUM // L1-4)
+    // MARK: - Right Channel Strip (CH SUM // L1-4 with Full-Height Stereo L/R VU Meter)
 
     private var rightChannelStrip: some View {
         let ch = audio.channels[chIdx]
@@ -1101,15 +1220,6 @@ struct InstrumentView: View {
             get: { Double(audio.channels[chIdx].volume) },
             set: { audio.setChannelVolume(Float($0), channelIndex: chIdx) }
         )
-        let panBinding = Binding<Double>(
-            get: { Double(audio.channels[chIdx].pan) },
-            set: { audio.setChannelPan(Float($0), channelIndex: chIdx) }
-        )
-        let panLabel: String = {
-            let v = Int(round(ch.pan * 100))
-            if v == 0 { return "C" }
-            return v < 0 ? "L\(-v)" : "R\(v)"
-        }()
 
         return VStack(spacing: 8) {
             VStack(spacing: 6) {
@@ -1129,7 +1239,7 @@ struct InstrumentView: View {
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
 
-            VStack(spacing: 2) {
+            VStack(spacing: 3) {
                 Text("CH SUM // L1-4")
                     .font(.system(size: 8, weight: .bold, design: .monospaced))
                     .foregroundColor(.gray)
@@ -1138,13 +1248,17 @@ struct InstrumentView: View {
                 }) {
                     Text(AudioEngine.faderDbLabel(for: ch.volume))
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(abs(ch.volume - AudioEngine.unityFaderPosition) < 0.01 ? .white.opacity(0.8) : amber)
+                        .foregroundColor(abs(ch.volume - AudioEngine.unityFaderPosition) < 0.01 ? .white.opacity(0.88) : amber)
+                        .frame(maxWidth: .infinity, minHeight: 24)
+                        .background(cardDark)
+                        .cornerRadius(4)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(borderDark, lineWidth: 1))
                 }
             }
 
             HStack(spacing: 12) {
-                ChannelLEDMeterView(meters: audio.meters, amber: amber)
-                    .frame(width: 10)
+                StereoLEDMeterView(meters: audio.meters, amber: amber)
+                    .frame(width: 22)
 
                 VerticalFaderView(
                     value: volBinding,
@@ -1154,26 +1268,8 @@ struct InstrumentView: View {
                 .frame(width: 34)
             }
             .frame(maxHeight: .infinity)
-            .padding(.vertical, 4)
-
-            VStack(spacing: 4) {
-                HStack {
-                    Text("PAN")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(.gray)
-                    Spacer()
-                    Button(action: {
-                        audio.setChannelPan(0.0, channelIndex: chIdx)
-                    }) {
-                        Text(panLabel)
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundColor(abs(ch.pan) > 0.01 ? amber : .white.opacity(0.8))
-                    }
-                }
-                Slider(value: panBinding, in: -1...1)
-                    .tint(amber)
-            }
-            .padding(.horizontal, 6)
+            .padding(.top, 4)
+            .padding(.bottom, 2)
         }
         .padding(8)
         .background(panelDark)
