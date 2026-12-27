@@ -24,9 +24,10 @@ struct DrumbaThemePalette {
     var allBorder: Color = Color(red: 0.06, green: 0.86, blue: 0.98).opacity(0.62)
     var allSurfaceTint: Color = Color(red: 0.06, green: 0.86, blue: 0.98).opacity(0.07)
 
-    // Hardware Modifiers & Meters
+    // Hardware Modifiers, Loop Markers & Meters
     var muteRed: Color = Color(red: 0.92, green: 0.28, blue: 0.28)
     var soloAmber: Color = Color(red: 0.96, green: 0.68, blue: 0.14)
+    var loopMarker: Color = Color(red: 0.16, green: 0.86, blue: 0.68)
     var meterGreen: Color = Color(red: 0.16, green: 0.84, blue: 0.50)
     var meterAmber: Color = Color(red: 0.96, green: 0.68, blue: 0.14)
     var meterRed: Color = Color(red: 0.94, green: 0.25, blue: 0.26)
@@ -174,7 +175,7 @@ struct HoldModifierButton: View {
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Text(title)
-                .font(.system(size: compact ? 11 : 12, weight: .bold, design: .rounded))
+                .font(.system(size: compact ? 11.5 : 12, weight: .bold, design: .rounded))
                 .tracking(compact ? 0.3 : 0.8)
                 .foregroundColor(
                     isHeld ? Color.black : (hasActiveTargets ? activeColor : activeColor.opacity(0.85))
@@ -281,7 +282,7 @@ struct ScopeBadgePill: View {
     }
 }
 
-// MARK: - Center-Out Bipolar Pan Slider (Per-Layer Amber / ALL Cyan)
+// MARK: - Center-Out Bipolar Pan Slider (Reliable Double-Tap Reset Inside DragGesture)
 
 struct BipolarPanSlider: View {
     let label: String
@@ -289,6 +290,12 @@ struct BipolarPanSlider: View {
     let accentColor: Color
     var onChange: (Float) -> Void
     var onReset: () -> Void
+
+    @State private var lastTapTime: TimeInterval = 0
+    @State private var lastTapLocation: CGPoint = .zero
+    @State private var isGestureStarted = false
+    @State private var gestureConsumedByDoubleTap = false
+    @State private var maxDragDistance: CGFloat = 0
 
     private var readoutText: String {
         let pct = Int(round(value * 100.0))
@@ -303,9 +310,12 @@ struct BipolarPanSlider: View {
                     .font(.system(size: 9.5, weight: .bold, design: .rounded))
                     .foregroundColor(accentColor.opacity(0.85))
                 Spacer(minLength: 4)
-                Text(readoutText)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(abs(value) < 0.02 ? Color.white.opacity(0.85) : accentColor)
+                Button(action: onReset) {
+                    Text(readoutText)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(abs(value) < 0.02 ? Color.white.opacity(0.85) : accentColor)
+                }
+                .buttonStyle(.plain)
             }
 
             GeometryReader { geo in
@@ -318,62 +328,94 @@ struct BipolarPanSlider: View {
                 let fillWidth = abs(thumbX - midX)
 
                 ZStack(alignment: .leading) {
-                    // Track
                     Capsule()
                         .fill(Color.white.opacity(0.12))
-                        .frame(height: 4)
+                        .frame(height: 4.5)
 
-                    // Center notch tick
                     Rectangle()
                         .fill(Color.white.opacity(0.35))
-                        .frame(width: 1.5, height: 10)
+                        .frame(width: 1.5, height: 11)
                         .position(x: midX, y: h * 0.5)
 
-                    // Center-out active fill
                     if fillWidth > 0.5 {
                         Capsule()
                             .fill(accentColor)
-                            .frame(width: fillWidth, height: 4)
+                            .frame(width: fillWidth, height: 4.5)
                             .offset(x: fillStart)
                     }
 
-                    // Ring thumb
                     Circle()
                         .fill(DrumbaTheme.current.panelFill)
                         .overlay(
                             Circle()
                                 .stroke(accentColor, lineWidth: 2.0)
                         )
-                        .frame(width: 14, height: 14)
-                        .position(x: min(max(thumbX, 7), w - 7), y: h * 0.5)
+                        .frame(width: 15, height: 15)
+                        .position(x: min(max(thumbX, 7.5), w - 7.5), y: h * 0.5)
                 }
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { drag in
+                            let now = Date().timeIntervalSinceReferenceDate
+                            if !isGestureStarted {
+                                isGestureStarted = true
+                                maxDragDistance = 0
+                                let dt = now - lastTapTime
+                                let dist = hypot(drag.startLocation.x - lastTapLocation.x, drag.startLocation.y - lastTapLocation.y)
+                                if dt <= 0.34 && dist <= 32 {
+                                    gestureConsumedByDoubleTap = true
+                                    lastTapTime = 0
+                                    onReset()
+                                    return
+                                } else {
+                                    gestureConsumedByDoubleTap = false
+                                }
+                            }
+
+                            guard !gestureConsumedByDoubleTap else { return }
+                            let travel = hypot(drag.translation.width, drag.translation.height)
+                            if travel > maxDragDistance { maxDragDistance = travel }
                             let t = min(max(drag.location.x / w, 0.0), 1.0)
                             let pan = Float(t * 2.0 - 1.0)
                             onChange(abs(pan) < 0.03 ? 0.0 : pan)
                         }
+                        .onEnded { drag in
+                            if !gestureConsumedByDoubleTap && maxDragDistance < 10 {
+                                lastTapTime = Date().timeIntervalSinceReferenceDate
+                                lastTapLocation = drag.location
+                            } else {
+                                lastTapTime = 0
+                            }
+                            isGestureStarted = false
+                            gestureConsumedByDoubleTap = false
+                            maxDragDistance = 0
+                        }
                 )
-                .onTapGesture(count: 2) {
-                    onReset()
-                }
             }
-            .frame(height: 18)
+            .frame(height: 22)
         }
     }
 }
 
-// MARK: - Clean Accent Horizontal Slider (Amber / Cyan / Dimmed Disabled State)
+// MARK: - Clean Accent Horizontal Slider (Configurable Size + Reliable Double-Tap Reset)
 
 struct DrumbaAccentSlider: View {
     let value: Double
     let range: ClosedRange<Double>
     let accentColor: Color
     var isDisabled: Bool = false
+    var trackHeight: CGFloat = 4.5
+    var thumbSize: CGFloat = 15.5
+    var controlHeight: CGFloat = 22
     var onChange: (Double) -> Void
     var onDoubleTapReset: (() -> Void)? = nil
+
+    @State private var lastTapTime: TimeInterval = 0
+    @State private var lastTapLocation: CGPoint = .zero
+    @State private var isGestureStarted = false
+    @State private var gestureConsumedByDoubleTap = false
+    @State private var maxDragDistance: CGFloat = 0
 
     private var normalized: CGFloat {
         let span = max(range.upperBound - range.lowerBound, 1e-6)
@@ -385,41 +427,74 @@ struct DrumbaAccentSlider: View {
             let w = max(geo.size.width, 1.0)
             let h = geo.size.height
             let thumbX = normalized * w
+            let halfThumb = thumbSize * 0.5
             let activeTint = isDisabled ? Color.white.opacity(0.22) : accentColor
 
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.white.opacity(isDisabled ? 0.06 : 0.12))
-                    .frame(height: 4)
+                    .fill(Color.white.opacity(isDisabled ? 0.06 : 0.14))
+                    .frame(height: trackHeight)
 
                 Capsule()
                     .fill(activeTint)
-                    .frame(width: max(0, thumbX), height: 4)
+                    .frame(width: max(0, thumbX), height: trackHeight)
 
                 Circle()
                     .fill(DrumbaTheme.current.panelFill)
                     .overlay(
                         Circle()
-                            .stroke(activeTint, lineWidth: 2.0)
+                            .stroke(activeTint, lineWidth: 2.2)
                     )
-                    .frame(width: 15, height: 15)
-                    .position(x: min(max(thumbX, 7.5), w - 7.5), y: h * 0.5)
+                    .frame(width: thumbSize, height: thumbSize)
+                    .position(x: min(max(thumbX, halfThumb), w - halfThumb), y: h * 0.5)
             }
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
                         guard !isDisabled else { return }
+                        let now = Date().timeIntervalSinceReferenceDate
+                        if !isGestureStarted {
+                            isGestureStarted = true
+                            maxDragDistance = 0
+                            let dt = now - lastTapTime
+                            let dist = hypot(drag.startLocation.x - lastTapLocation.x, drag.startLocation.y - lastTapLocation.y)
+                            if onDoubleTapReset != nil && dt <= 0.34 && dist <= 32 {
+                                gestureConsumedByDoubleTap = true
+                                lastTapTime = 0
+                                onDoubleTapReset?()
+                                return
+                            } else {
+                                gestureConsumedByDoubleTap = false
+                            }
+                        }
+
+                        guard !gestureConsumedByDoubleTap else { return }
+                        let travel = hypot(drag.translation.width, drag.translation.height)
+                        if travel > maxDragDistance { maxDragDistance = travel }
                         let t = min(max(Double(drag.location.x / w), 0.0), 1.0)
                         onChange(range.lowerBound + t * (range.upperBound - range.lowerBound))
                     }
+                    .onEnded { drag in
+                        guard !isDisabled else {
+                            isGestureStarted = false
+                            gestureConsumedByDoubleTap = false
+                            maxDragDistance = 0
+                            return
+                        }
+                        if !gestureConsumedByDoubleTap && maxDragDistance < 10 {
+                            lastTapTime = Date().timeIntervalSinceReferenceDate
+                            lastTapLocation = drag.location
+                        } else {
+                            lastTapTime = 0
+                        }
+                        isGestureStarted = false
+                        gestureConsumedByDoubleTap = false
+                        maxDragDistance = 0
+                    }
             )
-            .onTapGesture(count: 2) {
-                guard !isDisabled else { return }
-                onDoubleTapReset?()
-            }
         }
-        .frame(height: 20)
+        .frame(height: max(controlHeight, thumbSize + 6))
         .opacity(isDisabled ? 0.55 : 1.0)
     }
 }
@@ -553,7 +628,6 @@ struct GlobalStereoMeterRail: View {
         let theme = DrumbaTheme.current
 
         VStack(spacing: 10) {
-            // Anchored ENGINE / SAMPLER header box
             VStack(spacing: 4) {
                 Text("ENGINE")
                     .font(.system(size: 9, weight: .bold, design: .rounded))
@@ -576,7 +650,6 @@ struct GlobalStereoMeterRail: View {
                     .stroke(theme.panelBorder, lineWidth: 1)
             )
 
-            // GLOBAL title + Peak dB readout box
             VStack(spacing: 5) {
                 Text("GLOBAL")
                     .font(.system(size: 9.5, weight: .bold, design: .rounded))
@@ -598,7 +671,6 @@ struct GlobalStereoMeterRail: View {
                     )
             }
 
-            // Centered dual-bar stereo LED VU meter with dB scale ticks
             StereoLEDMeterView(
                 levelL: meters.masterLevelL,
                 levelR: meters.masterLevelR,
@@ -668,7 +740,7 @@ struct ChannelPadVUMeter: View {
     }
 }
 
-// MARK: - Interactive Draggable ALL ENVELOPE Graph (Auto-Scaled Span Up To 30s)
+// MARK: - Interactive Draggable ALL ENVELOPE Graph (Smooth Extended Decay + Reliable Double-Tap Reset)
 
 struct AllEnvelopeGraphView: View {
     let attackMs: Double
@@ -690,17 +762,13 @@ struct AllEnvelopeGraphView: View {
     }
 
     @State private var activeHandle: DragHandle? = nil
+    @State private var lastTapTime: TimeInterval = 0
+    @State private var lastTapLocation: CGPoint = .zero
+    @State private var gestureConsumedByDoubleTap = false
+    @State private var maxDragDistance: CGFloat = 0
 
     private var safeSpanMs: Double {
         min(max(spanMs, 50.0), DrumbaConstants.maxAllEnvelopeSpanMs)
-    }
-
-    private func formatMs(_ ms: Double) -> String {
-        if ms >= 1000.0 {
-            let sec = ms / 1000.0
-            return sec >= 10.0 ? String(format: "%.1fs", sec) : String(format: "%.2fs", sec)
-        }
-        return "\(Int(round(ms)))ms"
     }
 
     var body: some View {
@@ -708,10 +776,19 @@ struct AllEnvelopeGraphView: View {
         let span = safeSpanMs
         let tA = min(max(attackMs, 0.0), span)
         let tH = min(max(tA + holdMs, tA), span)
-        let tD = isFullDecay ? span : min(max(tH + decayMs, tH + 5.0), span)
+        let remSpan = max(1.0, span - tH)
+        let safeDecay = max(5.0, decayMs)
+        let extendsPastEdge = !isFullDecay && (tH + safeDecay > span)
+        let edgeGain: Double = {
+            if isFullDecay { return 1.0 }
+            if extendsPastEdge {
+                return DrumbaMath.ahdDecayGain(progress: remSpan / safeDecay)
+            }
+            return 0.0
+        }()
+        let tD = isFullDecay ? span : min(max(tH + safeDecay, tH + 1.0), span)
 
         VStack(alignment: .leading, spacing: 8) {
-            // Card Header
             HStack(spacing: 6) {
                 Text("ALL ENVELOPE")
                     .font(.system(size: 12, weight: .bold, design: .rounded))
@@ -725,7 +802,7 @@ struct AllEnvelopeGraphView: View {
                 HStack(spacing: 4) {
                     Text("SPAN:")
                         .foregroundColor(accentColor.opacity(0.75))
-                    Text(formatMs(span))
+                    Text(DrumbaMath.formatDurationMs(span))
                         .foregroundColor(accentColor)
                     if isFullDecay {
                         Text("· FULL")
@@ -745,7 +822,6 @@ struct AllEnvelopeGraphView: View {
                 )
             }
 
-            // Draggable Curve Canvas
             GeometryReader { geo in
                 let padL: CGFloat = 8
                 let padR: CGFloat = 8
@@ -763,11 +839,10 @@ struct AllEnvelopeGraphView: View {
 
                 let ptA = CGPoint(x: xForMs(tA), y: yForGain(1.0))
                 let ptH = CGPoint(x: xForMs(tH), y: yForGain(1.0))
-                let ptD = CGPoint(x: xForMs(tD), y: isFullDecay ? yForGain(1.0) : yForGain(0.0))
+                let ptD = CGPoint(x: xForMs(tD), y: yForGain(edgeGain))
 
                 ZStack {
                     Canvas { context, _ in
-                        // Subtle grid lines
                         for i in 0...4 {
                             let gx = padL + plotW * CGFloat(i) / 4.0
                             var vLine = Path()
@@ -783,7 +858,6 @@ struct AllEnvelopeGraphView: View {
                             context.stroke(hLine, with: .color(Color.white.opacity(0.06)), lineWidth: 1)
                         }
 
-                        // Build envelope path
                         var strokePath = Path()
                         let baseY = yForGain(0.0)
                         strokePath.move(to: CGPoint(x: padL, y: tA < 1.0 ? yForGain(1.0) : baseY))
@@ -793,20 +867,21 @@ struct AllEnvelopeGraphView: View {
                         if isFullDecay {
                             strokePath.addLine(to: CGPoint(x: padL + plotW, y: yForGain(1.0)))
                         } else {
-                            let steps = 36
-                            let decaySpan = max(tD - tH, 0.001)
+                            let steps = 40
+                            let visibleDecayEnd = min(span, tH + safeDecay)
+                            let visibleSpan = max(visibleDecayEnd - tH, 0.001)
                             for s in 1...steps {
-                                let p = Double(s) / Double(steps)
-                                let ms = tH + p * decaySpan
+                                let frac = Double(s) / Double(steps)
+                                let ms = tH + frac * visibleSpan
+                                let p = min(max((ms - tH) / safeDecay, 0.0), 1.0)
                                 let gain = DrumbaMath.ahdDecayGain(progress: p)
                                 strokePath.addLine(to: CGPoint(x: xForMs(ms), y: yForGain(gain)))
                             }
-                            if tD < span {
+                            if visibleDecayEnd < span {
                                 strokePath.addLine(to: CGPoint(x: padL + plotW, y: baseY))
                             }
                         }
 
-                        // Translucent vertical gradient fill under curve
                         var fillPath = strokePath
                         fillPath.addLine(to: CGPoint(x: padL + plotW, y: baseY))
                         fillPath.addLine(to: CGPoint(x: padL, y: baseY))
@@ -824,7 +899,6 @@ struct AllEnvelopeGraphView: View {
                             )
                         )
 
-                        // Glowing outer stroke + crisp inner curve
                         context.stroke(
                             strokePath,
                             with: .color(accentColor.opacity(0.35)),
@@ -836,7 +910,6 @@ struct AllEnvelopeGraphView: View {
                             style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
                         )
 
-                        // Breakpoint drag-handle nodes
                         let handles: [(CGPoint, DragHandle)] = [
                             (ptA, .attack),
                             (ptH, .hold),
@@ -857,11 +930,10 @@ struct AllEnvelopeGraphView: View {
                         }
                     }
 
-                    // Bottom time-axis markers
                     ForEach(0..<5, id: \.self) { i in
                         let frac = Double(i) / 4.0
                         let x = padL + plotW * CGFloat(frac)
-                        Text(formatMs(span * frac))
+                        Text(DrumbaMath.formatDurationMs(span * frac))
                             .font(.system(size: 8.5, weight: .medium, design: .monospaced))
                             .foregroundColor(theme.textMuted)
                             .position(
@@ -875,11 +947,29 @@ struct AllEnvelopeGraphView: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { drag in
                             let loc = drag.location
-                            if activeHandle == nil {
+                            let now = Date().timeIntervalSinceReferenceDate
+
+                            if activeHandle == nil && !gestureConsumedByDoubleTap {
+                                maxDragDistance = 0
                                 let dA = hypot(loc.x - ptA.x, loc.y - ptA.y)
                                 let dH = hypot(loc.x - ptH.x, loc.y - ptH.y)
                                 let dD = hypot(loc.x - ptD.x, loc.y - ptD.y)
-                                // Prefer Decay when Hold & Attack are stacked at 0ms and user touches right side
+
+                                let dt = now - lastTapTime
+                                let tapDist = hypot(drag.startLocation.x - lastTapLocation.x, drag.startLocation.y - lastTapLocation.y)
+                                if dt <= 0.34 && tapDist <= 32 {
+                                    gestureConsumedByDoubleTap = true
+                                    lastTapTime = 0
+                                    if dA <= 32 && dA <= dH && dA <= dD {
+                                        onAttackChange(0.0)
+                                    } else if dH <= 32 && dH <= dD {
+                                        onHoldChange(0.0)
+                                    } else {
+                                        onSetFullDecay()
+                                    }
+                                    return
+                                }
+
                                 if dD <= dH && dD <= dA {
                                     activeHandle = .decay
                                 } else if dH <= dA {
@@ -889,7 +979,12 @@ struct AllEnvelopeGraphView: View {
                                 }
                             }
 
+                            guard !gestureConsumedByDoubleTap else { return }
+                            let travel = hypot(drag.translation.width, drag.translation.height)
+                            if travel > maxDragDistance { maxDragDistance = travel }
+
                             let normX = min(max(Double((loc.x - padL) / plotW), 0.0), 1.0)
+                            let normGain = min(max(1.0 - Double((loc.y - padT) / plotH), 0.0), 1.0)
                             let targetMs = normX * span
 
                             switch activeHandle {
@@ -898,8 +993,18 @@ struct AllEnvelopeGraphView: View {
                             case .hold:
                                 onHoldChange(max(0.0, targetMs - tA))
                             case .decay:
-                                if normX >= 0.985 {
-                                    onSetFullDecay()
+                                if normX >= 0.96 && normGain > 0.03 {
+                                    if normGain >= 0.965 {
+                                        onSetFullDecay()
+                                    } else {
+                                        let pAtEdge = max(0.005, 1.0 - pow(normGain, 1.0 / 2.2))
+                                        let maxTimed = min(
+                                            remSpan * DrumbaConstants.decayExtendedMultiplier,
+                                            DrumChannel.fullAllDecaySentinelMs - 500.0
+                                        )
+                                        let computed = min(max(remSpan / pAtEdge, remSpan), maxTimed)
+                                        onDecayChange(computed)
+                                    }
                                 } else {
                                     onDecayChange(max(5.0, targetMs - tH))
                                 }
@@ -907,13 +1012,18 @@ struct AllEnvelopeGraphView: View {
                                 break
                             }
                         }
-                        .onEnded { _ in
+                        .onEnded { drag in
+                            if !gestureConsumedByDoubleTap && maxDragDistance < 10 {
+                                lastTapTime = Date().timeIntervalSinceReferenceDate
+                                lastTapLocation = drag.location
+                            } else {
+                                lastTapTime = 0
+                            }
                             activeHandle = nil
+                            gestureConsumedByDoubleTap = false
+                            maxDragDistance = 0
                         }
                 )
-                .onTapGesture(count: 2) {
-                    onSetFullDecay()
-                }
             }
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)

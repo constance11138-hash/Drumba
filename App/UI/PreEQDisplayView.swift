@@ -155,6 +155,12 @@ struct PreEQDisplayView: View {
     let isAllMode: Bool
 
     @State private var draggingBand: EQBandTarget? = nil
+    @State private var lastGraphTapTime: TimeInterval = 0
+    @State private var lastGraphTapLocation: CGPoint = .zero
+    @State private var graphDoubleTapConsumed = false
+    @State private var graphMaxDragDistance: CGFloat = 0
+    @State private var lastChipTapBand: EQBandTarget? = nil
+    @State private var lastChipTapTime: TimeInterval = 0
 
     private let minFreq: Double = 20.0
     private let maxFreq: Double = 20_000.0
@@ -313,10 +319,35 @@ struct PreEQDisplayView: View {
         }
     }
 
+    private func resetBand(_ band: EQBandTarget) {
+        setLastTouched(band)
+        switch band {
+        case .lowShelf:
+            updateLow(freq: 80.0, gain: 0.0, q: DrumbaConstants.defaultShelfQ)
+        case .peak:
+            updatePeak(freq: 1200.0, gain: 0.0, q: 1.2)
+        case .highShelf:
+            updateHigh(freq: 8500.0, gain: 0.0, q: DrumbaConstants.defaultShelfQ)
+        }
+    }
+
     private func flattenEQ() {
         updateLow(freq: 80.0, gain: 0.0, q: DrumbaConstants.defaultShelfQ)
         updatePeak(freq: 1200.0, gain: 0.0, q: 1.2)
         updateHigh(freq: 8500.0, gain: 0.0, q: DrumbaConstants.defaultShelfQ)
+    }
+
+    private func handleBandChipTap(_ band: EQBandTarget) {
+        let now = Date().timeIntervalSinceReferenceDate
+        if lastChipTapBand == band && (now - lastChipTapTime) <= 0.34 {
+            lastChipTapBand = nil
+            lastChipTapTime = 0
+            resetBand(band)
+        } else {
+            lastChipTapBand = band
+            lastChipTapTime = now
+            setLastTouched(band)
+        }
     }
 
     // MARK: - Body
@@ -329,7 +360,7 @@ struct PreEQDisplayView: View {
         let highBiquad = EQBiquadPreview.highBand(sr: sr, freq: Double(eq.highFreq), gainDb: Double(eq.highGain), qVal: Double(eq.highQ), hardCut: eq.highHardCut)
 
         VStack(spacing: 6) {
-            // Signal-Flow Header Row
+            // Signal-Flow Header Row (Taller ACTIVE / FLAT Pills for Smaller iPads)
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1.5) {
                     HStack(spacing: 6) {
@@ -353,23 +384,23 @@ struct PreEQDisplayView: View {
                 Button {
                     setEnabled(!eq.enabled)
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         Circle()
                             .fill(eq.enabled ? accentColor : theme.textMuted)
-                            .frame(width: 6, height: 6)
+                            .frame(width: 7, height: 7)
                         Text(eq.enabled ? "ACTIVE" : "BYPASS")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .foregroundColor(eq.enabled ? theme.textPrimary : theme.textMuted)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 12)
+                    .frame(minWidth: 82, minHeight: 32)
                     .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(eq.enabled ? accentColor.opacity(0.16) : Color.white.opacity(0.05))
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(eq.enabled ? accentColor.opacity(0.18) : Color.white.opacity(0.06))
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .stroke(eq.enabled ? accentColor.opacity(0.55) : theme.panelBorder, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(eq.enabled ? accentColor.opacity(0.65) : theme.panelBorder, lineWidth: 1.1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -378,17 +409,17 @@ struct PreEQDisplayView: View {
                     flattenEQ()
                 } label: {
                     Text("FLAT")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(theme.textSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(theme.textPrimary.opacity(0.86))
+                        .padding(.horizontal, 12)
+                        .frame(minWidth: 62, minHeight: 32)
                         .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Color.white.opacity(0.05))
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .stroke(theme.panelBorder, lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(theme.panelBorder, lineWidth: 1.1)
                         )
                 }
                 .buttonStyle(.plain)
@@ -419,14 +450,11 @@ struct PreEQDisplayView: View {
                 )
 
                 ZStack {
-                    // Live FFT spectrum behind EQ curve
                     PreEQSpectrumLayer(meters: engine.meters, accentColor: accentColor)
                         .frame(width: plotW, height: plotH)
                         .position(x: padL + plotW * 0.5, y: padT + plotH * 0.5)
 
-                    // Grid, Biquad Curve & Nodes
                     Canvas { context, _ in
-                        // Horizontal dB lines
                         for db in Self.dbTicks {
                             let y = padT + yForDb(db, height: plotH)
                             var line = Path()
@@ -440,7 +468,6 @@ struct PreEQDisplayView: View {
                             )
                         }
 
-                        // Vertical frequency lines
                         for tick in Self.freqTicks {
                             let x = padL + xForFreq(tick.0, width: plotW)
                             var line = Path()
@@ -449,7 +476,6 @@ struct PreEQDisplayView: View {
                             context.stroke(line, with: .color(Color.white.opacity(0.05)), lineWidth: 1)
                         }
 
-                        // Summed 3-band magnitude curve
                         let samples = 96
                         let zeroY = padT + yForDb(0.0, height: plotH)
                         var curve = Path()
@@ -488,7 +514,6 @@ struct PreEQDisplayView: View {
                             style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round)
                         )
 
-                        // Interactive band nodes (halo marks last-touched band for Q targeting)
                         let nodes: [(CGPoint, EQBandTarget, Bool)] = [
                             (lowPt, .lowShelf, eq.lowHardCut),
                             (midPt, .peak, false),
@@ -499,7 +524,7 @@ struct PreEQDisplayView: View {
                             let nodeTint = eq.enabled ? (isCut ? theme.muteRed : accentColor) : theme.textMuted
 
                             if isActive {
-                                let haloR: CGFloat = 12.5
+                                let haloR: CGFloat = 13.0
                                 context.stroke(
                                     Path(ellipseIn: CGRect(x: pt.x - haloR, y: pt.y - haloR, width: haloR * 2, height: haloR * 2)),
                                     with: .color(nodeTint.opacity(0.85)),
@@ -507,8 +532,8 @@ struct PreEQDisplayView: View {
                                 )
                             }
 
-                            let glowR: CGFloat = isActive ? 9.0 : 7.5
-                            let coreR: CGFloat = isActive ? 5.2 : 4.4
+                            let glowR: CGFloat = isActive ? 9.5 : 8.0
+                            let coreR: CGFloat = isActive ? 5.5 : 4.6
                             context.fill(
                                 Path(ellipseIn: CGRect(x: pt.x - glowR, y: pt.y - glowR, width: glowR * 2, height: glowR * 2)),
                                 with: .color(nodeTint.opacity(0.24))
@@ -520,7 +545,6 @@ struct PreEQDisplayView: View {
                         }
                     }
 
-                    // Left dB Axis Labels
                     ForEach(Self.dbTicks, id: \.self) { db in
                         let y = padT + yForDb(db, height: plotH)
                         Text(db > 0 ? "+\(Int(db))" : "\(Int(db))")
@@ -529,7 +553,6 @@ struct PreEQDisplayView: View {
                             .position(x: 16, y: y)
                     }
 
-                    // Bottom Frequency Axis Labels
                     ForEach(Self.freqTicks, id: \.0) { tick in
                         let x = padL + xForFreq(tick.0, width: plotW)
                         let clampedX = min(max(x, padL + 14), padL + plotW - 14)
@@ -544,21 +567,39 @@ struct PreEQDisplayView: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { drag in
                             let loc = drag.location
-                            if draggingBand == nil {
+                            let now = Date().timeIntervalSinceReferenceDate
+
+                            if draggingBand == nil && !graphDoubleTapConsumed {
+                                graphMaxDragDistance = 0
                                 let dL = hypot(loc.x - lowPt.x, loc.y - lowPt.y)
                                 let dM = hypot(loc.x - midPt.x, loc.y - midPt.y)
                                 let dH = hypot(loc.x - highPt.x, loc.y - highPt.y)
+
+                                let chosen: EQBandTarget
                                 if dL <= dM && dL <= dH {
-                                    draggingBand = .lowShelf
+                                    chosen = .lowShelf
                                 } else if dM <= dH {
-                                    draggingBand = .peak
+                                    chosen = .peak
                                 } else {
-                                    draggingBand = .highShelf
+                                    chosen = .highShelf
                                 }
-                                if let chosen = draggingBand {
-                                    setLastTouched(chosen)
+
+                                let dt = now - lastGraphTapTime
+                                let tapDist = hypot(drag.startLocation.x - lastGraphTapLocation.x, drag.startLocation.y - lastGraphTapLocation.y)
+                                if dt <= 0.34 && tapDist <= 38 {
+                                    graphDoubleTapConsumed = true
+                                    lastGraphTapTime = 0
+                                    resetBand(chosen)
+                                    return
                                 }
+
+                                draggingBand = chosen
+                                setLastTouched(chosen)
                             }
+
+                            guard !graphDoubleTapConsumed else { return }
+                            let travel = hypot(drag.translation.width, drag.translation.height)
+                            if travel > graphMaxDragDistance { graphMaxDragDistance = travel }
 
                             let f = Float(freqForX(loc.x - padL, width: plotW))
                             let g = Float(dbForY(loc.y - padT, height: plotH))
@@ -574,21 +615,18 @@ struct PreEQDisplayView: View {
                                 break
                             }
                         }
-                        .onEnded { _ in
+                        .onEnded { drag in
+                            if !graphDoubleTapConsumed && graphMaxDragDistance < 10 {
+                                lastGraphTapTime = Date().timeIntervalSinceReferenceDate
+                                lastGraphTapLocation = drag.location
+                            } else {
+                                lastGraphTapTime = 0
+                            }
                             draggingBand = nil
+                            graphDoubleTapConsumed = false
+                            graphMaxDragDistance = 0
                         }
                 )
-                .onTapGesture(count: 2) {
-                    // Double-tap resets the currently active/last-touched band
-                    switch eq.lastTouched {
-                    case .lowShelf:
-                        updateLow(freq: eq.lowFreq, gain: 0.0, q: DrumbaConstants.defaultShelfQ)
-                    case .peak:
-                        updatePeak(freq: eq.peakFreq, gain: 0.0, q: 1.2)
-                    case .highShelf:
-                        updateHigh(freq: eq.highFreq, gain: 0.0, q: DrumbaConstants.defaultShelfQ)
-                    }
-                }
             }
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -596,18 +634,14 @@ struct PreEQDisplayView: View {
             )
             .padding(.horizontal, 8)
 
-            // Bottom Band Selectors + Last-Touched Q Control Strip
+            // Bottom Strip: Clean Band Chips | Full-Size LOW CUT / HIGH CUT Button | Right-Aligned Thicker/Longer Q Slider
             HStack(spacing: 8) {
                 bandChip(
                     title: eq.lowHardCut ? "LOW CUT" : "LOW",
                     detail: "\(formatFreq(eq.lowFreq)) \(formatGain(eq.lowGain, hardCut: eq.lowHardCut))",
                     isSelected: eq.lastTouched == .lowShelf,
                     isCut: eq.lowHardCut,
-                    onSelect: { setLastTouched(.lowShelf) },
-                    onToggleCut: {
-                        let willCut = !eq.lowHardCut
-                        updateLow(freq: eq.lowFreq, gain: willCut ? -24.0 : 0.0, q: eq.lowQ)
-                    }
+                    onTap: { handleBandChipTap(.lowShelf) }
                 )
 
                 bandChip(
@@ -615,8 +649,7 @@ struct PreEQDisplayView: View {
                     detail: "\(formatFreq(eq.peakFreq)) \(formatGain(eq.peakGain))",
                     isSelected: eq.lastTouched == .peak,
                     isCut: false,
-                    onSelect: { setLastTouched(.peak) },
-                    onToggleCut: nil
+                    onTap: { handleBandChipTap(.peak) }
                 )
 
                 bandChip(
@@ -624,18 +657,15 @@ struct PreEQDisplayView: View {
                     detail: "\(formatFreq(eq.highFreq)) \(formatGain(eq.highGain, hardCut: eq.highHardCut))",
                     isSelected: eq.lastTouched == .highShelf,
                     isCut: eq.highHardCut,
-                    onSelect: { setLastTouched(.highShelf) },
-                    onToggleCut: {
-                        let willCut = !eq.highHardCut
-                        updateHigh(freq: eq.highFreq, gain: willCut ? -24.0 : 0.0, q: eq.highQ)
-                    }
+                    onTap: { handleBandChipTap(.highShelf) }
                 )
 
-                Divider()
-                    .frame(height: 18)
-                    .background(Color.white.opacity(0.12))
+                // Dedicated Full-Size LOW CUT / HIGH CUT Toggle Button
+                dedicatedCutButton(eq: eq)
 
-                // Last-Touched Q Control (Grayed out for Hard Cuts)
+                Spacer(minLength: 4)
+
+                // Right-Aligned Thicker & Longer Last-Touched Q Control
                 lastTouchedQStrip(eq: eq)
             }
             .padding(.horizontal, 10)
@@ -650,47 +680,78 @@ struct PreEQDisplayView: View {
         detail: String,
         isSelected: Bool,
         isCut: Bool,
-        onSelect: @escaping () -> Void,
-        onToggleCut: (() -> Void)?
+        onTap: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 4) {
-            Button(action: onSelect) {
-                HStack(spacing: 4) {
-                    Text(title)
-                        .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
-                        .foregroundColor(isCut ? theme.muteRed : (isSelected ? accentColor : theme.textSecondary))
-                    Text(detail)
-                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                        .foregroundColor(isSelected ? theme.textPrimary : theme.textMuted)
-                }
+        Button(action: onTap) {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                    .foregroundColor(isCut ? theme.muteRed : (isSelected ? accentColor : theme.textSecondary))
+                Text(detail)
+                    .font(.system(size: 9.0, weight: .semibold, design: .monospaced))
+                    .foregroundColor(isSelected ? theme.textPrimary : theme.textMuted)
             }
-            .buttonStyle(.plain)
-
-            if let toggleCut = onToggleCut {
-                Button(action: toggleCut) {
-                    Text("CUT")
-                        .font(.system(size: 7.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(isCut ? .black : theme.textMuted)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(isCut ? theme.muteRed : Color.white.opacity(0.06))
-                        )
-                }
-                .buttonStyle(.plain)
-            }
+            .padding(.horizontal, 9)
+            .frame(minHeight: 32)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? accentColor.opacity(0.14) : Color.white.opacity(0.05))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(isSelected ? accentColor.opacity(0.68) : theme.panelBorder, lineWidth: isSelected ? 1.2 : 1.0)
+            )
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3.5)
-        .background(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(isSelected ? accentColor.opacity(0.12) : Color.white.opacity(0.04))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .stroke(isSelected ? accentColor.opacity(0.60) : theme.panelBorder, lineWidth: 1)
-        )
+        .buttonStyle(.plain)
+    }
+
+    private func dedicatedCutButton(eq: EQSnapshot) -> some View {
+        let isLow = (eq.lastTouched == .lowShelf)
+        let isHigh = (eq.lastTouched == .highShelf)
+        let isAvailable = isLow || isHigh
+        let isCutActive = isLow ? eq.lowHardCut : (isHigh ? eq.highHardCut : false)
+        let label = isLow ? "LOW CUT" : (isHigh ? "HIGH CUT" : "CUT")
+
+        return Button {
+            guard isAvailable else { return }
+            if isLow {
+                let willCut = !eq.lowHardCut
+                updateLow(freq: eq.lowFreq, gain: willCut ? -24.0 : 0.0, q: eq.lowQ)
+            } else if isHigh {
+                let willCut = !eq.highHardCut
+                updateHigh(freq: eq.highFreq, gain: willCut ? -24.0 : 0.0, q: eq.highQ)
+            }
+        } label: {
+            Text(label)
+                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                .foregroundColor(
+                    !isAvailable
+                        ? theme.textMuted.opacity(0.6)
+                        : (isCutActive ? .white : theme.textPrimary.opacity(0.88))
+                )
+                .padding(.horizontal, 10)
+                .frame(minWidth: 80, minHeight: 32)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(
+                            !isAvailable
+                                ? Color.white.opacity(0.03)
+                                : (isCutActive ? theme.muteRed : Color.white.opacity(0.08))
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(
+                            !isAvailable
+                                ? theme.panelBorder.opacity(0.5)
+                                : (isCutActive ? theme.muteRed : theme.muteRed.opacity(0.45)),
+                            lineWidth: isCutActive ? 1.3 : 1.0
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(!isAvailable)
+        .opacity(isAvailable ? 1.0 : 0.45)
     }
 
     private func lastTouchedQStrip(eq: EQSnapshot) -> some View {
@@ -703,45 +764,43 @@ struct PreEQDisplayView: View {
         switch eq.lastTouched {
         case .lowShelf:
             isCutDisabled = eq.lowHardCut
-            bandLabel = eq.lowHardCut ? "LOW CUT" : "LOW SHELF"
+            bandLabel = eq.lowHardCut ? "LOW CUT" : "LOW Q"
             qValue = Double(eq.lowQ)
             qRange = Double(DrumbaConstants.minShelfQ)...Double(DrumbaConstants.maxShelfQ)
             defaultQ = DrumbaConstants.defaultShelfQ
         case .peak:
             isCutDisabled = false
-            bandLabel = "PEAK"
+            bandLabel = "MID Q"
             qValue = Double(eq.peakQ)
             qRange = 0.30...4.00
             defaultQ = 1.20
         case .highShelf:
             isCutDisabled = eq.highHardCut
-            bandLabel = eq.highHardCut ? "HIGH CUT" : "HIGH SHELF"
+            bandLabel = eq.highHardCut ? "HI CUT" : "HIGH Q"
             qValue = Double(eq.highQ)
             qRange = Double(DrumbaConstants.minShelfQ)...Double(DrumbaConstants.maxShelfQ)
             defaultQ = DrumbaConstants.defaultShelfQ
         }
 
-        return HStack(spacing: 6) {
-            // Explicit Last-Touched Indicator Pill
+        return HStack(spacing: 8) {
             Text(bandLabel)
-                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
                 .foregroundColor(isCutDisabled ? theme.textMuted : .black)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 24)
                 .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
                         .fill(isCutDisabled ? Color.white.opacity(0.08) : accentColor)
                 )
-
-            Text("Q")
-                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                .foregroundColor(isCutDisabled ? theme.textMuted : theme.textSecondary)
 
             DrumbaAccentSlider(
                 value: isCutDisabled ? 0.71 : qValue,
                 range: qRange,
                 accentColor: accentColor,
                 isDisabled: isCutDisabled,
+                trackHeight: 7.0,
+                thumbSize: 20.0,
+                controlHeight: 32.0,
                 onChange: { newVal in
                     let qf = Float(newVal)
                     switch eq.lastTouched {
@@ -764,7 +823,7 @@ struct PreEQDisplayView: View {
                     }
                 }
             )
-            .frame(minWidth: 70, maxWidth: 115)
+            .frame(minWidth: 130, maxWidth: 210)
 
             Button {
                 guard !isCutDisabled else { return }
@@ -778,9 +837,9 @@ struct PreEQDisplayView: View {
                 }
             } label: {
                 Text(isCutDisabled ? "FIXED" : String(format: "%.2f", qValue))
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .foregroundColor(isCutDisabled ? theme.textMuted : accentColor)
-                    .frame(width: 36, alignment: .trailing)
+                    .frame(width: 40, alignment: .trailing)
             }
             .buttonStyle(.plain)
             .disabled(isCutDisabled)

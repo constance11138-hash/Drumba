@@ -10,6 +10,11 @@ enum DrumbaConstants {
     static let waveformBinCount = 100
     static let maxOffsetMs: Double = 500.0
     static let maxAllEnvelopeSpanMs: Double = 30_000.0
+    static let fullDecaySentinelMs: Double = 600_000.0
+    static let decayFullSnapThreshold: Double = 0.985
+    static let decaySpanSplitNorm: Double = 0.72
+    static let decayExtendedMultiplier: Double = 35.0
+    static let minLoopSamples: Double = 64.0
     static let defaultShelfQ: Float = 0.71
     static let minShelfQ: Float = 0.35
     static let maxShelfQ: Float = 2.0
@@ -91,9 +96,12 @@ struct LayerSoundData {
     var waveformBins: [Float]
     var trimStart: Double
     var trimEnd: Double
+    var loopStart: Double
+    var loopEnd: Double
     var reverseEnabled: Bool
     var loopEnabled: Bool
     var oneShotEnabled: Bool
+    var preLoopOneShotEnabled: Bool
 }
 
 struct LayerSettingsData {
@@ -140,7 +148,7 @@ struct LayerClipboard {
 }
 
 struct ChannelLayer {
-    static let fullDecaySentinelMs: Double = 60_000.0
+    static let fullDecaySentinelMs: Double = DrumbaConstants.fullDecaySentinelMs
 
     var sampleName: String = "Empty"
     var relativeSampleFile: String? = nil
@@ -155,6 +163,8 @@ struct ChannelLayer {
 
     var trimStart: Double = 0.0
     var trimEnd: Double = 1.0
+    var loopStart: Double = 0.0
+    var loopEnd: Double = 1.0
     var loopEnabled: Bool = false
     var reverseEnabled: Bool = false
     var gainTrimDb: Float = 0.0
@@ -162,6 +172,7 @@ struct ChannelLayer {
     var pitchSemitones: Float = 0.0
     var steppedPitch: Bool = false
     var oneShotEnabled: Bool = true
+    var preLoopOneShotEnabled: Bool = true
     var offsetMs: Double = 0.0
 
     var velocityMin: Int = 1
@@ -195,6 +206,12 @@ struct ChannelLayer {
 
     var trimmedDurationMs: Double {
         max(5.0, rawDurationMs * max(0.01, trimEnd - trimStart))
+    }
+
+    var minLoopSpanNorm: Double {
+        let frames = Double(rawBuffer?.frameLength ?? 44100)
+        let minBySamples = DrumbaConstants.minLoopSamples / max(DrumbaConstants.minLoopSamples, frames)
+        return min(0.5, max(0.015, minBySamples))
     }
 
     var maxHoldMs: Double {
@@ -256,7 +273,7 @@ struct AuditionSlotData {
 }
 
 struct DrumChannel: Identifiable {
-    static let fullAllDecaySentinelMs: Double = DrumbaConstants.maxAllEnvelopeSpanMs
+    static let fullAllDecaySentinelMs: Double = DrumbaConstants.fullDecaySentinelMs
 
     let id: Int
     var name: String
@@ -305,6 +322,12 @@ struct DrumChannel: Identifiable {
         }
         return min(max(maxEndMs, 50.0), DrumbaConstants.maxAllEnvelopeSpanMs)
     }
+
+    func allRemainingDecayMs(for slot: AuditionSlot) -> Double {
+        let span = allEnvelopeSpanMs(for: slot)
+        let consumed = min(allAttackMs + allHoldMs, max(0.0, span - 5.0))
+        return max(5.0, span - consumed)
+    }
 }
 
 enum CenterViewMode {
@@ -327,7 +350,7 @@ final class MeterStore: ObservableObject {
     @Published var cpuUsage: Float = 0.0
 }
 
-// MARK: - Audio Taper & Conversion Math
+// MARK: - Audio Taper, Smooth Extended Decay & Conversion Math
 
 enum DrumbaMath {
     static func faderGain(for normalized: Float) -> Float {
@@ -367,9 +390,73 @@ enum DrumbaMath {
         let cp = min(max(p, 0.0), 1.0)
         return pow(1.0 - cp, 2.2)
     }
+
+    /// Maps normalized slider [0..1] to smooth timed decay extending up to 35x remaining span before FULL.
+    static func decayMsFromSliderNorm(
+        _ norm: Double,
+        minDecayMs: Double = 5.0,
+        remainingMs: Double,
+        sentinelMs: Double = DrumbaConstants.fullDecaySentinelMs
+    ) -> Double {
+        let snap = DrumbaConstants.decayFullSnapThreshold
+        if norm >= snap { return sentinelMs }
+
+        let split = DrumbaConstants.decaySpanSplitNorm
+        let safeRem = max(minDecayMs + 1.0, remainingMs)
+        let maxTimed = max(
+            safeRem + 1.0,
+            min(safeRem * DrumbaConstants.decayExtendedMultiplier, sentinelMs - 500.0)
+        )
+        let clamped = min(max(norm, 0.0), snap)
+
+        if clamped <= split {
+            let u = min(max(clamped / split, 0.0), 1.0)
+            return minDecayMs + pow(u, 1.5) * (safeRem - minDecayMs)
+        } else {
+            let u = min(max((clamped - split) / (snap - split), 0.0), 1.0)
+            return safeRem * pow(maxTimed / safeRem, u)
+        }
+    }
+
+    /// Exact inverse of `decayMsFromSliderNorm` so slider position matches current decay smoothly.
+    static func decaySliderNorm(
+        decayMs: Double,
+        isFullDecay: Bool,
+        minDecayMs: Double = 5.0,
+        remainingMs: Double,
+        sentinelMs: Double = DrumbaConstants.fullDecaySentinelMs
+    ) -> Double {
+        if isFullDecay || decayMs >= (sentinelMs - 5.0) { return 1.0 }
+
+        let snap = DrumbaConstants.decayFullSnapThreshold
+        let split = DrumbaConstants.decaySpanSplitNorm
+        let safeRem = max(minDecayMs + 1.0, remainingMs)
+        let maxTimed = max(
+            safeRem + 1.0,
+            min(safeRem * DrumbaConstants.decayExtendedMultiplier, sentinelMs - 500.0)
+        )
+        let d = min(max(decayMs, minDecayMs), maxTimed)
+
+        if d <= safeRem {
+            let frac = (d - minDecayMs) / max(1e-6, safeRem - minDecayMs)
+            let u = pow(min(max(frac, 0.0), 1.0), 1.0 / 1.5)
+            return u * split
+        } else {
+            let u = log(d / safeRem) / max(1e-6, log(maxTimed / safeRem))
+            return split + min(max(u, 0.0), 1.0) * (snap - split)
+        }
+    }
+
+    static func formatDurationMs(_ ms: Double) -> String {
+        if ms >= 1000.0 {
+            let sec = ms / 1000.0
+            return sec >= 10.0 ? String(format: "%.1fs", sec) : String(format: "%.2fs", sec)
+        }
+        return "\(Int(round(ms)))ms"
+    }
 }
 
-// MARK: - Codable Save State Schema v6 (Per-Layer Pan, Shelf Q, ALL AHD & ALL Pre-EQ)
+// MARK: - Codable Save State Schema v7 (Backward-Compatible with v1–v6)
 
 struct LayerState: Codable {
     var sampleName: String
@@ -384,6 +471,8 @@ struct LayerState: Codable {
 
     var trimStart: Double
     var trimEnd: Double
+    var loopStart: Double
+    var loopEnd: Double
     var loopEnabled: Bool
     var reverseEnabled: Bool
     var gainTrimDb: Float
@@ -391,6 +480,7 @@ struct LayerState: Codable {
     var pitchSemitones: Float
     var steppedPitch: Bool
     var oneShotEnabled: Bool
+    var preLoopOneShotEnabled: Bool
     var offsetMs: Double
 
     var velocityMin: Int
@@ -428,6 +518,8 @@ struct LayerState: Codable {
         self.pitchEnabled = layer.pitchEnabled
         self.trimStart = layer.trimStart
         self.trimEnd = layer.trimEnd
+        self.loopStart = layer.loopStart
+        self.loopEnd = layer.loopEnd
         self.loopEnabled = layer.loopEnabled
         self.reverseEnabled = layer.reverseEnabled
         self.gainTrimDb = layer.gainTrimDb
@@ -435,6 +527,7 @@ struct LayerState: Codable {
         self.pitchSemitones = layer.pitchSemitones
         self.steppedPitch = layer.steppedPitch
         self.oneShotEnabled = layer.oneShotEnabled
+        self.preLoopOneShotEnabled = layer.preLoopOneShotEnabled
         self.offsetMs = layer.offsetMs
         self.velocityMin = layer.velocityMin
         self.velocityMax = layer.velocityMax
@@ -465,13 +558,17 @@ struct LayerState: Codable {
 
         self.trimStart = try c.decodeIfPresent(Double.self, forKey: .trimStart) ?? 0.0
         self.trimEnd = try c.decodeIfPresent(Double.self, forKey: .trimEnd) ?? 1.0
+        self.loopStart = try c.decodeIfPresent(Double.self, forKey: .loopStart) ?? self.trimStart
+        self.loopEnd = try c.decodeIfPresent(Double.self, forKey: .loopEnd) ?? self.trimEnd
         self.loopEnabled = try c.decodeIfPresent(Bool.self, forKey: .loopEnabled) ?? false
         self.reverseEnabled = try c.decodeIfPresent(Bool.self, forKey: .reverseEnabled) ?? false
         self.gainTrimDb = try c.decodeIfPresent(Float.self, forKey: .gainTrimDb) ?? 0.0
         self.pan = try c.decodeIfPresent(Float.self, forKey: .pan) ?? 0.0
         self.pitchSemitones = try c.decodeIfPresent(Float.self, forKey: .pitchSemitones) ?? 0.0
         self.steppedPitch = try c.decodeIfPresent(Bool.self, forKey: .steppedPitch) ?? false
-        self.oneShotEnabled = try c.decodeIfPresent(Bool.self, forKey: .oneShotEnabled) ?? true
+        let decodedOneShot = try c.decodeIfPresent(Bool.self, forKey: .oneShotEnabled) ?? true
+        self.oneShotEnabled = self.loopEnabled ? false : decodedOneShot
+        self.preLoopOneShotEnabled = try c.decodeIfPresent(Bool.self, forKey: .preLoopOneShotEnabled) ?? (self.loopEnabled ? true : decodedOneShot)
         self.offsetMs = try c.decodeIfPresent(Double.self, forKey: .offsetMs) ?? 0.0
 
         self.velocityMin = try c.decodeIfPresent(Int.self, forKey: .velocityMin) ?? 1

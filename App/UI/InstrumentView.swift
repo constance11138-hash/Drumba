@@ -24,6 +24,7 @@ struct InstrumentView: View {
     private var borderDark: Color { theme.panelBorder }
     private var amber: Color { theme.layerAccent }
     private var cyan: Color { theme.allAccent }
+    private var loopMint: Color { theme.loopMarker }
 
     private var chIdx: Int {
         min(max(audio.selectedChannelId, 0), max(0, audio.channels.count - 1))
@@ -194,7 +195,6 @@ struct InstrumentView: View {
             }
             .frame(maxHeight: .infinity)
 
-            // Hold-Modifier Channel SOLO & MUTE (Hold + Tap Any Channel Pad Across Bank 1 & 2)
             HStack(spacing: 5) {
                 HoldModifierButton(
                     title: "SOLO",
@@ -317,18 +317,25 @@ struct InstrumentView: View {
                 .stroke(borderColor, lineWidth: (isSelected || modifierActive) ? 1.4 : 1)
         )
         .overlay(
-            TouchDownOverlay {
-                if isChannelSoloHeld {
-                    audio.toggleChannelSolo(channelIndex: idx)
-                } else if isChannelMuteHeld {
-                    audio.toggleChannelMute(channelIndex: idx)
-                } else {
-                    audio.triggerChannel(idx)
-                    if audio.selectedChannelId != idx {
-                        audio.selectChannel(idx)
+            TouchDownOverlay(
+                onTouchDown: {
+                    if isChannelSoloHeld {
+                        audio.toggleChannelSolo(channelIndex: idx)
+                    } else if isChannelMuteHeld {
+                        audio.toggleChannelMute(channelIndex: idx)
+                    } else {
+                        audio.triggerChannel(idx)
+                        if audio.selectedChannelId != idx {
+                            audio.selectChannel(idx)
+                        }
+                    }
+                },
+                onTouchUp: {
+                    if !isChannelSoloHeld && !isChannelMuteHeld {
+                        audio.releaseChannel(idx)
                     }
                 }
-            }
+            )
         )
     }
 
@@ -342,10 +349,9 @@ struct InstrumentView: View {
         let containerTint = isAllMode ? theme.allSurfaceTint : Color.clear
 
         return GeometryReader { geo in
-            let bottomCardsHeight = min(max(geo.size.height * 0.36, 218), 252)
+            let bottomCardsHeight = min(max(geo.size.height * 0.36, 224), 258)
 
             VStack(spacing: 10) {
-                // Action Toolbar
                 HStack(spacing: 8) {
                     actionButton("Sounds") {
                         importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
@@ -387,7 +393,6 @@ struct InstrumentView: View {
                     }
                 }
 
-                // Main Center Workspace Container (Scope-Tinted Cyan in ALL Mode / Amber in Layer Mode)
                 VStack(spacing: 8) {
                     layerHeaderStrip
 
@@ -448,7 +453,6 @@ struct InstrumentView: View {
                         .stroke(containerBorder, lineWidth: isAllMode ? 1.35 : 1.0)
                 )
 
-                // Equal-Height Bottom Cards: ENVELOPE + (ALL ENVELOPE Graph OR SAMPLE)
                 HStack(spacing: 10) {
                     if isAllMode {
                         allEnvelopeSlidersCard
@@ -565,7 +569,7 @@ struct InstrumentView: View {
         }
     }
 
-    // MARK: - Waveform Header Strip (CH Name + Hugged [L1]/ALL Badge + Pre-FX Gain + Options, No ON/OFF)
+    // MARK: - Waveform Header Strip
 
     private var layerHeaderStrip: some View {
         let ch = audio.channels[chIdx]
@@ -579,7 +583,6 @@ struct InstrumentView: View {
             : String(format: "%+.1f dB", currentGainDb)
 
         return HStack(spacing: 8) {
-            // Left anchor: CH name + hugged scope badge (pushes right only for longer channel names)
             HStack(spacing: 7) {
                 Text("CH \(chIdx + 1): \(ch.name)")
                     .font(.system(size: 12, weight: .bold))
@@ -607,7 +610,6 @@ struct InstrumentView: View {
 
             Spacer(minLength: 6)
 
-            // Pre-FX Trim Gain (ALL GAIN in cyan / L1-L4 GAIN in amber)
             HStack(spacing: 7) {
                 Text(gainTitle)
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -832,7 +834,7 @@ struct InstrumentView: View {
         }
     }
 
-    // MARK: - Bottom Bar: ALL / 1-4 + Layer M/S + In-Pill Scope PRE-EQ + Per-Layer/ALL Pan + Quality
+    // MARK: - Bottom Bar: Equal-Width ALL / 1–4 / M / S + In-Pill Scope PRE-EQ + Per-Layer/ALL Pan + Quality
 
     private var modeAndLayersStrip: some View {
         let ch = audio.channels[chIdx]
@@ -862,7 +864,7 @@ struct InstrumentView: View {
         let bannerTextColor: Color = isLayerMuteHeld ? .white : .black
 
         return HStack(alignment: .center, spacing: 10) {
-            // Layer Selector Cluster + Hold-Modifier M & S + Dynamic Banner
+            // Equal-Width 7-Button Cluster: ALL | 1 | 2 | 3 | 4 | M | S
             VStack(spacing: 4) {
                 HStack(spacing: 4) {
                     layerButton(label: "ALL", index: -1)
@@ -877,7 +879,7 @@ struct InstrumentView: View {
                         activeColor: theme.muteRed,
                         compact: true
                     )
-                    .frame(width: 30, height: 32)
+                    .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
 
                     HoldModifierButton(
                         title: "S",
@@ -886,7 +888,7 @@ struct InstrumentView: View {
                         activeColor: theme.soloAmber,
                         compact: true
                     )
-                    .frame(width: 30, height: 32)
+                    .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
                 }
 
                 HStack(spacing: 5) {
@@ -902,11 +904,10 @@ struct InstrumentView: View {
                 .background(bannerFill)
                 .cornerRadius(4)
             }
-            .frame(minWidth: 300, maxWidth: 390)
+            .frame(minWidth: 320, maxWidth: 420)
 
             Rectangle().fill(borderDark).frame(width: 1, height: 42)
 
-            // PRE-EQ Button with In-Pill Scope Indicator ([L1] amber / 🌐 cyan)
             Button(action: {
                 let nextMode: CenterViewMode = eqViewOpen ? .waveform : .preEQ
                 audio.setCenterViewMode(nextMode)
@@ -942,7 +943,6 @@ struct InstrumentView: View {
             }
             .buttonStyle(.plain)
 
-            // Per-Layer (L1-L4) or Channel-Wide (ALL) Center-Out Bipolar Pan
             BipolarPanSlider(
                 label: isAllMode ? "ALL PAN" : "L\(editLayerIdx + 1) PAN",
                 value: isAllMode ? ch.pan : layer.pan,
@@ -962,7 +962,7 @@ struct InstrumentView: View {
                     }
                 }
             )
-            .frame(minWidth: 118, maxWidth: 190)
+            .frame(minWidth: 112, maxWidth: 185)
 
             Spacer(minLength: 2)
 
@@ -1026,7 +1026,7 @@ struct InstrumentView: View {
             Text(label)
                 .font(.system(size: 11.5, weight: .bold))
                 .foregroundColor(labelColor)
-                .frame(maxWidth: .infinity, minHeight: 32)
+                .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
                 .background(bgColor)
                 .cornerRadius(5)
                 .overlay(
@@ -1034,7 +1034,6 @@ struct InstrumentView: View {
                         .stroke(strokeColor, lineWidth: (isActive || isFlashing || isEditing || (!isAllBtn && modifierHeld)) ? 1.3 : 1)
                 )
 
-            // Persistent Mute / Solo / Loaded Breadcrumbs
             if !isAllBtn {
                 if isLayerMuted {
                     Text("M")
@@ -1078,22 +1077,60 @@ struct InstrumentView: View {
         )
     }
 
-    private func modeToggle(_ title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    private func modeToggle(_ title: String, isActive: Bool, activeColor: Color? = nil, action: @escaping () -> Void) -> some View {
+        let tint = activeColor ?? amber
+        return Button(action: action) {
             Text(title)
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(isActive ? .black : .white.opacity(0.75))
-                .frame(maxWidth: .infinity, minHeight: 30)
-                .background(isActive ? amber : cardDark)
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .background(isActive ? tint : cardDark)
                 .cornerRadius(6)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
-                        .stroke(isActive ? amber : borderDark, lineWidth: 1)
+                        .stroke(isActive ? tint : borderDark, lineWidth: 1)
                 )
         }
     }
 
-    // MARK: - Bottom-Left Card (ALL Mode: Cyan Master AHD Sliders Synced with ALL ENVELOPE Graph)
+    /// 2-State One-Shot / Gate Toggle with Subtle Secondary-Mode Indicator
+    private func triggerModeToggle(isOneShot: Bool, isLoopLocked: Bool, action: @escaping () -> Void) -> some View {
+        let activeTint = isOneShot ? amber : loopMint
+        let primaryLabel = isOneShot ? "One-Shot" : "Gate"
+        let secondaryLabel = isOneShot ? "GATE" : "1-SHOT"
+
+        return Button(action: action) {
+            VStack(spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(primaryLabel)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.black)
+                    if isLoopLocked {
+                        Image(systemName: "repeat")
+                            .font(.system(size: 8.5, weight: .heavy))
+                            .foregroundColor(.black.opacity(0.78))
+                    }
+                }
+                HStack(spacing: 3) {
+                    Circle()
+                        .fill(Color.black.opacity(0.55))
+                        .frame(width: 3.5, height: 3.5)
+                    Text(secondaryLabel)
+                        .font(.system(size: 7.5, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.black.opacity(0.58))
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 32)
+            .background(activeTint)
+            .cornerRadius(6)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(activeTint, lineWidth: 1)
+            )
+        }
+    }
+
+    // MARK: - Bottom-Left Card (ALL Mode: Cyan Master AHD Sliders with Smooth Extended FULL -> Timed Decay)
 
     private var allEnvelopeSlidersCard: some View {
         let ch = audio.channels[chIdx]
@@ -1101,21 +1138,15 @@ struct InstrumentView: View {
         let maxAttack = min(5000.0, span)
         let maxHold = max(1.0, span - min(ch.allAttackMs, span))
         let minDecay = 5.0
-        let maxDecay = max(minDecay + 1.0, span - min(ch.allAttackMs + ch.allHoldMs, max(0.0, span - minDecay)))
-        let fullSnapThreshold = 0.985
+        let remDecay = ch.allRemainingDecayMs(for: activeSlot)
 
-        let decayNorm: Double = {
-            if ch.allIsFullDecay { return 1.0 }
-            let clamped = min(max(ch.allDecayMs, minDecay), maxDecay)
-            return ((clamped - minDecay) / max(1.0, maxDecay - minDecay)) * fullSnapThreshold
-        }()
-
-        func formatMs(_ ms: Double) -> String {
-            if ms >= 1000.0 {
-                return String(format: "%.2fs", ms / 1000.0)
-            }
-            return "\(Int(round(ms)))ms"
-        }
+        let decayNorm = DrumbaMath.decaySliderNorm(
+            decayMs: ch.allDecayMs,
+            isFullDecay: ch.allIsFullDecay,
+            minDecayMs: minDecay,
+            remainingMs: remDecay,
+            sentinelMs: DrumChannel.fullAllDecaySentinelMs
+        )
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
@@ -1152,7 +1183,7 @@ struct InstrumentView: View {
                     Button(action: {
                         audio.setChannelAllAttack(0.0, channelIndex: chIdx)
                     }) {
-                        Text("A: \(formatMs(ch.allAttackMs))")
+                        Text("A: \(DrumbaMath.formatDurationMs(ch.allAttackMs))")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundColor(cyan)
                     }
@@ -1176,7 +1207,7 @@ struct InstrumentView: View {
                     Button(action: {
                         audio.setChannelAllHold(0.0, channelIndex: chIdx)
                     }) {
-                        Text("H: \(formatMs(min(ch.allHoldMs, maxHold)))")
+                        Text("H: \(DrumbaMath.formatDurationMs(min(ch.allHoldMs, maxHold)))")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundColor(ch.allHoldMs > 0.5 ? cyan : .white.opacity(0.75))
                     }
@@ -1203,7 +1234,7 @@ struct InstrumentView: View {
                     Button(action: {
                         audio.setChannelAllDecayFull(channelIndex: chIdx)
                     }) {
-                        Text(ch.allIsFullDecay ? "D: FULL" : "D: \(formatMs(min(ch.allDecayMs, maxDecay)))")
+                        Text(ch.allIsFullDecay ? "D: FULL" : "D: \(DrumbaMath.formatDurationMs(ch.allDecayMs))")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundColor(cyan)
                     }
@@ -1214,11 +1245,16 @@ struct InstrumentView: View {
                     range: 0.0...1.0,
                     accentColor: cyan,
                     onChange: { val in
-                        if val >= fullSnapThreshold {
+                        let ms = DrumbaMath.decayMsFromSliderNorm(
+                            val,
+                            minDecayMs: minDecay,
+                            remainingMs: remDecay,
+                            sentinelMs: DrumChannel.fullAllDecaySentinelMs
+                        )
+                        if ms >= DrumChannel.fullAllDecaySentinelMs - 5.0 {
                             audio.setChannelAllDecayFull(channelIndex: chIdx)
                         } else {
-                            let norm = min(max(val / fullSnapThreshold, 0.0), 1.0)
-                            audio.setChannelAllDecay(minDecay + norm * (maxDecay - minDecay), channelIndex: chIdx)
+                            audio.setChannelAllDecay(ms, channelIndex: chIdx)
                         }
                     },
                     onDoubleTapReset: { audio.setChannelAllDecayFull(channelIndex: chIdx) }
@@ -1234,24 +1270,24 @@ struct InstrumentView: View {
         .overlay(RoundedRectangle(cornerRadius: 11).stroke(theme.allBorder.opacity(0.65), lineWidth: 1))
     }
 
-    // MARK: - Bottom-Left Card (Layer Mode: Amber Per-Layer AHD)
+    // MARK: - Bottom-Left Card (Layer Mode: Amber Per-Layer AHD with Smooth Extended FULL -> Timed Decay)
 
     private var layerEnvelopeCard: some View {
         let ch = audio.channels[chIdx]
         let layer = ch.slots[sIdx].layers[editLayerIdx]
         let minDecay = 5.0
-        let fullSnapThreshold = 0.985
         let displayedHoldMs = layer.effectiveHoldMs
-        let displayedDecayMs = min(layer.decayMs, layer.maxDecayMs)
-
         let maxHold = layer.maxHoldMs
         let holdNorm = maxHold > 0.5 ? min(max(layer.holdMs / maxHold, 0.0), 1.0) : 0.0
-        let curMaxDecay = max(minDecay + 1.0, layer.maxDecayMs)
-        let decayNorm: Double = {
-            if layer.isFullDecay { return 1.0 }
-            let clamped = min(max(layer.decayMs, minDecay), curMaxDecay)
-            return ((clamped - minDecay) / max(1.0, curMaxDecay - minDecay)) * fullSnapThreshold
-        }()
+        let remDecay = max(minDecay + 1.0, layer.maxDecayMs)
+
+        let decayNorm = DrumbaMath.decaySliderNorm(
+            decayMs: layer.decayMs,
+            isFullDecay: layer.isFullDecay,
+            minDecayMs: minDecay,
+            remainingMs: remDecay,
+            sentinelMs: ChannelLayer.fullDecaySentinelMs
+        )
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -1311,7 +1347,7 @@ struct InstrumentView: View {
                     Button(action: {
                         audio.setLayerHold(0.0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                     }) {
-                        Text("H: \(Int(round(displayedHoldMs)))ms")
+                        Text("H: \(DrumbaMath.formatDurationMs(displayedHoldMs))")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(displayedHoldMs > 0.5 ? amber : .white.opacity(0.75))
                     }
@@ -1338,9 +1374,9 @@ struct InstrumentView: View {
                     Button(action: {
                         audio.setLayerDecayFull(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                     }) {
-                        Text(layer.isFullDecay ? "D: FULL" : "D: \(Int(round(displayedDecayMs)))ms")
+                        Text(layer.isFullDecay ? "D: FULL" : "D: \(DrumbaMath.formatDurationMs(layer.decayMs))")
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(amber)
+                            .foregroundColor(layer.loopEnabled ? .gray : amber)
                     }
                     .buttonStyle(.plain)
                 }
@@ -1348,12 +1384,18 @@ struct InstrumentView: View {
                     value: decayNorm,
                     range: 0.0...1.0,
                     accentColor: amber,
+                    isDisabled: layer.loopEnabled,
                     onChange: { val in
-                        if val >= fullSnapThreshold {
+                        let ms = DrumbaMath.decayMsFromSliderNorm(
+                            val,
+                            minDecayMs: minDecay,
+                            remainingMs: remDecay,
+                            sentinelMs: ChannelLayer.fullDecaySentinelMs
+                        )
+                        if ms >= ChannelLayer.fullDecaySentinelMs - 5.0 {
                             audio.setLayerDecayFull(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                         } else {
-                            let norm = min(max(val / fullSnapThreshold, 0.0), 1.0)
-                            audio.setLayerDecay(minDecay + norm * (curMaxDecay - minDecay), channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                            audio.setLayerDecay(ms, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                         }
                     },
                     onDoubleTapReset: { audio.setLayerDecayFull(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx) }
@@ -1369,7 +1411,7 @@ struct InstrumentView: View {
         .overlay(RoundedRectangle(cornerRadius: 11).stroke(borderDark, lineWidth: 1))
     }
 
-    // MARK: - Bottom-Right Card (Layer Mode: SAMPLE — VARISPEED Label Removed)
+    // MARK: - Bottom-Right Card (Layer Mode: SAMPLE — 2-State One-Shot/Gate + Gated Loop + Reverse)
 
     private var sampleCard: some View {
         let layer = audio.channels[chIdx].slots[sIdx].layers[editLayerIdx]
@@ -1403,10 +1445,10 @@ struct InstrumentView: View {
             }
 
             HStack(spacing: 8) {
-                modeToggle("One-Shot", isActive: layer.oneShotEnabled) {
+                triggerModeToggle(isOneShot: layer.oneShotEnabled, isLoopLocked: layer.loopEnabled) {
                     audio.setLayerOneShot(!layer.oneShotEnabled, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 }
-                modeToggle("Loop", isActive: layer.loopEnabled) {
+                modeToggle("Loop", isActive: layer.loopEnabled, activeColor: loopMint) {
                     audio.setLayerLoop(!layer.loopEnabled, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
                 }
                 modeToggle("Reverse", isActive: layer.reverseEnabled) {

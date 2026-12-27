@@ -31,6 +31,8 @@ typedef struct {
 
     float trimStart;
     float trimEnd;
+    float loopStart;      // Normalized 0..1, clamped inside [trimStart, loopEnd)
+    float loopEnd;        // Normalized 0..1, clamped inside (loopStart, trimEnd]
     float gainTrimDb;
     float pan;            // Per-layer pan: -1.0 (L) .. 0.0 (C) .. +1.0 (R)
     float pitchSemitones;
@@ -107,6 +109,7 @@ void drumba_dsp_trigger_layers(
     bool monoRetrigger
 );
 
+void drumba_dsp_release_channel(DrumbaDSP *dsp, int32_t channel, int32_t sampleOffset);
 void drumba_dsp_stop_layer(DrumbaDSP *dsp, int32_t channel, int32_t layer);
 void drumba_dsp_stop_channel(DrumbaDSP *dsp, int32_t channel);
 void drumba_dsp_stop_all(DrumbaDSP *dsp);

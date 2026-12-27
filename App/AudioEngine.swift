@@ -350,6 +350,31 @@ final class AudioEngine: ObservableObject {
         retiredBuffers.removeAll { currentEpoch >= ($0.epoch &+ 2) }
     }
 
+    private static func clampLoopBounds(_ layer: inout ChannelLayer) {
+        let start = min(max(layer.trimStart, 0.0), 0.97)
+        let end = max(min(layer.trimEnd, 1.0), start + 0.03)
+        layer.trimStart = start
+        layer.trimEnd = end
+
+        let span = max(0.001, end - start)
+        let minLoop = min(span, layer.minLoopSpanNorm)
+
+        var lStart = min(max(layer.loopStart, start), end)
+        var lEnd = min(max(layer.loopEnd, start), end)
+
+        if lEnd - lStart < minLoop {
+            if lStart + minLoop <= end {
+                lEnd = lStart + minLoop
+            } else {
+                lEnd = end
+                lStart = max(start, end - minLoop)
+            }
+        }
+
+        layer.loopStart = lStart
+        layer.loopEnd = lEnd
+    }
+
     private static func makeLayerParams(from layer: ChannelLayer, effectiveEnabled: Bool) -> DrumbaLayerParams {
         var p = DrumbaLayerParams()
         p.isEnabled = effectiveEnabled && layer.isEnabled
@@ -357,9 +382,11 @@ final class AudioEngine: ObservableObject {
         p.pitchEnabled = layer.pitchEnabled
         p.loopEnabled = layer.loopEnabled
         p.reverseEnabled = layer.reverseEnabled
-        p.oneShotEnabled = layer.oneShotEnabled
+        p.oneShotEnabled = layer.loopEnabled ? false : layer.oneShotEnabled
         p.trimStart = Float(layer.trimStart)
         p.trimEnd = Float(layer.trimEnd)
+        p.loopStart = Float(layer.loopStart)
+        p.loopEnd = Float(layer.loopEnd)
         p.gainTrimDb = layer.gainTrimDb
         p.pan = min(max(layer.pan, -1.0), 1.0)
         p.pitchSemitones = layer.pitchSemitones
@@ -693,14 +720,49 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let sIdx = slot.rawValue
+        let oldStart = channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart
+        let oldEnd = channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd
+        let isLoopOn = channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnabled
+
         if let start = start {
             let curEnd = channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd
-            channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart = min(max(start, 0.0), curEnd - 0.03)
+            let newStart = min(max(start, 0.0), curEnd - 0.03)
+            channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart = newStart
+            if !isLoopOn && abs(channels[channelIndex].slots[sIdx].layers[layerIndex].loopStart - oldStart) < 0.0005 {
+                channels[channelIndex].slots[sIdx].layers[layerIndex].loopStart = newStart
+            }
         }
         if let end = end {
             let curStart = channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart
-            channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd = max(min(end, 1.0), curStart + 0.03)
+            let newEnd = max(min(end, 1.0), curStart + 0.03)
+            channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd = newEnd
+            if !isLoopOn && abs(channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnd - oldEnd) < 0.0005 {
+                channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnd = newEnd
+            }
         }
+        Self.clampLoopBounds(&channels[channelIndex].slots[sIdx].layers[layerIndex])
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
+    }
+
+    func setLayerLoopRegion(start: Double? = nil, end: Double? = nil, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = slot.rawValue
+        var layer = channels[channelIndex].slots[sIdx].layers[layerIndex]
+        let span = max(0.001, layer.trimEnd - layer.trimStart)
+        let minLoop = min(span, layer.minLoopSpanNorm)
+
+        if let start = start {
+            let maxAllowedStart = max(layer.trimStart, layer.loopEnd - minLoop)
+            layer.loopStart = min(max(start, layer.trimStart), maxAllowedStart)
+        }
+        if let end = end {
+            let minAllowedEnd = min(layer.trimEnd, layer.loopStart + minLoop)
+            layer.loopEnd = max(min(end, layer.trimEnd), minAllowedEnd)
+        }
+        Self.clampLoopBounds(&layer)
+        channels[channelIndex].slots[sIdx].layers[layerIndex] = layer
         pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
@@ -716,7 +778,7 @@ final class AudioEngine: ObservableObject {
     func setLayerHold(_ ms: Double, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
-        let clamped = min(max(ms, 0.0), ChannelLayer.fullDecaySentinelMs)
+        let clamped = min(max(ms, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
         channels[channelIndex].slots[slot.rawValue].layers[layerIndex].holdMs = clamped
         pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
@@ -748,10 +810,13 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let sIdx = slot.rawValue
+        let wasLooping = channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnabled
         channels[channelIndex].slots[sIdx].layers[layerIndex].oneShotEnabled = enabled
-        if enabled {
+        channels[channelIndex].slots[sIdx].layers[layerIndex].preLoopOneShotEnabled = enabled
+        if enabled && wasLooping {
+            // Switching Gate -> One-Shot while Loop is ON turns Loop OFF & fades out any active loop
+            drumba_dsp_release_channel(dsp, Int32(channelIndex), 0)
             channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnabled = false
-            stopChannel(channelIndex)
         }
         pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
@@ -761,9 +826,25 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let sIdx = slot.rawValue
-        channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnabled = enabled
-        channels[channelIndex].slots[sIdx].layers[layerIndex].oneShotEnabled = !enabled
-        if !enabled { stopChannel(channelIndex) }
+        var layer = channels[channelIndex].slots[sIdx].layers[layerIndex]
+        if enabled {
+            if !layer.loopEnabled {
+                // Save current One-Shot / Gate state before auto-engaging Gate
+                layer.preLoopOneShotEnabled = layer.oneShotEnabled
+            }
+            layer.loopEnabled = true
+            layer.oneShotEnabled = false
+            Self.clampLoopBounds(&layer)
+            channels[channelIndex].slots[sIdx].layers[layerIndex] = layer
+        } else {
+            if layer.loopEnabled {
+                drumba_dsp_release_channel(dsp, Int32(channelIndex), 0)
+            }
+            layer.loopEnabled = false
+            // Restore previous trigger mode (One-Shot or Gate)
+            layer.oneShotEnabled = layer.preLoopOneShotEnabled
+            channels[channelIndex].slots[sIdx].layers[layerIndex] = layer
+        }
         pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
@@ -982,9 +1063,12 @@ final class AudioEngine: ObservableObject {
             waveformBins: layer.waveformBins,
             trimStart: layer.trimStart,
             trimEnd: layer.trimEnd,
+            loopStart: layer.loopStart,
+            loopEnd: layer.loopEnd,
             reverseEnabled: layer.reverseEnabled,
             loopEnabled: layer.loopEnabled,
-            oneShotEnabled: layer.oneShotEnabled
+            oneShotEnabled: layer.oneShotEnabled,
+            preLoopOneShotEnabled: layer.preLoopOneShotEnabled
         )
         let settingsData = LayerSettingsData(
             eqEnabled: layer.eqEnabled,
@@ -1041,10 +1125,14 @@ final class AudioEngine: ObservableObject {
             channels[channelIndex].slots[sIdx].layers[layerIndex].waveformBins = s.waveformBins
             channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart = s.trimStart
             channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd = s.trimEnd
+            channels[channelIndex].slots[sIdx].layers[layerIndex].loopStart = s.loopStart
+            channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnd = s.loopEnd
             channels[channelIndex].slots[sIdx].layers[layerIndex].reverseEnabled = s.reverseEnabled
             channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnabled = s.loopEnabled
-            channels[channelIndex].slots[sIdx].layers[layerIndex].oneShotEnabled = s.oneShotEnabled
+            channels[channelIndex].slots[sIdx].layers[layerIndex].oneShotEnabled = s.loopEnabled ? false : s.oneShotEnabled
+            channels[channelIndex].slots[sIdx].layers[layerIndex].preLoopOneShotEnabled = s.preLoopOneShotEnabled
             channels[channelIndex].slots[sIdx].layers[layerIndex].isEnabled = (s.rawBuffer != nil)
+            Self.clampLoopBounds(&channels[channelIndex].slots[sIdx].layers[layerIndex])
             applied = true
             soundChanged = true
         }
@@ -1107,7 +1195,7 @@ final class AudioEngine: ObservableObject {
 
     func buildKitState(name: String? = nil) -> KitState {
         KitState(
-            schemaVersion: 6,
+            schemaVersion: 7,
             kitName: name ?? currentKitName,
             savedAt: Date(),
             bpm: bpm,
@@ -1255,7 +1343,14 @@ final class AudioEngine: ObservableObject {
             rebuilt[chIdx].envelopeLocked = savedCh.envelopeLocked
             rebuilt[chIdx].allAttackMs = min(max(savedCh.allAttackMs, 0.0), 5000.0)
             rebuilt[chIdx].allHoldMs = min(max(savedCh.allHoldMs, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
-            rebuilt[chIdx].allDecayMs = min(max(savedCh.allDecayMs, 5.0), DrumChannel.fullAllDecaySentinelMs)
+
+            // Migrate legacy v1–v6 ALL FULL decay sentinel (30,000 ms) cleanly to v7
+            if state.schemaVersion < 7 && savedCh.allDecayMs >= 29_995.0 {
+                rebuilt[chIdx].allDecayMs = DrumChannel.fullAllDecaySentinelMs
+            } else {
+                rebuilt[chIdx].allDecayMs = min(max(savedCh.allDecayMs, 5.0), DrumChannel.fullAllDecaySentinelMs)
+            }
+
             rebuilt[chIdx].allEqEnabled = savedCh.allEqEnabled
             rebuilt[chIdx].allLowShelfFreq = min(max(savedCh.allLowShelfFreq, 20.0), 600.0)
             rebuilt[chIdx].allLowShelfGain = min(max(savedCh.allLowShelfGain, -24.0), 12.0)
@@ -1298,13 +1393,16 @@ final class AudioEngine: ObservableObject {
                     layer.pitchEnabled = s.pitchEnabled
                     layer.trimStart = min(max(s.trimStart, 0.0), 0.97)
                     layer.trimEnd = min(max(s.trimEnd, layer.trimStart + 0.03), 1.0)
+                    layer.loopStart = s.loopStart
+                    layer.loopEnd = s.loopEnd
                     layer.loopEnabled = s.loopEnabled
                     layer.reverseEnabled = s.reverseEnabled
                     layer.gainTrimDb = min(max(s.gainTrimDb, -24.0), 12.0)
                     layer.pan = min(max(s.pan, -1.0), 1.0)
                     layer.pitchSemitones = min(max(s.pitchSemitones, -12.0), 12.0)
                     layer.steppedPitch = s.steppedPitch
-                    layer.oneShotEnabled = s.oneShotEnabled
+                    layer.oneShotEnabled = s.loopEnabled ? false : s.oneShotEnabled
+                    layer.preLoopOneShotEnabled = s.preLoopOneShotEnabled
                     layer.offsetMs = min(max(s.offsetMs, 0.0), DrumbaConstants.maxOffsetMs)
                     layer.velocityMin = min(max(s.velocityMin, 1), 127)
                     layer.velocityMax = min(max(s.velocityMax, layer.velocityMin), 127)
@@ -1321,9 +1419,11 @@ final class AudioEngine: ObservableObject {
                     layer.highShelfHardCut = s.highShelfHardCut
                     layer.lastTouchedEQBand = s.lastTouchedEQBand
                     layer.attackMs = min(max(s.attackMs, 0.0), 500.0)
-                    layer.holdMs = min(max(s.holdMs, 0.0), ChannelLayer.fullDecaySentinelMs)
+                    layer.holdMs = min(max(s.holdMs, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
 
-                    if state.schemaVersion < 3 && s.decayMs >= 1995.0 {
+                    // Migrate legacy v1–v6 Layer FULL decay sentinels (2s / 60s) cleanly to v7
+                    if (state.schemaVersion < 3 && s.decayMs >= 1995.0)
+                        || (state.schemaVersion < 7 && s.decayMs >= 59_995.0) {
                         layer.decayMs = ChannelLayer.fullDecaySentinelMs
                     } else {
                         layer.decayMs = min(max(s.decayMs, 5.0), ChannelLayer.fullDecaySentinelMs)
@@ -1348,6 +1448,7 @@ final class AudioEngine: ObservableObject {
                     }
 
                     if layer.rawBuffer == nil { layer.isEnabled = false }
+                    Self.clampLoopBounds(&layer)
                     slotData.layers[lIdx] = layer
                 }
 
@@ -1681,7 +1782,7 @@ final class AudioEngine: ObservableObject {
         return totalUsage
     }
 
-    // MARK: - Triggering, Offset & Choke Groups
+    // MARK: - Triggering, Gate Release, Offset & Choke Groups
 
     func triggerChannel(
         _ channelIndex: Int,
@@ -1761,6 +1862,12 @@ final class AudioEngine: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delaySec, execute: fireFlash)
             }
         }
+    }
+
+    /// Shared release path for touchscreen pad lift and AUv3 MIDI Note-Off (~3 ms anti-click fade on Gate/Loop layers)
+    func releaseChannel(_ channelIndex: Int, sampleOffset: Int32 = 0) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        drumba_dsp_release_channel(dsp, Int32(channelIndex), sampleOffset)
     }
 
     func stopChannel(_ channelIndex: Int) {
@@ -1894,6 +2001,8 @@ final class AudioEngine: ObservableObject {
         channels[chIdx].slots[sIdx].layers[lIdx].sampleName = url.lastPathComponent
         channels[chIdx].slots[sIdx].layers[lIdx].trimStart = 0.0
         channels[chIdx].slots[sIdx].layers[lIdx].trimEnd = 1.0
+        channels[chIdx].slots[sIdx].layers[lIdx].loopStart = 0.0
+        channels[chIdx].slots[sIdx].layers[lIdx].loopEnd = 1.0
         channels[chIdx].slots[sIdx].layers[lIdx].isEnabled = true
 
         if !channels[chIdx].envelopeLocked {

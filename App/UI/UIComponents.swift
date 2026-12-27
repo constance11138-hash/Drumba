@@ -111,12 +111,18 @@ struct MiniWaveformView: View {
     }
 }
 
-// MARK: - Vertical Fader (CH SUM // L1-4 with 0 dB Unity Tick & Double-Tap Reset)
+// MARK: - Vertical Fader (CH SUM // L1-4 with 0 dB Unity Tick & Reliable Double-Tap Reset)
 
 struct VerticalFaderView: View {
     @Binding var value: Double
     var unityPosition: Double = Double(AudioEngine.unityFaderPosition)
     let amber: Color
+
+    @State private var lastTapTime: TimeInterval = 0
+    @State private var lastTapLocation: CGPoint = .zero
+    @State private var isGestureStarted = false
+    @State private var gestureConsumedByDoubleTap = false
+    @State private var maxDragDistance: CGFloat = 0
 
     var body: some View {
         GeometryReader { geo in
@@ -143,35 +149,68 @@ struct VerticalFaderView: View {
             }
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 0).onChanged { drag in
-                    let pct = 1.0 - min(max(Double(drag.location.y / h), 0.0), 1.0)
-                    value = pct
-                }
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        let now = Date().timeIntervalSinceReferenceDate
+                        if !isGestureStarted {
+                            isGestureStarted = true
+                            maxDragDistance = 0
+                            let dt = now - lastTapTime
+                            let dist = hypot(drag.startLocation.x - lastTapLocation.x, drag.startLocation.y - lastTapLocation.y)
+                            if dt <= 0.34 && dist <= 32 {
+                                gestureConsumedByDoubleTap = true
+                                lastTapTime = 0
+                                value = unityPosition
+                                return
+                            } else {
+                                gestureConsumedByDoubleTap = false
+                            }
+                        }
+
+                        guard !gestureConsumedByDoubleTap else { return }
+                        let travel = hypot(drag.translation.width, drag.translation.height)
+                        if travel > maxDragDistance { maxDragDistance = travel }
+                        let pct = 1.0 - min(max(Double(drag.location.y / h), 0.0), 1.0)
+                        value = pct
+                    }
+                    .onEnded { drag in
+                        if !gestureConsumedByDoubleTap && maxDragDistance < 10 {
+                            lastTapTime = Date().timeIntervalSinceReferenceDate
+                            lastTapLocation = drag.location
+                        } else {
+                            lastTapTime = 0
+                        }
+                        isGestureStarted = false
+                        gestureConsumedByDoubleTap = false
+                        maxDragDistance = 0
+                    }
             )
-            .onTapGesture(count: 2) {
-                value = unityPosition
-            }
         }
     }
 }
 
-// MARK: - Zero-Latency Multi-Touch Press Overlay (Fires on Contact)
+// MARK: - Zero-Latency Multi-Touch Press & Release Overlay (Supports Gate & Gated Loop)
 
 struct TouchDownOverlay: UIViewRepresentable {
     let onTouchDown: () -> Void
+    var onTouchUp: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> TouchDownUIView {
         let view = TouchDownUIView()
         view.onTouchDown = onTouchDown
+        view.onTouchUp = onTouchUp
         return view
     }
 
     func updateUIView(_ uiView: TouchDownUIView, context: Context) {
         uiView.onTouchDown = onTouchDown
+        uiView.onTouchUp = onTouchUp
     }
 
     final class TouchDownUIView: UIView {
         var onTouchDown: (() -> Void)?
+        var onTouchUp: (() -> Void)?
+        private var activeTouches: Set<UITouch> = []
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -186,7 +225,32 @@ struct TouchDownOverlay: UIViewRepresentable {
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             super.touchesBegan(touches, with: event)
+            activeTouches.formUnion(touches)
             onTouchDown?()
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesEnded(touches, with: event)
+            activeTouches.subtract(touches)
+            if activeTouches.isEmpty {
+                onTouchUp?()
+            }
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesCancelled(touches, with: event)
+            activeTouches.subtract(touches)
+            if activeTouches.isEmpty {
+                onTouchUp?()
+            }
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil && !activeTouches.isEmpty {
+                activeTouches.removeAll()
+                onTouchUp?()
+            }
         }
     }
 }

@@ -1,11 +1,13 @@
 import SwiftUI
 
-// MARK: - Single-Layer Waveform Display (True-Edge Trim Handles & Live AHD Curve)
+// MARK: - Single-Layer Waveform Display (Trim Handles, Draggable LOOP IN/OUT & Smooth Extended AHD Curve)
 
 struct WaveformDisplayView: View {
-    private enum TrimHandle {
+    private enum DragHandle {
         case start
         case end
+        case loopStart
+        case loopEnd
     }
 
     @ObservedObject var audio: AudioEngine
@@ -19,9 +21,10 @@ struct WaveformDisplayView: View {
     var onSelectLayer: (() -> Void)? = nil
     var onRequestImport: (() -> Void)? = nil
 
-    @State private var activeTrimHandle: TrimHandle? = nil
+    @State private var activeHandle: DragHandle? = nil
 
     private let markerColor = Color(red: 0.88, green: 0.30, blue: 0.22)
+    private var loopColor: Color { DrumbaTheme.current.loopMarker }
 
     private var coordSpaceName: String {
         "waveformSpace-\(channelIndex)-\(slot.rawValue)-\(layerIndex)-\(compact ? "c" : "f")"
@@ -33,7 +36,6 @@ struct WaveformDisplayView: View {
         let bins = layer.waveformBins
         let trimmedMs = layer.trimmedDurationMs
         let displayedHoldMs = layer.effectiveHoldMs
-        let displayedDecayMs = min(layer.decayMs, layer.maxDecayMs)
 
         GeometryReader { geo in
             let w = max(1, geo.size.width)
@@ -41,6 +43,8 @@ struct WaveformDisplayView: View {
             let midY = h / 2.0
             let startX = CGFloat(layer.trimStart) * w
             let endX = CGFloat(layer.trimEnd) * w
+            let loopStartX = CGFloat(layer.loopStart) * w
+            let loopEndX = CGFloat(layer.loopEnd) * w
 
             ZStack(alignment: .topLeading) {
                 Color.black.opacity(0.55).cornerRadius(6)
@@ -54,8 +58,26 @@ struct WaveformDisplayView: View {
                         let cMidY = ch * 0.5
                         let cStartX = CGFloat(layer.trimStart) * cw
                         let cEndX = CGFloat(layer.trimEnd) * cw
+                        let cLoopInX = CGFloat(layer.loopStart) * cw
+                        let cLoopOutX = CGFloat(layer.loopEnd) * cw
                         let startBin = min(max(Int(layer.trimStart * Double(bins.count)), 0), max(0, bins.count - 1))
                         let endBin = min(max(Int(layer.trimEnd * Double(bins.count)), startBin), max(0, bins.count - 1))
+
+                        // Loop Region Shaded Overlay (behind waveform so peaks stay crisp)
+                        if layer.loopEnabled && cLoopOutX > cLoopInX {
+                            let loopRect = CGRect(x: cLoopInX, y: 0, width: cLoopOutX - cLoopInX, height: ch)
+                            context.fill(Path(loopRect), with: .color(loopColor.opacity(0.14)))
+
+                            var topRail = Path()
+                            topRail.move(to: CGPoint(x: cLoopInX, y: 1.5))
+                            topRail.addLine(to: CGPoint(x: cLoopOutX, y: 1.5))
+                            context.stroke(topRail, with: .color(loopColor.opacity(0.70)), lineWidth: 2.0)
+
+                            var botRail = Path()
+                            botRail.move(to: CGPoint(x: cLoopInX, y: ch - 1.5))
+                            botRail.addLine(to: CGPoint(x: cLoopOutX, y: ch - 1.5))
+                            context.stroke(botRail, with: .color(loopColor.opacity(0.70)), lineWidth: 2.0)
+                        }
 
                         var axis = Path()
                         axis.move(to: CGPoint(x: 0, y: cMidY))
@@ -90,7 +112,7 @@ struct WaveformDisplayView: View {
                             attackMs: layer.attackMs,
                             holdMs: displayedHoldMs,
                             decayMs: layer.decayMs,
-                            isFullDecay: layer.isFullDecay
+                            isFullDecay: layer.isFullDecay || layer.loopEnabled
                         )
                         context.stroke(
                             curveResult.path,
@@ -98,7 +120,6 @@ struct WaveformDisplayView: View {
                             lineWidth: compact ? 1.5 : 2
                         )
 
-                        // Subtle Hold node marker so dragging Hold gives instant visual feedback
                         if displayedHoldMs > 0.5, let holdPt = curveResult.holdPoint {
                             let dotR: CGFloat = compact ? 2.5 : 3.2
                             let dotRect = CGRect(x: holdPt.x - dotR, y: holdPt.y - dotR, width: dotR * 2, height: dotR * 2)
@@ -118,6 +139,7 @@ struct WaveformDisplayView: View {
                             )
                         }
 
+                        // Trim START & END vertical markers
                         let startLineX = min(max(cStartX, 1), cw - 1)
                         let endLineX = min(max(cEndX, 1), cw - 1)
 
@@ -127,7 +149,7 @@ struct WaveformDisplayView: View {
                         context.stroke(
                             startLine,
                             with: .color(markerColor),
-                            lineWidth: activeTrimHandle == .start ? 3 : (compact ? 1.5 : 2)
+                            lineWidth: activeHandle == .start ? 3 : (compact ? 1.5 : 2)
                         )
 
                         var endLine = Path()
@@ -136,14 +158,45 @@ struct WaveformDisplayView: View {
                         context.stroke(
                             endLine,
                             with: .color(markerColor),
-                            lineWidth: activeTrimHandle == .end ? 3 : (compact ? 1.5 : 2)
+                            lineWidth: activeHandle == .end ? 3 : (compact ? 1.5 : 2)
                         )
+
+                        // LOOP IN & LOOP OUT vertical markers (shown only when Loop is ON)
+                        if layer.loopEnabled {
+                            let inLineX = min(max(cLoopInX, 1.5), cw - 1.5)
+                            let outLineX = min(max(cLoopOutX, 1.5), cw - 1.5)
+
+                            var loopInLine = Path()
+                            loopInLine.move(to: CGPoint(x: inLineX, y: 0))
+                            loopInLine.addLine(to: CGPoint(x: inLineX, y: ch))
+                            context.stroke(
+                                loopInLine,
+                                with: .color(loopColor),
+                                style: StrokeStyle(
+                                    lineWidth: activeHandle == .loopStart ? 3.0 : (compact ? 1.5 : 2.0),
+                                    dash: [5, 3]
+                                )
+                            )
+
+                            var loopOutLine = Path()
+                            loopOutLine.move(to: CGPoint(x: outLineX, y: 0))
+                            loopOutLine.addLine(to: CGPoint(x: outLineX, y: ch))
+                            context.stroke(
+                                loopOutLine,
+                                with: .color(loopColor),
+                                style: StrokeStyle(
+                                    lineWidth: activeHandle == .loopEnd ? 3.0 : (compact ? 1.5 : 2.0),
+                                    dash: [5, 3]
+                                )
+                            )
+                        }
                     }
                     .allowsHitTesting(false)
 
                     let revTag = layer.reverseEnabled ? " [REV]" : ""
+                    let modeTag = layer.loopEnabled ? " [LOOP]" : (!layer.oneShotEnabled ? " [GATE]" : "")
                     let offTag = layer.isEnabled ? "" : " [OFF]"
-                    Text("\(layer.sampleName)\(revTag)\(offTag)")
+                    Text("\(layer.sampleName)\(modeTag)\(revTag)\(offTag)")
                         .font(.system(size: compact ? 9 : 11, weight: .medium))
                         .foregroundColor(.white.opacity(layer.isEnabled ? 0.85 : 0.55))
                         .lineLimit(1)
@@ -155,7 +208,6 @@ struct WaveformDisplayView: View {
                         .allowsHitTesting(false)
 
                     if compact {
-                        // Layer number corner badge in ALL 2x2 mode
                         Text("\(layerIndex + 1)")
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .foregroundColor(isFlashing ? .black : (isSelectedForEdit ? .black : .white.opacity(0.85)))
@@ -169,15 +221,25 @@ struct WaveformDisplayView: View {
                             .padding(5)
                             .allowsHitTesting(false)
                     } else {
-                        trimPill(label: "START")
-                            .position(x: min(max(startX, 20), w - 20), y: 10)
+                        trimPill(label: "START", bg: markerColor, fg: .white)
+                            .position(x: min(max(startX, 22), w - 22), y: 11)
 
-                        trimPill(label: "END")
-                            .position(x: min(max(endX, 16), w - 16), y: h - 10)
+                        trimPill(label: "END", bg: markerColor, fg: .white)
+                            .position(x: min(max(endX, 18), w - 18), y: h - 11)
+
+                        if layer.loopEnabled {
+                            trimPill(label: "LOOP IN", bg: loopColor, fg: .black)
+                                .position(x: min(max(loopStartX, 28), w - 28), y: 30)
+
+                            trimPill(label: "LOOP OUT", bg: loopColor, fg: .black)
+                                .position(x: min(max(loopEndX, 32), w - 32), y: h - 30)
+                        }
                     }
 
-                    let decStr = layer.isFullDecay ? "FULL" : "\(Int(round(displayedDecayMs)))ms"
-                    let holdSeg = displayedHoldMs > 0.5 ? " · H: \(Int(round(displayedHoldMs)))ms" : ""
+                    let decStr = layer.loopEnabled
+                        ? "LOOP"
+                        : (layer.isFullDecay ? "FULL" : DrumbaMath.formatDurationMs(layer.decayMs))
+                    let holdSeg = displayedHoldMs > 0.5 ? " · H: \(DrumbaMath.formatDurationMs(displayedHoldMs))" : ""
                     let offsetSeg = layer.offsetMs >= 0.5 ? " · +\(Int(round(layer.offsetMs)))ms" : ""
                     Text("A: \(Int(layer.attackMs))ms\(holdSeg) · D: \(decStr)\(offsetSeg)")
                         .font(.system(size: compact ? 8 : 9, weight: .bold, design: .monospaced))
@@ -188,7 +250,7 @@ struct WaveformDisplayView: View {
                         .background(Color.black.opacity(0.62))
                         .cornerRadius(4)
                         .position(
-                            x: compact ? (w - min(w * 0.45, 76)) : min(max(startX + 108, 110), w - 110),
+                            x: compact ? (w - min(w * 0.45, 76)) : min(max(w * 0.5, 110), w - 110),
                             y: h - (compact ? 11 : 14)
                         )
                         .allowsHitTesting(false)
@@ -199,33 +261,18 @@ struct WaveformDisplayView: View {
                             DragGesture(minimumDistance: 0, coordinateSpace: .named(coordSpaceName))
                                 .onChanged { value in
                                     let currentLayer = audio.channels[channelIndex].slots[sIdx].layers[layerIndex]
-                                    if activeTrimHandle == nil {
-                                        let grabRadius: CGFloat = compact ? 26 : 44
-                                        let sx = CGFloat(currentLayer.trimStart) * w
-                                        let ex = CGFloat(currentLayer.trimEnd) * w
-                                        let distStart = abs(value.startLocation.x - sx)
-                                        let distEnd = abs(value.startLocation.x - ex)
-                                        let nearStart = distStart <= grabRadius
-                                        let nearEnd = distEnd <= grabRadius
-
-                                        if nearStart && nearEnd {
-                                            if abs(distStart - distEnd) < 16 {
-                                                activeTrimHandle = value.startLocation.y < (h * 0.5) ? .start : .end
-                                            } else {
-                                                activeTrimHandle = distStart <= distEnd ? .start : .end
-                                            }
-                                        } else if nearStart {
-                                            activeTrimHandle = .start
-                                        } else if nearEnd {
-                                            activeTrimHandle = .end
-                                        } else {
-                                            onSelectLayer?()
-                                            return
-                                        }
+                                    if activeHandle == nil {
+                                        activeHandle = pickHandle(
+                                            at: value.startLocation,
+                                            width: w,
+                                            height: h,
+                                            layer: currentLayer
+                                        )
                                         onSelectLayer?()
+                                        if activeHandle == nil { return }
                                     }
 
-                                    guard let handle = activeTrimHandle else { return }
+                                    guard let handle = activeHandle else { return }
                                     let rawPct = Double(value.location.x / w)
 
                                     switch handle {
@@ -233,10 +280,14 @@ struct WaveformDisplayView: View {
                                         audio.setLayerTrim(start: rawPct, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
                                     case .end:
                                         audio.setLayerTrim(end: rawPct, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+                                    case .loopStart:
+                                        audio.setLayerLoopRegion(start: rawPct, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+                                    case .loopEnd:
+                                        audio.setLayerLoopRegion(end: rawPct, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
                                     }
                                 }
                                 .onEnded { _ in
-                                    activeTrimHandle = nil
+                                    activeHandle = nil
                                 }
                         )
                 }
@@ -258,6 +309,85 @@ struct WaveformDisplayView: View {
                 }
             )
         }
+    }
+
+    private func pickHandle(at loc: CGPoint, width w: CGFloat, height h: CGFloat, layer: ChannelLayer) -> DragHandle? {
+        let sx = CGFloat(layer.trimStart) * w
+        let ex = CGFloat(layer.trimEnd) * w
+        let grabRadius: CGFloat = compact ? 24 : 42
+
+        if layer.loopEnabled {
+            let lx = CGFloat(layer.loopStart) * w
+            let rx = CGFloat(layer.loopEnd) * w
+
+            // Direct pill hits take top priority in full view so overlapping START/LOOP IN & END/LOOP OUT separate effortlessly
+            if !compact {
+                let startPill = CGPoint(x: min(max(sx, 22), w - 22), y: 11)
+                let endPill = CGPoint(x: min(max(ex, 18), w - 18), y: h - 11)
+                let loopInPill = CGPoint(x: min(max(lx, 28), w - 28), y: 30)
+                let loopOutPill = CGPoint(x: min(max(rx, 32), w - 32), y: h - 30)
+
+                let pillTargets: [(DragHandle, CGPoint)] = [
+                    (.loopStart, loopInPill),
+                    (.loopEnd, loopOutPill),
+                    (.start, startPill),
+                    (.end, endPill)
+                ]
+                var bestPill: (DragHandle, CGFloat)? = nil
+                for (kind, pt) in pillTargets {
+                    let dx = abs(loc.x - pt.x)
+                    let dy = abs(loc.y - pt.y)
+                    if dx <= 34 && dy <= 14 {
+                        let d = hypot(dx, dy)
+                        if bestPill == nil || d < bestPill!.1 {
+                            bestPill = (kind, d)
+                        }
+                    }
+                }
+                if let hit = bestPill { return hit.0 }
+            }
+
+            // Line proximity fallback; when LOOP IN sits on START (or LOOP OUT on END), prefer LOOP handles in middle zone
+            let candidates: [(DragHandle, CGFloat)] = [
+                (.loopStart, abs(loc.x - lx)),
+                (.loopEnd, abs(loc.x - rx)),
+                (.start, abs(loc.x - sx)),
+                (.end, abs(loc.x - ex))
+            ].filter { $0.1 <= grabRadius }
+
+            guard !candidates.isEmpty else { return nil }
+
+            let sorted = candidates.sorted { a, b in
+                if abs(a.1 - b.1) < 12 {
+                    // Break ties by vertical region: very top -> START, very bottom -> END, middle -> LOOP handles
+                    if loc.y < 20 && (a.0 == .start || b.0 == .start) { return a.0 == .start }
+                    if loc.y > h - 20 && (a.0 == .end || b.0 == .end) { return a.0 == .end }
+                    let aIsLoop = (a.0 == .loopStart || a.0 == .loopEnd)
+                    let bIsLoop = (b.0 == .loopStart || b.0 == .loopEnd)
+                    if aIsLoop != bIsLoop { return aIsLoop }
+                    return loc.y < h * 0.5 ? (a.0 == .loopStart || a.0 == .start) : (a.0 == .loopEnd || a.0 == .end)
+                }
+                return a.1 < b.1
+            }
+            return sorted.first?.0
+        }
+
+        let distStart = abs(loc.x - sx)
+        let distEnd = abs(loc.x - ex)
+        let nearStart = distStart <= grabRadius
+        let nearEnd = distEnd <= grabRadius
+
+        if nearStart && nearEnd {
+            if abs(distStart - distEnd) < 16 {
+                return loc.y < (h * 0.5) ? .start : .end
+            }
+            return distStart <= distEnd ? .start : .end
+        } else if nearStart {
+            return .start
+        } else if nearEnd {
+            return .end
+        }
+        return nil
     }
 
     @ViewBuilder
@@ -332,18 +462,18 @@ struct WaveformDisplayView: View {
         }
     }
 
-    private func trimPill(label: String) -> some View {
+    private func trimPill(label: String, bg: Color, fg: Color) -> some View {
         Text(label)
-            .font(.system(size: 8, weight: .bold))
-            .foregroundColor(.white)
+            .font(.system(size: 8, weight: .heavy, design: .monospaced))
+            .foregroundColor(fg)
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
-            .background(markerColor)
+            .background(bg)
             .cornerRadius(3)
             .allowsHitTesting(false)
     }
 
-    /// Matches DrumbaDSP.c one-shot AHD envelope (Attack -> Hold -> Decay)
+    /// Matches DrumbaDSP.c AHD envelope including smooth extended decay past sample end
     private func ahdCurvePath(
         startX: CGFloat,
         endX: CGFloat,
@@ -384,17 +514,21 @@ struct WaveformDisplayView: View {
             return (path, holdMarker)
         }
 
-        let availableSpanX = max(0, endX - holdEndX)
-        let rawDecaySpanX = CGFloat(decayMs / totalMs) * span
-        let decaySpanX = min(availableSpanX, rawDecaySpanX)
-        let decayEndX = holdEndX + decaySpanX
+        let holdEndMs = min(totalMs, min(totalMs, max(0.0, attackMs)) + max(0.0, holdMs))
+        let availableMs = max(0.0, totalMs - holdEndMs)
+        let safeDecayMs = max(5.0, decayMs)
+        let visibleDecayMs = min(availableMs, safeDecayMs)
+        let visibleSpanX = CGFloat(visibleDecayMs / totalMs) * span
+        let decayEndX = min(endX, holdEndX + visibleSpanX)
 
-        if decaySpanX > 0.5 {
-            let steps = 32
+        if visibleSpanX > 0.5 {
+            let steps = 36
             for i in 1...steps {
-                let t = Double(i) / Double(steps)
-                let x = holdEndX + decaySpanX * CGFloat(t)
-                let env = DrumbaMath.ahdDecayGain(progress: t)
+                let frac = Double(i) / Double(steps)
+                let msAfterHold = visibleDecayMs * frac
+                let x = holdEndX + visibleSpanX * CGFloat(frac)
+                let p = min(max(msAfterHold / safeDecayMs, 0.0), 1.0)
+                let env = DrumbaMath.ahdDecayGain(progress: p)
                 let y = botY - CGFloat(env) * ampH
                 path.addLine(to: CGPoint(x: x, y: y))
             }
@@ -402,7 +536,7 @@ struct WaveformDisplayView: View {
             path.addLine(to: CGPoint(x: holdEndX, y: botY))
         }
 
-        if decayEndX < endX {
+        if decayEndX < endX - 0.5 {
             path.addLine(to: CGPoint(x: decayEndX, y: botY))
             path.addLine(to: CGPoint(x: endX, y: botY))
         }

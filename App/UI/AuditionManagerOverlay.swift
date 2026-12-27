@@ -6,7 +6,7 @@ private struct MoveConflict: Identifiable {
     var id: String { "\(source.id)->\(destination.id)" }
 }
 
-// MARK: - Audition & Move Overlay (Cross-Bank Swap / Replace / + Loader)
+// MARK: - Audition & Move Overlay (Cross-Bank Swap / Replace / + Loader + Gate/Loop Release)
 
 struct AuditionManagerOverlay: View {
     @ObservedObject var audio: AudioEngine
@@ -253,9 +253,16 @@ struct AuditionManagerOverlay: View {
                     )
             )
             .overlay(
-                TouchDownOverlay {
-                    handleSlotTap(ref, isOccupied: mainSlot.hasAudio)
-                }
+                TouchDownOverlay(
+                    onTouchDown: {
+                        handleSlotTap(ref, isOccupied: mainSlot.hasAudio)
+                    },
+                    onTouchUp: {
+                        if moveSource == nil && mainSlot.hasAudio {
+                            audio.releaseChannel(ref.channelIndex)
+                        }
+                    }
+                )
             )
 
             if mainSlot.hasAudio && !isMoving {
@@ -336,9 +343,16 @@ struct AuditionManagerOverlay: View {
                         )
                 )
                 .overlay(
-                    TouchDownOverlay {
-                        handleSlotTap(ref, isOccupied: true)
-                    }
+                    TouchDownOverlay(
+                        onTouchDown: {
+                            handleSlotTap(ref, isOccupied: true)
+                        },
+                        onTouchUp: {
+                            if moveSource == nil {
+                                audio.releaseChannel(ref.channelIndex)
+                            }
+                        }
+                    )
                 )
                 .contextMenu {
                     Button {

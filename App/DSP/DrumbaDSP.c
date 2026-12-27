@@ -13,11 +13,14 @@
 #define M_PI_2 1.57079632679489661923
 #endif
 
-#define DRUMBA_CMD_QUEUE_SIZE 256
-#define DRUMBA_CMD_QUEUE_MASK (DRUMBA_CMD_QUEUE_SIZE - 1)
-#define DRUMBA_RING_SIZE      2048
-#define DRUMBA_RING_MASK      (DRUMBA_RING_SIZE - 1)
-#define DRUMBA_VOICES_PER_LAYER 2
+#define DRUMBA_CMD_QUEUE_SIZE    256
+#define DRUMBA_CMD_QUEUE_MASK    (DRUMBA_CMD_QUEUE_SIZE - 1)
+#define DRUMBA_RING_SIZE         2048
+#define DRUMBA_RING_MASK         (DRUMBA_RING_SIZE - 1)
+#define DRUMBA_VOICES_PER_LAYER  2
+#define DRUMBA_GATE_RELEASE_SEC  0.003
+#define DRUMBA_MIN_LOOP_SAMPLES  64.0
+#define DRUMBA_MAX_DECAY_MS      600000.0f
 
 typedef struct {
     float b0, b1, b2;
@@ -46,7 +49,8 @@ typedef enum {
     CMD_TRIGGER = 1,
     CMD_STOP_LAYER = 2,
     CMD_STOP_CHANNEL = 3,
-    CMD_STOP_ALL = 4
+    CMD_STOP_ALL = 4,
+    CMD_RELEASE_CHANNEL = 5
 } CommandType;
 
 typedef struct {
@@ -69,6 +73,8 @@ typedef struct {
     double readPos;
     double startFrame;
     double endFrame;
+    double loopStartFrame;
+    double loopEndFrame;
     double rate;
     float velocityGain;
     double envElapsed;
@@ -76,8 +82,13 @@ typedef struct {
     double holdSamples;
     double decaySamples;
     bool isFullDecay;
+    bool oneShotEnabled;
     bool loopEnabled;
     bool reverseEnabled;
+    bool releaseTriggered;
+    int32_t releaseDelaySamples;
+    double releaseElapsed;
+    double releaseSamples;
     ThreeBandState eqState;
 } Voice;
 
@@ -129,7 +140,7 @@ struct DrumbaDSP {
     uint8_t voiceCursor[DRUMBA_MAX_CHANNELS][DRUMBA_MAX_LAYERS];
 };
 
-// MARK: - Math & RBJ Biquad Helpers
+// MARK: - Math, Bounds & RBJ Biquad Helpers
 
 static inline float clampf_val(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -148,6 +159,47 @@ static inline void stereo_balance_gains(float pan, float *outL, float *outR) {
         *outL = cosf(p * (float)M_PI_2);
         *outR = 1.0f;
     }
+}
+
+static inline void compute_clamped_region_bounds(
+    const DrumbaLayerParams *lp,
+    int32_t frameCount,
+    double *outStartF,
+    double *outEndF,
+    double *outLoopInF,
+    double *outLoopOutF
+) {
+    double fc = (double)(frameCount > 2 ? frameCount : 2);
+    double startF = (double)clampf_val(lp->trimStart, 0.0f, 0.98f) * fc;
+    double endF = (double)clampf_val(lp->trimEnd, 0.02f, 1.0f) * fc;
+    if (endF <= startF + 2.0) {
+        endF = fmin(fc, startF + 2.0);
+        if (endF <= startF + 2.0) {
+            startF = 0.0;
+            endF = fc;
+        }
+    }
+
+    double loopInF = (double)clampf_val(lp->loopStart, 0.0f, 1.0f) * fc;
+    double loopOutF = (double)clampf_val(lp->loopEnd, 0.0f, 1.0f) * fc;
+
+    if (loopInF < startF) loopInF = startF;
+    if (loopOutF > endF) loopOutF = endF;
+
+    double span = endF - startF;
+    double minLoop = fmin(DRUMBA_MIN_LOOP_SAMPLES, fmax(2.0, span));
+    if (loopOutF - loopInF < minLoop) {
+        loopOutF = loopInF + minLoop;
+        if (loopOutF > endF) {
+            loopOutF = endF;
+            loopInF = fmax(startF, loopOutF - minLoop);
+        }
+    }
+
+    *outStartF = startF;
+    *outEndF = endF;
+    *outLoopInF = loopInF;
+    *outLoopOutF = loopOutF;
 }
 
 static inline float process_biquad(const BiquadCoeffs *c, BiquadState *s, float x) {
@@ -325,6 +377,8 @@ DrumbaDSP *drumba_dsp_create(void) {
             for (int l = 0; l < DRUMBA_MAX_LAYERS; ++l) {
                 DrumbaLayerParams *lp = &dsp->layerParams[ch][s][l];
                 lp->trimEnd = 1.0f;
+                lp->loopStart = 0.0f;
+                lp->loopEnd = 1.0f;
                 lp->oneShotEnabled = true;
                 lp->isFullDecay = true;
                 lp->lowShelfFreq = 80.0f;
@@ -452,6 +506,16 @@ void drumba_dsp_trigger_layers(
     push_command(dsp, cmd);
 }
 
+void drumba_dsp_release_channel(DrumbaDSP *dsp, int32_t channel, int32_t sampleOffset) {
+    if (!dsp || channel < 0 || channel >= DRUMBA_MAX_CHANNELS) return;
+    DSPCommand cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_RELEASE_CHANNEL;
+    cmd.channel = (int8_t)channel;
+    cmd.sampleOffset = sampleOffset > 0 ? sampleOffset : 0;
+    push_command(dsp, cmd);
+}
+
 void drumba_dsp_stop_layer(DrumbaDSP *dsp, int32_t channel, int32_t layer) {
     if (!dsp || channel < 0 || channel >= DRUMBA_MAX_CHANNELS ||
         layer < 0 || layer >= DRUMBA_MAX_LAYERS) return;
@@ -491,6 +555,26 @@ static void stop_channel_voices(DrumbaDSP *dsp, int32_t ch) {
     dsp->chAllEnv[ch].active = false;
 }
 
+static void release_channel_gated_voices(DrumbaDSP *dsp, int32_t ch, int32_t sampleOffset) {
+    double fadeSamples = fmax(1.0, DRUMBA_GATE_RELEASE_SEC * dsp->sampleRate);
+    int32_t safeOffset = sampleOffset > 0 ? sampleOffset : 0;
+
+    for (int l = 0; l < DRUMBA_MAX_LAYERS; ++l) {
+        for (int vi = 0; vi < DRUMBA_VOICES_PER_LAYER; ++vi) {
+            Voice *v = &dsp->voices[ch][l][vi];
+            if (!v->active) continue;
+            // Only Gate / Gated-Loop voices respond to pad lift or MIDI Note-Off
+            if (v->oneShotEnabled && !v->loopEnabled) continue;
+            if (!v->releaseTriggered) {
+                v->releaseTriggered = true;
+                v->releaseDelaySamples = safeOffset;
+                v->releaseElapsed = 0.0;
+                v->releaseSamples = fadeSamples;
+            }
+        }
+    }
+}
+
 static void process_commands(DrumbaDSP *dsp) {
     uint32_t r = atomic_load_explicit(&dsp->cmdRead, memory_order_relaxed);
     uint32_t w = atomic_load_explicit(&dsp->cmdWrite, memory_order_acquire);
@@ -505,6 +589,8 @@ static void process_commands(DrumbaDSP *dsp) {
             }
         } else if (cmd.type == CMD_STOP_CHANNEL) {
             stop_channel_voices(dsp, cmd.channel);
+        } else if (cmd.type == CMD_RELEASE_CHANNEL) {
+            release_channel_gated_voices(dsp, cmd.channel, cmd.sampleOffset);
         } else if (cmd.type == CMD_STOP_LAYER) {
             for (int v = 0; v < DRUMBA_VOICES_PER_LAYER; ++v) {
                 dsp->voices[cmd.channel][cmd.layer][v].active = false;
@@ -535,7 +621,7 @@ static void process_commands(DrumbaDSP *dsp) {
             ce->elapsed = 0.0;
             ce->attackSamples = (double)clampf_val(cp->allAttackMs, 0.0f, 5000.0f) * 0.001 * dsp->sampleRate;
             ce->holdSamples = (double)clampf_val(cp->allHoldMs, 0.0f, 30000.0f) * 0.001 * dsp->sampleRate;
-            ce->decaySamples = (double)clampf_val(cp->allDecayMs, 5.0f, 30000.0f) * 0.001 * dsp->sampleRate;
+            ce->decaySamples = (double)clampf_val(cp->allDecayMs, 5.0f, DRUMBA_MAX_DECAY_MS) * 0.001 * dsp->sampleRate;
             ce->isFullDecay = cp->allIsFullDecay;
 
             for (int l = 0; l < DRUMBA_MAX_LAYERS; ++l) {
@@ -548,9 +634,8 @@ static void process_commands(DrumbaDSP *dsp) {
                 dsp->voiceCursor[ch][l] = (uint8_t)((idx + 1) % DRUMBA_VOICES_PER_LAYER);
                 Voice *v = &dsp->voices[ch][l][idx];
 
-                double startF = (double)clampf_val(lp->trimStart, 0.0f, 0.98f) * (double)sr->frameCount;
-                double endF = (double)clampf_val(lp->trimEnd, 0.02f, 1.0f) * (double)sr->frameCount;
-                if (endF <= startF + 2.0) endF = (double)sr->frameCount;
+                double startF = 0.0, endF = 0.0, loopInF = 0.0, loopOutF = 0.0;
+                compute_clamped_region_bounds(lp, sr->frameCount, &startF, &endF, &loopInF, &loopOutF);
 
                 double pitchRatio = lp->pitchEnabled ? pow(2.0, (double)lp->pitchSemitones / 12.0) : 1.0;
                 double rate = (sr->sampleRate / dsp->sampleRate) * pitchRatio;
@@ -564,16 +649,23 @@ static void process_commands(DrumbaDSP *dsp) {
                 v->delaySamples = cmd.sampleOffset + offsetSamples;
                 v->startFrame = startF;
                 v->endFrame = endF;
+                v->loopStartFrame = loopInF;
+                v->loopEndFrame = loopOutF;
                 v->readPos = lp->reverseEnabled ? (endF - 1.0) : startF;
                 v->rate = rate;
                 v->velocityGain = cmd.velocityGain;
                 v->envElapsed = 0.0;
                 v->attackSamples = (double)clampf_val(lp->attackMs, 0.0f, 500.0f) * 0.001 * dsp->sampleRate;
                 v->holdSamples = (double)clampf_val(lp->holdMs, 0.0f, 60000.0f) * 0.001 * dsp->sampleRate;
-                v->decaySamples = (double)clampf_val(lp->decayMs, 5.0f, 60000.0f) * 0.001 * dsp->sampleRate;
+                v->decaySamples = (double)clampf_val(lp->decayMs, 5.0f, DRUMBA_MAX_DECAY_MS) * 0.001 * dsp->sampleRate;
                 v->isFullDecay = lp->isFullDecay;
                 v->loopEnabled = lp->loopEnabled;
+                v->oneShotEnabled = lp->loopEnabled ? false : lp->oneShotEnabled;
                 v->reverseEnabled = lp->reverseEnabled;
+                v->releaseTriggered = false;
+                v->releaseDelaySamples = 0;
+                v->releaseElapsed = 0.0;
+                v->releaseSamples = fmax(1.0, DRUMBA_GATE_RELEASE_SEC * dsp->sampleRate);
                 reset_three_band_state(&v->eqState);
             }
         }
@@ -601,13 +693,23 @@ void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outL, float *outR, int32_t 
     uint32_t ringW = atomic_load_explicit(&dsp->ringWrite, memory_order_relaxed);
 
     for (int ch = 0; ch < DRUMBA_MAX_CHANNELS; ++ch) {
-        // Fast-path idle channel skip
+        // Fast-path idle channel skip + live loop/trim bound refresh for held voices
         bool anyVoice = false;
-        for (int l = 0; l < DRUMBA_MAX_LAYERS && !anyVoice; ++l) {
-            for (int v = 0; v < DRUMBA_VOICES_PER_LAYER; ++v) {
-                if (dsp->voices[ch][l][v].active) {
-                    anyVoice = true;
-                    break;
+        for (int l = 0; l < DRUMBA_MAX_LAYERS; ++l) {
+            for (int vi = 0; vi < DRUMBA_VOICES_PER_LAYER; ++vi) {
+                Voice *v = &dsp->voices[ch][l][vi];
+                if (!v->active) continue;
+                anyVoice = true;
+                const DrumbaLayerParams *lp = &dsp->layerParams[ch][v->slot][l];
+                const DrumbaSampleRef *sr = &dsp->layerSamples[ch][v->slot][l];
+                if (sr->left && sr->frameCount > 0) {
+                    compute_clamped_region_bounds(
+                        lp, sr->frameCount,
+                        &v->startFrame, &v->endFrame,
+                        &v->loopStartFrame, &v->loopEndFrame
+                    );
+                    v->loopEnabled = lp->loopEnabled;
+                    v->oneShotEnabled = lp->loopEnabled ? false : lp->oneShotEnabled;
                 }
             }
         }
@@ -643,6 +745,26 @@ void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outL, float *outR, int32_t 
                     Voice *v = &dsp->voices[ch][l][vi];
                     if (!v->active) continue;
 
+                    // Handle sample-accurate Gate/Loop release scheduling
+                    float relGain = 1.0f;
+                    if (v->releaseTriggered) {
+                        if (v->releaseDelaySamples > 0) {
+                            v->releaseDelaySamples -= 1;
+                        } else if (v->delaySamples > 0) {
+                            // Released before offset layer even started sounding
+                            v->active = false;
+                            continue;
+                        } else {
+                            double relFrac = v->releaseElapsed / v->releaseSamples;
+                            if (relFrac >= 1.0) {
+                                v->active = false;
+                                continue;
+                            }
+                            relGain = (float)(1.0 - relFrac);
+                            v->releaseElapsed += 1.0;
+                        }
+                    }
+
                     if (v->delaySamples > 0) {
                         v->delaySamples -= 1;
                         continue;
@@ -657,34 +779,37 @@ void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outL, float *outR, int32_t 
 
                     int32_t i0 = (int32_t)v->readPos;
                     if (i0 < 0 || i0 >= sr->frameCount) {
-                        v->active = false;
-                        continue;
+                        if (v->loopEnabled) {
+                            i0 = i0 < 0 ? 0 : (sr->frameCount - 1);
+                        } else {
+                            v->active = false;
+                            continue;
+                        }
                     }
                     int32_t i1 = (i0 + 1 < sr->frameCount) ? (i0 + 1) : i0;
-                    float frac = (float)(v->readPos - (double)i0);
+                    float frac = clampf_val((float)(v->readPos - (double)i0), 0.0f, 1.0f);
 
                     float sL = sr->left[i0] + frac * (sr->left[i1] - sr->left[i0]);
                     float sR = sr->right ? (sr->right[i0] + frac * (sr->right[i1] - sr->right[i0])) : sL;
 
-                    // Per-layer AHD envelope
+                    // Per-layer AHD envelope (Attack applies always; timed Decay applies when not looping)
                     float env = 1.0f;
-                    if (!v->loopEnabled) {
-                        double t = v->envElapsed;
-                        if (v->attackSamples > 1.0 && t < v->attackSamples) {
-                            env = (float)(t / v->attackSamples);
-                        } else if (!v->isFullDecay) {
-                            double afterHold = t - (v->attackSamples + v->holdSamples);
-                            if (afterHold > 0.0) {
-                                if (afterHold >= v->decaySamples) {
-                                    v->active = false;
-                                    continue;
-                                }
-                                double p = afterHold / v->decaySamples;
-                                env = (float)pow(1.0 - p, 2.2);
+                    double t = v->envElapsed;
+                    if (v->attackSamples > 1.0 && t < v->attackSamples) {
+                        env = (float)(t / v->attackSamples);
+                    } else if (!v->loopEnabled && !v->isFullDecay) {
+                        double afterHold = t - (v->attackSamples + v->holdSamples);
+                        if (afterHold > 0.0) {
+                            if (afterHold >= v->decaySamples) {
+                                v->active = false;
+                                continue;
                             }
+                            double p = afterHold / v->decaySamples;
+                            env = (float)pow(1.0 - p, 2.2);
                         }
-                        v->envElapsed += 1.0;
                     }
+                    v->envElapsed += 1.0;
+                    env *= relGain;
 
                     // Per-layer gain & pan
                     float lGain = db_to_lin(lp->gainTrimDb) * v->velocityGain * env;
@@ -707,24 +832,33 @@ void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outL, float *outR, int32_t 
                     sumL += sL;
                     sumR += sR;
 
-                    // Advance read head
+                    // Advance read head (with phase-accurate forward & reverse loop wrapping)
                     if (v->reverseEnabled) {
                         v->readPos -= v->rate;
-                        if (v->readPos < v->startFrame) {
-                            if (v->loopEnabled) {
-                                v->readPos = v->endFrame - 1.0;
-                            } else {
-                                v->active = false;
+                        if (v->loopEnabled) {
+                            if (v->readPos < v->loopStartFrame) {
+                                double loopLen = fmax(2.0, v->loopEndFrame - v->loopStartFrame);
+                                double under = v->loopStartFrame - v->readPos;
+                                v->readPos = v->loopEndFrame - fmod(under, loopLen);
+                                double maxValid = fmin(v->loopEndFrame - 1e-4, (double)sr->frameCount - 1e-4);
+                                if (v->readPos > maxValid) v->readPos = maxValid;
+                                if (v->readPos < v->loopStartFrame) v->readPos = v->loopStartFrame;
                             }
+                        } else if (v->readPos < v->startFrame) {
+                            v->active = false;
                         }
                     } else {
                         v->readPos += v->rate;
-                        if (v->readPos >= v->endFrame) {
-                            if (v->loopEnabled) {
-                                v->readPos = v->startFrame;
-                            } else {
-                                v->active = false;
+                        if (v->loopEnabled) {
+                            if (v->readPos >= v->loopEndFrame) {
+                                double loopLen = fmax(2.0, v->loopEndFrame - v->loopStartFrame);
+                                double over = v->readPos - v->loopEndFrame;
+                                v->readPos = v->loopStartFrame + fmod(over, loopLen);
+                                double maxValid = (double)sr->frameCount - 1e-4;
+                                if (v->readPos > maxValid) v->readPos = maxValid;
                             }
+                        } else if (v->readPos >= v->endFrame) {
+                            v->active = false;
                         }
                     }
                 }
