@@ -3,22 +3,20 @@
 
 #include <stdint.h>
 #include <stdbool.h>
-#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define DRUMBA_MAX_CHANNELS 16
-#define DRUMBA_MAX_SLOTS 4
-#define DRUMBA_MAX_LAYERS 4
-#define DRUMBA_METER_RING_SIZE 4096
+#define DRUMBA_MAX_SLOTS    4
+#define DRUMBA_MAX_LAYERS   4
 
 typedef struct DrumbaDSP DrumbaDSP;
 
 typedef struct {
     const float *left;
-    const float *right;
+    const float *right; // NULL for mono buffers
     int32_t frameCount;
     double sampleRate;
 } DrumbaSampleRef;
@@ -34,19 +32,22 @@ typedef struct {
     float trimStart;
     float trimEnd;
     float gainTrimDb;
+    float pan;            // Per-layer pan: -1.0 (L) .. 0.0 (C) .. +1.0 (R)
     float pitchSemitones;
-    float offsetMs; // Unipolar delayed trigger: 0.0 (far left) .. 500.0 ms (far right)
+    float offsetMs;       // Unipolar delayed trigger: 0..500 ms
 
     float lowShelfFreq;
     float lowShelfGain;
+    float lowShelfQ;      // Shelf Q: 0.35..2.0 (0.71 flat Butterworth)
     bool lowShelfHardCut;
 
     float peakFreq;
     float peakGain;
-    float peakQ;
+    float peakQ;          // Peak Q: 0.3..4.0
 
     float highShelfFreq;
     float highShelfGain;
+    float highShelfQ;     // Shelf Q: 0.35..2.0 (0.71 flat Butterworth)
     bool highShelfHardCut;
 
     float attackMs;
@@ -56,26 +57,45 @@ typedef struct {
 } DrumbaLayerParams;
 
 typedef struct {
-    float gain;
-    float pan;
-    int32_t chokeGroup;
-    int32_t outputBus;
+    float gain;           // Post-FX / Mixer fader gain (with Channel Mute/Solo applied)
+    float allGainDb;      // Pre-FX ALL Gain trim (-24..+12 dB)
+    float pan;            // ALL Pan (-1.0..+1.0)
+    int32_t chokeGroup;   // 0 = none, 1..4 = group
+    int32_t outputBus;    // 0..15 (AUv3 multi-out ready)
     bool monoRetrigger;
+
+    // Non-destructive ALL AHD envelope (gates summed L1-L4 bus)
+    float allAttackMs;
+    float allHoldMs;
+    float allDecayMs;
+    bool allIsFullDecay;
+
+    // Independent ALL 3-Band Pre-EQ (5th EQ per channel, summed bus)
+    bool allEqEnabled;
+    float allLowShelfFreq;
+    float allLowShelfGain;
+    float allLowShelfQ;
+    bool allLowShelfHardCut;
+    float allPeakFreq;
+    float allPeakGain;
+    float allPeakQ;
+    float allHighShelfFreq;
+    float allHighShelfGain;
+    float allHighShelfQ;
+    bool allHighShelfHardCut;
 } DrumbaChannelParams;
 
-// Lifecycle
 DrumbaDSP *drumba_dsp_create(void);
 void drumba_dsp_destroy(DrumbaDSP *dsp);
-void drumba_dsp_prepare(DrumbaDSP *dsp, double sampleRate, int32_t maxFrames);
-void drumba_dsp_reset(DrumbaDSP *dsp);
-double drumba_dsp_sample_rate(const DrumbaDSP *dsp);
 
-// Parameter & Sample Updates (called off the audio thread)
+void drumba_dsp_prepare(DrumbaDSP *dsp, double sampleRate, int32_t maxFrames);
+double drumba_dsp_sample_rate(const DrumbaDSP *dsp);
+uint64_t drumba_dsp_render_epoch(const DrumbaDSP *dsp);
+
 void drumba_dsp_set_channel_params(DrumbaDSP *dsp, int32_t channel, DrumbaChannelParams params);
 void drumba_dsp_set_layer_params(DrumbaDSP *dsp, int32_t channel, int32_t slot, int32_t layer, DrumbaLayerParams params);
 void drumba_dsp_set_layer_sample(DrumbaDSP *dsp, int32_t channel, int32_t slot, int32_t layer, DrumbaSampleRef sample);
 
-// Real-Time Safe Commands (lock-free SPSC queue)
 void drumba_dsp_trigger_layers(
     DrumbaDSP *dsp,
     int32_t channel,
@@ -86,28 +106,19 @@ void drumba_dsp_trigger_layers(
     bool applyChoke,
     bool monoRetrigger
 );
-void drumba_dsp_stop_channel(DrumbaDSP *dsp, int32_t channel);
+
 void drumba_dsp_stop_layer(DrumbaDSP *dsp, int32_t channel, int32_t layer);
+void drumba_dsp_stop_channel(DrumbaDSP *dsp, int32_t channel);
 void drumba_dsp_stop_all(DrumbaDSP *dsp);
 
-// Audio Rendering (real-time thread, zero allocations, zero locks)
-void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outLeft, float *outRight, int32_t frameCount);
-void drumba_dsp_render_multibus(
-    DrumbaDSP *dsp,
-    float **busLeft,
-    float **busRight,
-    int32_t busCount,
-    int32_t frameCount
-);
+void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outL, float *outR, int32_t frameCount);
 
-// Lock-Free Metering & Performance Telemetry
 void drumba_dsp_set_meter_channel(DrumbaDSP *dsp, int32_t channel);
-float drumba_dsp_read_meter_level(const DrumbaDSP *dsp);
-void drumba_dsp_read_meter_stereo(const DrumbaDSP *dsp, float *outLeft, float *outRight);
+void drumba_dsp_read_meter_stereo(const DrumbaDSP *dsp, float *outL, float *outR);
+void drumba_dsp_read_master_meter_stereo(const DrumbaDSP *dsp, float *outL, float *outR);
 void drumba_dsp_read_channel_meters(const DrumbaDSP *dsp, float *outLevels, int32_t count);
-int32_t drumba_dsp_read_meter_ring(const DrumbaDSP *dsp, float *dest, int32_t count);
+int32_t drumba_dsp_read_meter_ring(const DrumbaDSP *dsp, float *dst, int32_t count);
 float drumba_dsp_read_dsp_load(const DrumbaDSP *dsp);
-uint64_t drumba_dsp_render_epoch(const DrumbaDSP *dsp);
 
 #ifdef __cplusplus
 }

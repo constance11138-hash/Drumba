@@ -53,10 +53,7 @@ final class AudioEngine: ObservableObject {
         interleaved: false
     )!
 
-    // Safe main-thread buffer retirement (keeps replaced AVAudioPCMBuffer alive for >= 2 RT blocks)
     private var retiredBuffers: [(epoch: UInt64, buffer: AVAudioPCMBuffer)] = []
-
-    // Main-thread UI timers & lifecycle observers
     private var displayLinkProxy: DisplayLinkProxy?
     private var perfPollCounter: Int = 0
     private var flashTokens: [Int: Int] = [:]
@@ -66,9 +63,9 @@ final class AudioEngine: ObservableObject {
     private var statusClearWorkItem: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
 
-    // Pre-allocated metering & FFT scratch buffers (zero heap allocations at 60 Hz)
+    // Pre-allocated metering & FFT scratch buffers
     private var chMeterScratch: [Float]
-    private let log2n = vDSP_Length(10) // 2^10 = 1024
+    private let log2n = vDSP_Length(10)
     private var fftSetup: FFTSetup?
     private var hannWindow: [Float]
     private var tapMono: [Float]
@@ -78,7 +75,6 @@ final class AudioEngine: ObservableObject {
     private var tapMagnitudes: [Float]
     private var smoothedBars: [Float]
 
-    // Isolated meter & telemetry store (does NOT trigger AudioEngine.objectWillChange)
     let meters = MeterStore()
 
     @Published private(set) var isReady = false
@@ -89,7 +85,7 @@ final class AudioEngine: ObservableObject {
     @Published private(set) var auditionFlash: AuditionSlotRef? = nil
     @Published private(set) var channels: [DrumChannel] = []
     @Published private(set) var selectedChannelId: Int = 0
-    @Published private(set) var selectedBank: Int = 0 // 0 = Bank 1 (1-8), 1 = Bank 2 (9-16)
+    @Published private(set) var selectedBank: Int = 0
     @Published private(set) var globalAuditionSlot: AuditionSlot = .main
     @Published private(set) var centerViewMode: CenterViewMode = .waveform
     @Published private(set) var isPlaying = false
@@ -174,23 +170,10 @@ final class AudioEngine: ObservableObject {
         drumba_dsp_prepare(dsp, sampleRate, maxFrames)
     }
 
-    // MARK: - Audio Taper & Conversion Helpers (Forwarding to DrumbaMath)
-
-    static func faderGain(for normalized: Float) -> Float {
-        DrumbaMath.faderGain(for: normalized)
-    }
-
-    static func faderDb(for normalized: Float) -> Float {
-        DrumbaMath.faderDb(for: normalized)
-    }
-
-    static func faderDbLabel(for normalized: Float) -> String {
-        DrumbaMath.faderDbLabel(for: normalized)
-    }
-
-    static func octaveBandwidth(forQ q: Float) -> Float {
-        DrumbaMath.octaveBandwidth(forQ: q)
-    }
+    static func faderGain(for normalized: Float) -> Float { DrumbaMath.faderGain(for: normalized) }
+    static func faderDb(for normalized: Float) -> Float { DrumbaMath.faderDb(for: normalized) }
+    static func faderDbLabel(for normalized: Float) -> String { DrumbaMath.faderDbLabel(for: normalized) }
+    static func octaveBandwidth(forQ q: Float) -> Float { DrumbaMath.octaveBandwidth(forQ: q) }
 
     private func showStatus(_ text: String) {
         statusClearWorkItem?.cancel()
@@ -206,13 +189,9 @@ final class AudioEngine: ObservableObject {
         lastError = message
     }
 
-    // MARK: - Host Lifecycle Hooks (Called by StandaloneAudioHost)
-
     func suspendAudio() {
         stopAll()
-        if attachHardwareOutput {
-            engine.pause()
-        }
+        if attachHardwareOutput { engine.pause() }
     }
 
     func resumeAudio() {
@@ -230,12 +209,10 @@ final class AudioEngine: ObservableObject {
 
     func togglePlayback() {
         isPlaying.toggle()
-        if !isPlaying {
-            stopAll()
-        }
+        if !isPlaying { stopAll() }
     }
 
-    // MARK: - Standalone Hardware Output Graph (Single AVAudioSourceNode)
+    // MARK: - Hardware Output Graph
 
     private func setupOrUpdateHardwareGraph(forceReconnect: Bool) {
         let hwSR = engine.outputNode.outputFormat(forBus: 0).sampleRate
@@ -246,10 +223,7 @@ final class AudioEngine: ObservableObject {
             return
         }
 
-        if engine.isRunning {
-            engine.stop()
-        }
-
+        if engine.isRunning { engine.stop() }
         if let existing = sourceNode {
             engine.detach(existing)
             sourceNode = nil
@@ -268,7 +242,6 @@ final class AudioEngine: ObservableObject {
             return
         }
 
-        // Capture raw OpaquePointer directly so the real-time audio callback performs zero ARC retains
         let dspPtr = self.dsp
         let node = AVAudioSourceNode(format: renderFormat) { _, _, frameCount, audioBufferList -> OSStatus in
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
@@ -324,7 +297,7 @@ final class AudioEngine: ObservableObject {
         observers = [cfgObs]
     }
 
-    // MARK: - Default Channel Setup & DSP State Synchronization
+    // MARK: - Default Channel Setup & DSP Sync
 
     private func makeDefaultChannelArray() -> [DrumChannel] {
         return (0..<Self.channelCount).map { i in
@@ -377,9 +350,9 @@ final class AudioEngine: ObservableObject {
         retiredBuffers.removeAll { currentEpoch >= ($0.epoch &+ 2) }
     }
 
-    private static func makeLayerParams(from layer: ChannelLayer) -> DrumbaLayerParams {
+    private static func makeLayerParams(from layer: ChannelLayer, effectiveEnabled: Bool) -> DrumbaLayerParams {
         var p = DrumbaLayerParams()
-        p.isEnabled = layer.isEnabled
+        p.isEnabled = effectiveEnabled && layer.isEnabled
         p.eqEnabled = layer.eqEnabled
         p.pitchEnabled = layer.pitchEnabled
         p.loopEnabled = layer.loopEnabled
@@ -388,16 +361,19 @@ final class AudioEngine: ObservableObject {
         p.trimStart = Float(layer.trimStart)
         p.trimEnd = Float(layer.trimEnd)
         p.gainTrimDb = layer.gainTrimDb
+        p.pan = min(max(layer.pan, -1.0), 1.0)
         p.pitchSemitones = layer.pitchSemitones
         p.offsetMs = Float(min(max(layer.offsetMs, 0.0), DrumbaConstants.maxOffsetMs))
         p.lowShelfFreq = layer.lowShelfFreq
         p.lowShelfGain = layer.lowShelfGain
+        p.lowShelfQ = min(max(layer.lowShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
         p.lowShelfHardCut = layer.lowShelfHardCut
         p.peakFreq = layer.peakFreq
         p.peakGain = layer.peakGain
         p.peakQ = layer.peakQ
         p.highShelfFreq = layer.highShelfFreq
         p.highShelfGain = layer.highShelfGain
+        p.highShelfQ = min(max(layer.highShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
         p.highShelfHardCut = layer.highShelfHardCut
         p.attackMs = Float(layer.attackMs)
         p.holdMs = Float(layer.holdMs)
@@ -423,9 +399,19 @@ final class AudioEngine: ObservableObject {
     private func pushLayerParamsToDSP(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
-        let layer = channels[channelIndex].slots[slot.rawValue].layers[layerIndex]
-        let params = Self.makeLayerParams(from: layer)
-        drumba_dsp_set_layer_params(dsp, Int32(channelIndex), Int32(slot.rawValue), Int32(layerIndex), params)
+        let sIdx = slot.rawValue
+        let slotLayers = channels[channelIndex].slots[sIdx].layers
+        let anyLayerSolo = slotLayers.contains(where: { $0.isSoloed && $0.isEnabled })
+        let layer = slotLayers[layerIndex]
+        let effectiveEnabled = anyLayerSolo ? layer.isSoloed : true
+        let params = Self.makeLayerParams(from: layer, effectiveEnabled: effectiveEnabled)
+        drumba_dsp_set_layer_params(dsp, Int32(channelIndex), Int32(sIdx), Int32(layerIndex), params)
+    }
+
+    private func pushSlotLayerParamsToDSP(channelIndex: Int, slot: AuditionSlot) {
+        for l in 0..<Self.layerCount {
+            pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: l)
+        }
     }
 
     private func pushLayerSampleToDSP(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
@@ -452,7 +438,7 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    // MARK: - Centralized Parameter & State Setters (UI + Future AUParameterTree Funnel)
+    // MARK: - Selection, Banks, Multi-Touch Hold Modifiers & Setters
 
     func selectBank(_ bank: Int, autoSelectChannel: Bool = true) {
         let clamped = min(max(bank, 0), 1)
@@ -474,11 +460,28 @@ final class AudioEngine: ObservableObject {
         scheduleAutosave()
     }
 
+    func setChannelAllGainDb(_ db: Float, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        let clamped = min(max(db, -24.0), 12.0)
+        channels[channelIndex].allGainDb = abs(clamped) < 0.05 ? 0.0 : clamped
+        applyMixStates()
+        scheduleAutosave()
+    }
+
     func setChannelPan(_ value: Float, channelIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
         let clamped = min(max(value, -1.0), 1.0)
         channels[channelIndex].pan = abs(clamped) < 0.02 ? 0.0 : clamped
         applyMixStates()
+        scheduleAutosave()
+    }
+
+    func setLayerPan(_ value: Float, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let clamped = min(max(value, -1.0), 1.0)
+        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].pan = abs(clamped) < 0.02 ? 0.0 : clamped
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 
@@ -494,6 +497,29 @@ final class AudioEngine: ObservableObject {
         channels[channelIndex].isMuted.toggle()
         applyMixStates()
         scheduleAutosave()
+    }
+
+    func toggleLayerSolo(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        let sIdx = slot.rawValue
+        channels[channelIndex].slots[sIdx].layers[layerIndex].isSoloed.toggle()
+        pushSlotLayerParamsToDSP(channelIndex: channelIndex, slot: slot)
+        scheduleAutosave()
+    }
+
+    func toggleLayerMute(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        toggleLayerEnabled(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+    }
+
+    func hasAnySoloedLayer(channelIndex: Int, slot: AuditionSlot) -> Bool {
+        guard channelIndex >= 0, channelIndex < channels.count else { return false }
+        return channels[channelIndex].slots[slot.rawValue].layers.contains(where: { $0.isSoloed })
+    }
+
+    func hasAnyMutedLayer(channelIndex: Int, slot: AuditionSlot) -> Bool {
+        guard channelIndex >= 0, channelIndex < channels.count else { return false }
+        return channels[channelIndex].slots[slot.rawValue].layers.contains(where: { $0.hasAudio && !$0.isEnabled })
     }
 
     func toggleChannelEnvelopeLock(channelIndex: Int) {
@@ -515,6 +541,106 @@ final class AudioEngine: ObservableObject {
         applyMixStates()
         scheduleAutosave()
     }
+
+    // MARK: - Non-Destructive ALL AHD Envelope Controls
+
+    func setChannelAllAttack(_ ms: Double, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].allAttackMs = min(max(ms, 0.0), 5000.0)
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func setChannelAllHold(_ ms: Double, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].allHoldMs = min(max(ms, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func setChannelAllDecay(_ ms: Double, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].allDecayMs = min(max(ms, 5.0), DrumChannel.fullAllDecaySentinelMs)
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func setChannelAllDecayFull(channelIndex: Int) {
+        setChannelAllDecay(DrumChannel.fullAllDecaySentinelMs, channelIndex: channelIndex)
+    }
+
+    // MARK: - Independent ALL 3-Band Pre-EQ (5th EQ per Channel)
+
+    func setChannelAllEQEnabled(_ enabled: Bool, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].allEqEnabled = enabled
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func setChannelAllLowEQ(freq: Float, gain: Float, q: Float? = nil, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].allLowShelfFreq = min(max(freq, 20.0), 600.0)
+        channels[channelIndex].allLowShelfGain = min(max(gain, -24.0), 12.0)
+        if let q = q {
+            channels[channelIndex].allLowShelfQ = min(max(q, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
+        }
+        channels[channelIndex].allLowShelfHardCut = (channels[channelIndex].allLowShelfGain <= -23.5)
+        channels[channelIndex].allLastTouchedEQBand = .lowShelf
+        channels[channelIndex].allEqEnabled = true
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func setChannelAllPeakEQ(freq: Float? = nil, gain: Float? = nil, q: Float? = nil, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        if let freq = freq { channels[channelIndex].allPeakFreq = min(max(freq, 120.0), 12000.0) }
+        if let gain = gain { channels[channelIndex].allPeakGain = min(max(gain, -24.0), 12.0) }
+        if let q = q { channels[channelIndex].allPeakQ = min(max(q, 0.3), 4.0) }
+        channels[channelIndex].allLastTouchedEQBand = .peak
+        channels[channelIndex].allEqEnabled = true
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func setChannelAllHighEQ(freq: Float, gain: Float, q: Float? = nil, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].allHighShelfFreq = min(max(freq, 2000.0), 18000.0)
+        channels[channelIndex].allHighShelfGain = min(max(gain, -24.0), 12.0)
+        if let q = q {
+            channels[channelIndex].allHighShelfQ = min(max(q, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
+        }
+        channels[channelIndex].allHighShelfHardCut = (channels[channelIndex].allHighShelfGain <= -23.5)
+        channels[channelIndex].allLastTouchedEQBand = .highShelf
+        channels[channelIndex].allEqEnabled = true
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func setChannelAllLastTouchedEQBand(_ band: EQBandTarget, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].allLastTouchedEQBand = band
+    }
+
+    func setChannelAllLowHardCut(_ enabled: Bool, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].allLowShelfHardCut = enabled
+        channels[channelIndex].allLastTouchedEQBand = .lowShelf
+        channels[channelIndex].allEqEnabled = true
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func setChannelAllHighHardCut(_ enabled: Bool, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].allHighShelfHardCut = enabled
+        channels[channelIndex].allLastTouchedEQBand = .highShelf
+        channels[channelIndex].allEqEnabled = true
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    // MARK: - Velocity & Layer Controls
 
     func setAutoSplitVelocity(_ enabled: Bool, channelIndex: Int, slot: AuditionSlot) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
@@ -544,9 +670,7 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
         let clamped = min(max(velocity, 1), 127)
         channels[channelIndex].slots[slot.rawValue].testVelocity = clamped
-        if triggerPreview {
-            triggerChannel(channelIndex, velocity: Float(clamped) / 127.0)
-        }
+        if triggerPreview { triggerChannel(channelIndex, velocity: Float(clamped) / 127.0) }
         scheduleAutosave()
     }
 
@@ -639,9 +763,7 @@ final class AudioEngine: ObservableObject {
         let sIdx = slot.rawValue
         channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnabled = enabled
         channels[channelIndex].slots[sIdx].layers[layerIndex].oneShotEnabled = !enabled
-        if !enabled {
-            stopChannel(channelIndex)
-        }
+        if !enabled { stopChannel(channelIndex) }
         pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
@@ -695,15 +817,20 @@ final class AudioEngine: ObservableObject {
         scheduleAutosave()
     }
 
-    func setLayerLowEQ(freq: Float, gain: Float, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+    func setLayerLowEQ(freq: Float, gain: Float, q: Float? = nil, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let sIdx = slot.rawValue
-        let clampedFreq = min(max(freq, 30.0), 600.0)
+        let clampedFreq = min(max(freq, 20.0), 600.0)
         let clampedGain = min(max(gain, -24.0), 12.0)
         channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfFreq = clampedFreq
         channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfGain = clampedGain
+        if let q = q {
+            channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfQ =
+                min(max(q, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
+        }
         channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfHardCut = (clampedGain <= -23.5)
+        channels[channelIndex].slots[sIdx].layers[layerIndex].lastTouchedEQBand = .lowShelf
         if !channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
             channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
         }
@@ -715,15 +842,10 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let sIdx = slot.rawValue
-        if let freq = freq {
-            channels[channelIndex].slots[sIdx].layers[layerIndex].peakFreq = min(max(freq, 120.0), 12000.0)
-        }
-        if let gain = gain {
-            channels[channelIndex].slots[sIdx].layers[layerIndex].peakGain = min(max(gain, -24.0), 12.0)
-        }
-        if let q = q {
-            channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ = min(max(q, 0.3), 4.0)
-        }
+        if let freq = freq { channels[channelIndex].slots[sIdx].layers[layerIndex].peakFreq = min(max(freq, 120.0), 12000.0) }
+        if let gain = gain { channels[channelIndex].slots[sIdx].layers[layerIndex].peakGain = min(max(gain, -24.0), 12.0) }
+        if let q = q { channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ = min(max(q, 0.3), 4.0) }
+        channels[channelIndex].slots[sIdx].layers[layerIndex].lastTouchedEQBand = .peak
         if !channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
             channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
         }
@@ -731,7 +853,7 @@ final class AudioEngine: ObservableObject {
         scheduleAutosave()
     }
 
-    func setLayerHighEQ(freq: Float, gain: Float, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+    func setLayerHighEQ(freq: Float, gain: Float, q: Float? = nil, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let sIdx = slot.rawValue
@@ -739,12 +861,23 @@ final class AudioEngine: ObservableObject {
         let clampedGain = min(max(gain, -24.0), 12.0)
         channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfFreq = clampedFreq
         channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfGain = clampedGain
+        if let q = q {
+            channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfQ =
+                min(max(q, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
+        }
         channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfHardCut = (clampedGain <= -23.5)
+        channels[channelIndex].slots[sIdx].layers[layerIndex].lastTouchedEQBand = .highShelf
         if !channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled {
             channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = true
         }
         pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
+    }
+
+    func setLayerLastTouchedEQBand(_ band: EQBandTarget, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].lastTouchedEQBand = band
     }
 
     // MARK: - View Mode & Audition Kit Switching
@@ -770,29 +903,23 @@ final class AudioEngine: ObservableObject {
         applyMixStates()
     }
 
-    // MARK: - Audition Manager: Move, Swap, Replace & Clear (Cross-Bank)
+    // MARK: - Audition Manager
 
     private func relocateSlot(from src: AuditionSlotRef, to dst: AuditionSlotRef, statusText: String) {
         guard src != dst,
               src.channelIndex >= 0, src.channelIndex < channels.count,
               dst.channelIndex >= 0, dst.channelIndex < channels.count else { return }
-
         stopChannel(src.channelIndex)
         stopChannel(dst.channelIndex)
-
         let oldDstBuffers = channels[dst.channelIndex].slots[dst.slot.rawValue].layers.compactMap { $0.rawBuffer }
-
         var moved = channels[src.channelIndex].slots[src.slot.rawValue]
         moved.roundRobinCursor = 0
         moved.lastTriggeredLayer = nil
-
         channels[dst.channelIndex].slots[dst.slot.rawValue] = moved
         channels[src.channelIndex].slots[src.slot.rawValue] = .empty()
-
         pushSlotToDSP(channelIndex: src.channelIndex, slot: src.slot)
         pushSlotToDSP(channelIndex: dst.channelIndex, slot: dst.slot)
         for buf in oldDstBuffers { retireBuffer(buf) }
-
         showStatus(statusText)
         scheduleAutosave()
     }
@@ -809,23 +936,16 @@ final class AudioEngine: ObservableObject {
         guard a != b,
               a.channelIndex >= 0, a.channelIndex < channels.count,
               b.channelIndex >= 0, b.channelIndex < channels.count else { return }
-
         stopChannel(a.channelIndex)
         stopChannel(b.channelIndex)
-
         var slotA = channels[a.channelIndex].slots[a.slot.rawValue]
         var slotB = channels[b.channelIndex].slots[b.slot.rawValue]
-        slotA.roundRobinCursor = 0
-        slotA.lastTriggeredLayer = nil
-        slotB.roundRobinCursor = 0
-        slotB.lastTriggeredLayer = nil
-
+        slotA.roundRobinCursor = 0; slotA.lastTriggeredLayer = nil
+        slotB.roundRobinCursor = 0; slotB.lastTriggeredLayer = nil
         channels[a.channelIndex].slots[a.slot.rawValue] = slotB
         channels[b.channelIndex].slots[b.slot.rawValue] = slotA
-
         pushSlotToDSP(channelIndex: a.channelIndex, slot: a.slot)
         pushSlotToDSP(channelIndex: b.channelIndex, slot: b.slot)
-
         showStatus("Swapped \(shortRefLabel(a)) ⇄ \(shortRefLabel(b))")
         scheduleAutosave()
     }
@@ -846,12 +966,11 @@ final class AudioEngine: ObservableObject {
         return "CH\(ref.channelIndex + 1) \(channels[ref.channelIndex].name) [\(ref.slot.label)]"
     }
 
-    // MARK: - Copy / Paste (Sound, Settings, Sound + Settings)
+    // MARK: - Copy / Paste
 
     func copyLayer(scope: CopyScope, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
-
         let layer = channels[channelIndex].slots[slot.rawValue].layers[layerIndex]
         let label = "CH\(channelIndex + 1) \(slot.label) L\(layerIndex + 1)"
 
@@ -867,18 +986,20 @@ final class AudioEngine: ObservableObject {
             loopEnabled: layer.loopEnabled,
             oneShotEnabled: layer.oneShotEnabled
         )
-
         let settingsData = LayerSettingsData(
             eqEnabled: layer.eqEnabled,
             gainTrimDb: layer.gainTrimDb,
+            pan: layer.pan,
             lowShelfFreq: layer.lowShelfFreq,
             lowShelfGain: layer.lowShelfGain,
+            lowShelfQ: layer.lowShelfQ,
             lowShelfHardCut: layer.lowShelfHardCut,
             peakFreq: layer.peakFreq,
             peakGain: layer.peakGain,
             peakQ: layer.peakQ,
             highShelfFreq: layer.highShelfFreq,
             highShelfGain: layer.highShelfGain,
+            highShelfQ: layer.highShelfQ,
             highShelfHardCut: layer.highShelfHardCut,
             pitchEnabled: layer.pitchEnabled,
             pitchSemitones: layer.pitchSemitones,
@@ -907,7 +1028,6 @@ final class AudioEngine: ObservableObject {
     func pasteLayer(scope: CopyScope, channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
-
         var applied = false
         var soundChanged = false
         let sIdx = slot.rawValue
@@ -932,14 +1052,17 @@ final class AudioEngine: ObservableObject {
         if (scope == .settings || scope == .soundAndSettings), let cfg = clipboard.settings {
             channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = cfg.eqEnabled
             channels[channelIndex].slots[sIdx].layers[layerIndex].gainTrimDb = cfg.gainTrimDb
+            channels[channelIndex].slots[sIdx].layers[layerIndex].pan = cfg.pan
             channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfFreq = cfg.lowShelfFreq
             channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfGain = cfg.lowShelfGain
+            channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfQ = cfg.lowShelfQ
             channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfHardCut = cfg.lowShelfHardCut
             channels[channelIndex].slots[sIdx].layers[layerIndex].peakFreq = cfg.peakFreq
             channels[channelIndex].slots[sIdx].layers[layerIndex].peakGain = cfg.peakGain
             channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ = cfg.peakQ
             channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfFreq = cfg.highShelfFreq
             channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfGain = cfg.highShelfGain
+            channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfQ = cfg.highShelfQ
             channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfHardCut = cfg.highShelfHardCut
             channels[channelIndex].slots[sIdx].layers[layerIndex].pitchEnabled = cfg.pitchEnabled
             channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones = cfg.pitchSemitones
@@ -964,7 +1087,7 @@ final class AudioEngine: ObservableObject {
             pushLayerSampleToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
             retireBuffer(oldBuf)
         }
-        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushSlotLayerParamsToDSP(channelIndex: channelIndex, slot: slot)
 
         let target = "CH\(channelIndex + 1) \(slot.label) L\(layerIndex + 1)"
         switch scope {
@@ -980,11 +1103,11 @@ final class AudioEngine: ObservableObject {
         showStatus("Clipboard Cleared")
     }
 
-    // MARK: - Save / Load / Session Persistence (Delegated to KitStorage)
+    // MARK: - Save / Load / Session Persistence
 
     func buildKitState(name: String? = nil) -> KitState {
         KitState(
-            schemaVersion: 5,
+            schemaVersion: 6,
             kitName: name ?? currentKitName,
             savedAt: Date(),
             bpm: bpm,
@@ -995,14 +1118,11 @@ final class AudioEngine: ObservableObject {
         )
     }
 
-    func exportFullStateData() -> Data? {
-        KitStorage.encode(buildKitState())
-    }
+    func exportFullStateData() -> Data? { KitStorage.encode(buildKitState()) }
 
     func importFullStateData(_ data: Data) {
         do {
-            let state = try KitStorage.decode(data)
-            applyKitState(state)
+            applyKitState(try KitStorage.decode(data))
         } catch {
             lastError = "State import error: \(error.localizedDescription)"
         }
@@ -1011,9 +1131,7 @@ final class AudioEngine: ObservableObject {
     func scheduleAutosave() {
         guard !isRestoringState else { return }
         autosaveWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.writeSessionFileAsync()
-        }
+        let work = DispatchWorkItem { [weak self] in self?.writeSessionFileAsync() }
         autosaveWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
     }
@@ -1029,9 +1147,7 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    func refreshSavedKitList() {
-        savedKitNames = storage.listSavedKitNames()
-    }
+    func refreshSavedKitList() { savedKitNames = storage.listSavedKitNames() }
 
     func saveKit(named rawName: String) {
         let snapshot = buildKitState(name: rawName)
@@ -1074,7 +1190,6 @@ final class AudioEngine: ObservableObject {
         stopAll()
         isRestoringState = true
         defer { isRestoringState = false }
-
         let oldBuffers = collectAllRawBuffers()
         channels = makeDefaultChannelArray()
         currentKitName = "SONG KIT"
@@ -1082,11 +1197,9 @@ final class AudioEngine: ObservableObject {
         selectedBank = 0
         selectedChannelId = 0
         globalAuditionSlot = .main
-
         populateDefaultStarterBuffers()
         pushAllStateToDSP()
         for buf in oldBuffers { retireBuffer(buf) }
-
         drumba_dsp_set_meter_channel(dsp, 0)
         resetMeterDisplays()
         writeSessionFileAsync()
@@ -1111,9 +1224,7 @@ final class AudioEngine: ObservableObject {
         for ch in channels {
             for slot in ch.slots {
                 for layer in slot.layers {
-                    if let buf = layer.rawBuffer {
-                        result.append(buf)
-                    }
+                    if let buf = layer.rawBuffer { result.append(buf) }
                 }
             }
         }
@@ -1137,10 +1248,27 @@ final class AudioEngine: ObservableObject {
             rebuilt[chIdx].chokeGroup = savedCh.chokeGroup
             rebuilt[chIdx].outputBus = min(max(savedCh.outputBus, 0), Self.channelCount - 1)
             rebuilt[chIdx].volume = min(max(savedCh.volume, 0.0), 1.0)
+            rebuilt[chIdx].allGainDb = min(max(savedCh.allGainDb, -24.0), 12.0)
             rebuilt[chIdx].pan = min(max(savedCh.pan, -1.0), 1.0)
             rebuilt[chIdx].isMuted = savedCh.isMuted
             rebuilt[chIdx].isSoloed = savedCh.isSoloed
             rebuilt[chIdx].envelopeLocked = savedCh.envelopeLocked
+            rebuilt[chIdx].allAttackMs = min(max(savedCh.allAttackMs, 0.0), 5000.0)
+            rebuilt[chIdx].allHoldMs = min(max(savedCh.allHoldMs, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
+            rebuilt[chIdx].allDecayMs = min(max(savedCh.allDecayMs, 5.0), DrumChannel.fullAllDecaySentinelMs)
+            rebuilt[chIdx].allEqEnabled = savedCh.allEqEnabled
+            rebuilt[chIdx].allLowShelfFreq = min(max(savedCh.allLowShelfFreq, 20.0), 600.0)
+            rebuilt[chIdx].allLowShelfGain = min(max(savedCh.allLowShelfGain, -24.0), 12.0)
+            rebuilt[chIdx].allLowShelfQ = min(max(savedCh.allLowShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
+            rebuilt[chIdx].allLowShelfHardCut = savedCh.allLowShelfHardCut
+            rebuilt[chIdx].allPeakFreq = min(max(savedCh.allPeakFreq, 120.0), 12000.0)
+            rebuilt[chIdx].allPeakGain = min(max(savedCh.allPeakGain, -24.0), 12.0)
+            rebuilt[chIdx].allPeakQ = min(max(savedCh.allPeakQ, 0.3), 4.0)
+            rebuilt[chIdx].allHighShelfFreq = min(max(savedCh.allHighShelfFreq, 2000.0), 18000.0)
+            rebuilt[chIdx].allHighShelfGain = min(max(savedCh.allHighShelfGain, -24.0), 12.0)
+            rebuilt[chIdx].allHighShelfQ = min(max(savedCh.allHighShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
+            rebuilt[chIdx].allHighShelfHardCut = savedCh.allHighShelfHardCut
+            rebuilt[chIdx].allLastTouchedEQBand = savedCh.allLastTouchedEQBand
 
             for sIdx in 0..<AuditionSlot.allCases.count {
                 guard sIdx < savedCh.auditionSlots.count else {
@@ -1165,6 +1293,7 @@ final class AudioEngine: ObservableObject {
                     layer.relativeSampleFile = s.relativeSampleFile
                     layer.syntheticStarterIndex = s.syntheticStarterIndex ?? (s.isSyntheticStarter ? chIdx : nil)
                     layer.isEnabled = s.isEnabled
+                    layer.isSoloed = s.isSoloed
                     layer.eqEnabled = s.eqEnabled
                     layer.pitchEnabled = s.pitchEnabled
                     layer.trimStart = min(max(s.trimStart, 0.0), 0.97)
@@ -1172,6 +1301,7 @@ final class AudioEngine: ObservableObject {
                     layer.loopEnabled = s.loopEnabled
                     layer.reverseEnabled = s.reverseEnabled
                     layer.gainTrimDb = min(max(s.gainTrimDb, -24.0), 12.0)
+                    layer.pan = min(max(s.pan, -1.0), 1.0)
                     layer.pitchSemitones = min(max(s.pitchSemitones, -12.0), 12.0)
                     layer.steppedPitch = s.steppedPitch
                     layer.oneShotEnabled = s.oneShotEnabled
@@ -1180,13 +1310,16 @@ final class AudioEngine: ObservableObject {
                     layer.velocityMax = min(max(s.velocityMax, layer.velocityMin), 127)
                     layer.lowShelfFreq = min(max(s.lowShelfFreq, 20.0), 600.0)
                     layer.lowShelfGain = min(max(s.lowShelfGain, -24.0), 12.0)
+                    layer.lowShelfQ = min(max(s.lowShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
                     layer.lowShelfHardCut = s.lowShelfHardCut
                     layer.peakFreq = min(max(s.peakFreq, 120.0), 12000.0)
                     layer.peakGain = min(max(s.peakGain, -24.0), 12.0)
                     layer.peakQ = min(max(s.peakQ, 0.3), 4.0)
                     layer.highShelfFreq = min(max(s.highShelfFreq, 2000.0), 18000.0)
                     layer.highShelfGain = min(max(s.highShelfGain, -24.0), 12.0)
+                    layer.highShelfQ = min(max(s.highShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
                     layer.highShelfHardCut = s.highShelfHardCut
+                    layer.lastTouchedEQBand = s.lastTouchedEQBand
                     layer.attackMs = min(max(s.attackMs, 0.0), 500.0)
                     layer.holdMs = min(max(s.holdMs, 0.0), ChannelLayer.fullDecaySentinelMs)
 
@@ -1214,10 +1347,7 @@ final class AudioEngine: ObservableObject {
                         }
                     }
 
-                    if layer.rawBuffer == nil {
-                        layer.isEnabled = false
-                    }
-
+                    if layer.rawBuffer == nil { layer.isEnabled = false }
                     slotData.layers[lIdx] = layer
                 }
 
@@ -1245,7 +1375,7 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    // MARK: - Selection, Bypass & Layer Controls
+    // MARK: - Selection, Bypass & Layer Resolution
 
     func selectChannel(_ idx: Int) {
         guard idx >= 0, idx < channels.count else { return }
@@ -1265,7 +1395,6 @@ final class AudioEngine: ObservableObject {
         scheduleAutosave()
     }
 
-    /// Used by the ALL 4-pane grid to pick which layer is shown in ENVELOPE / SAMPLE without leaving ALL mode
     func setEditLayerIndex(_ layerIndex: Int, for channelIndex: Int, slot: AuditionSlot? = nil) {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
@@ -1282,7 +1411,7 @@ final class AudioEngine: ObservableObject {
         if !channels[channelIndex].slots[sIdx].layers[layerIndex].isEnabled {
             drumba_dsp_stop_layer(dsp, Int32(channelIndex), Int32(layerIndex))
         }
-        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushSlotLayerParamsToDSP(channelIndex: channelIndex, slot: slot)
         scheduleAutosave()
     }
 
@@ -1336,27 +1465,31 @@ final class AudioEngine: ObservableObject {
         }
 
         pushLayerSampleToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
-        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        pushSlotLayerParamsToDSP(channelIndex: channelIndex, slot: slot)
         retireBuffer(oldBuf)
         scheduleAutosave()
     }
 
     func activeLayerIndices(for channelIndex: Int, slot: AuditionSlot) -> [Int] {
         guard channelIndex >= 0, channelIndex < channels.count else { return [] }
-        let s = channels[channelIndex].slots[slot.rawValue]
+        let layers = channels[channelIndex].slots[slot.rawValue].layers
+        let anySolo = layers.contains(where: { $0.isSoloed && $0.isEnabled && $0.hasAudio })
         return (0..<Self.layerCount).filter {
-            let l = s.layers[$0]
-            return l.isEnabled && l.hasAudio
+            let l = layers[$0]
+            let soloPass = anySolo ? l.isSoloed : true
+            return l.isEnabled && l.hasAudio && soloPass
         }
     }
 
     private func resolveLayersToTrigger(channelIndex: Int, slot: AuditionSlot, velocity: Float) -> [Int] {
         let sIdx = slot.rawValue
         let slotData = channels[channelIndex].slots[sIdx]
+        let anySolo = slotData.layers.contains(where: { $0.isSoloed && $0.isEnabled && $0.hasAudio })
 
         if slotData.activeLayerIndex >= 0 && slotData.activeLayerIndex < Self.layerCount {
             let l = slotData.layers[slotData.activeLayerIndex]
-            if l.isEnabled && l.hasAudio {
+            let soloPass = anySolo ? l.isSoloed : true
+            if l.isEnabled && l.hasAudio && soloPass {
                 return [slotData.activeLayerIndex]
             }
             if slot != globalAuditionSlot, let primary = slotData.primaryLayerIndex,
@@ -1372,19 +1505,13 @@ final class AudioEngine: ObservableObject {
         switch slotData.layerPlayMode {
         case .stack:
             return active
-
         case .cycle:
             let pickIndex = slotData.roundRobinCursor % active.count
             let chosenLayer = active[pickIndex]
             channels[channelIndex].slots[sIdx].roundRobinCursor = (pickIndex + 1) % active.count
             return [chosenLayer]
-
         case .random:
-            if let chosen = active.randomElement() {
-                return [chosen]
-            }
-            return []
-
+            return active.randomElement().map { [$0] } ?? []
         case .randomNoRepeat:
             let pool: [Int]
             if active.count > 1, let last = slotData.lastTriggeredLayer {
@@ -1393,11 +1520,7 @@ final class AudioEngine: ObservableObject {
             } else {
                 pool = active
             }
-            if let chosen = pool.randomElement() {
-                return [chosen]
-            }
-            return []
-
+            return pool.randomElement().map { [$0] } ?? []
         case .velocity:
             if slotData.autoSplitVelocity {
                 let bucket = min(active.count - 1, max(0, Int(velocity * Float(active.count))))
@@ -1412,7 +1535,7 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    // MARK: - 60 FPS Lock-Free Metering, FFT Spectrum & Performance Telemetry
+    // MARK: - 60 FPS Lock-Free Metering, FFT Spectrum & Telemetry
 
     private func resetSelectedStripMeterDisplays() {
         for i in 0..<smoothedBars.count { smoothedBars[i] = 0.0 }
@@ -1424,6 +1547,9 @@ final class AudioEngine: ObservableObject {
 
     private func resetMeterDisplays() {
         resetSelectedStripMeterDisplays()
+        meters.masterLevel = 0.0
+        meters.masterLevelL = 0.0
+        meters.masterLevelR = 0.0
         for i in 0..<chMeterScratch.count { chMeterScratch[i] = 0.0 }
         meters.channelLevels = chMeterScratch
     }
@@ -1431,25 +1557,26 @@ final class AudioEngine: ObservableObject {
     fileprivate func pollMetersAndTelemetry() {
         flushRetiredBuffers()
 
-        // Selected channel stereo L/R strip meter
         var rawL: Float = 0.0
         var rawR: Float = 0.0
         drumba_dsp_read_meter_stereo(dsp, &rawL, &rawR)
         let cleanL: Float = rawL < 0.001 ? 0.0 : rawL
         let cleanR: Float = rawR < 0.001 ? 0.0 : rawR
         let peakLR = max(cleanL, cleanR)
+        if abs(meters.levelL - cleanL) > 0.002 || (cleanL == 0.0 && meters.levelL != 0.0) { meters.levelL = cleanL }
+        if abs(meters.levelR - cleanR) > 0.002 || (cleanR == 0.0 && meters.levelR != 0.0) { meters.levelR = cleanR }
+        if abs(meters.level - peakLR) > 0.002 || (peakLR == 0.0 && meters.level != 0.0) { meters.level = peakLR }
 
-        if abs(meters.levelL - cleanL) > 0.002 || (cleanL == 0.0 && meters.levelL != 0.0) {
-            meters.levelL = cleanL
-        }
-        if abs(meters.levelR - cleanR) > 0.002 || (cleanR == 0.0 && meters.levelR != 0.0) {
-            meters.levelR = cleanR
-        }
-        if abs(meters.level - peakLR) > 0.002 || (peakLR == 0.0 && meters.level != 0.0) {
-            meters.level = peakLR
-        }
+        var rawML: Float = 0.0
+        var rawMR: Float = 0.0
+        drumba_dsp_read_master_meter_stereo(dsp, &rawML, &rawMR)
+        let cleanML: Float = rawML < 0.001 ? 0.0 : rawML
+        let cleanMR: Float = rawMR < 0.001 ? 0.0 : rawMR
+        let peakMLR = max(cleanML, cleanMR)
+        if abs(meters.masterLevelL - cleanML) > 0.002 || (cleanML == 0.0 && meters.masterLevelL != 0.0) { meters.masterLevelL = cleanML }
+        if abs(meters.masterLevelR - cleanMR) > 0.002 || (cleanMR == 0.0 && meters.masterLevelR != 0.0) { meters.masterLevelR = cleanMR }
+        if abs(meters.masterLevel - peakMLR) > 0.002 || (peakMLR == 0.0 && meters.masterLevel != 0.0) { meters.masterLevel = peakMLR }
 
-        // All 16 per-channel mini VU meters (zero-allocation scratch read + idle change gate)
         drumba_dsp_read_channel_meters(dsp, &chMeterScratch, Int32(Self.channelCount))
         var anyChChanged = false
         for i in 0..<Self.channelCount {
@@ -1460,9 +1587,7 @@ final class AudioEngine: ObservableObject {
                 anyChChanged = true
             }
         }
-        if anyChChanged {
-            meters.channelLevels = chMeterScratch
-        }
+        if anyChChanged { meters.channelLevels = chMeterScratch }
 
         perfPollCounter += 1
         if perfPollCounter >= 10 {
@@ -1472,17 +1597,13 @@ final class AudioEngine: ObservableObject {
         }
 
         guard centerViewMode == .preEQ, let setup = fftSetup else { return }
-
         let readCount = Int(drumba_dsp_read_meter_ring(dsp, &tapMono, Int32(Self.fftSize)))
         guard readCount == Self.fftSize else { return }
 
-        // Skip FFT work completely when both ring buffer and bar display are silent
         var ringPeak: Float = 0.0
         vDSP_maxmgv(tapMono, 1, &ringPeak, vDSP_Length(Self.fftSize))
         let anyBarLit = smoothedBars.contains(where: { $0 > 0.002 })
-        if ringPeak < 1e-6 && !anyBarLit {
-            return
-        }
+        if ringPeak < 1e-6 && !anyBarLit { return }
 
         let halfSize = Self.fftSize / 2
         vDSP_vmul(tapMono, 1, hannWindow, 1, &tapWindowed, 1, vDSP_Length(Self.fftSize))
@@ -1513,7 +1634,6 @@ final class AudioEngine: ObservableObject {
             let t1 = Float(bar + 1) / Float(Self.spectrumBarCount)
             let f0 = minHz * pow(maxHz / minHz, t0)
             let f1 = minHz * pow(maxHz / minHz, t1)
-
             let idx0 = max(1, min(halfSize - 1, Int(f0 / nyquist * Float(halfSize))))
             let idx1 = max(idx0 + 1, min(halfSize, Int(ceil(f1 / nyquist * Float(halfSize)))))
 
@@ -1545,7 +1665,6 @@ final class AudioEngine: ObservableObject {
             let size = vm_size_t(Int(threadCount) * MemoryLayout<thread_t>.stride)
             vm_deallocate(mach_task_self_, vm_address_t(bitPattern: threads), size)
         }
-
         var totalUsage: Float = 0.0
         for i in 0..<Int(threadCount) {
             var info = thread_basic_info()
@@ -1562,7 +1681,7 @@ final class AudioEngine: ObservableObject {
         return totalUsage
     }
 
-    // MARK: - Triggering, Sample-Accurate Stacking, Offset & Choke Groups
+    // MARK: - Triggering, Offset & Choke Groups
 
     func triggerChannel(
         _ channelIndex: Int,
@@ -1571,10 +1690,7 @@ final class AudioEngine: ObservableObject {
         sampleOffset: Int32 = 0
     ) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
-
-        if attachHardwareOutput && !engine.isRunning {
-            startEngineIfNeeded()
-        }
+        if attachHardwareOutput && !engine.isRunning { startEngineIfNeeded() }
 
         let slot = slotOverride ?? globalAuditionSlot
         let sIdx = slot.rawValue
@@ -1585,14 +1701,10 @@ final class AudioEngine: ObservableObject {
 
         let targets = resolveLayersToTrigger(channelIndex: channelIndex, slot: slot, velocity: clampedVel)
         channels[channelIndex].slots[sIdx].lastVelocity = midiVel
-
         guard !targets.isEmpty else { return }
 
         var layerMask: UInt32 = 0
-        for lIdx in targets {
-            layerMask |= (1 << UInt32(lIdx))
-        }
-
+        for lIdx in targets { layerMask |= (1 << UInt32(lIdx)) }
         let velGain = slotData.velocityToVolume ? max(0.04, pow(clampedVel, 1.8)) : 1.0
 
         drumba_dsp_trigger_layers(
@@ -1618,7 +1730,6 @@ final class AudioEngine: ObservableObject {
             }
         }
 
-        // Pad flashes immediately; each layer badge flashes when its Offset delay fires
         let token = (flashTokens[channelIndex] ?? 0) + 1
         flashTokens[channelIndex] = token
         activePads.insert(channelIndex)
@@ -1644,7 +1755,6 @@ final class AudioEngine: ObservableObject {
                     self.activeLayerFlash[channelIndex] = cur.isEmpty ? nil : cur
                 }
             }
-
             if delaySec < 0.002 {
                 fireFlash()
             } else {
@@ -1662,9 +1772,7 @@ final class AudioEngine: ObservableObject {
     }
 
     func stopAll() {
-        for i in 0..<channels.count {
-            flashTokens[i] = (flashTokens[i] ?? 0) + 1
-        }
+        for i in 0..<channels.count { flashTokens[i] = (flashTokens[i] ?? 0) + 1 }
         activePads.removeAll()
         activeLayerFlash.removeAll()
         drumba_dsp_stop_all(dsp)
@@ -1679,10 +1787,30 @@ final class AudioEngine: ObservableObject {
             let audible = anySolo ? (ch.isSoloed && !ch.isMuted) : !ch.isMuted
             var params = DrumbaChannelParams()
             params.gain = audible ? Self.faderGain(for: ch.volume) : 0.0
+            params.allGainDb = ch.allGainDb
             params.pan = min(max(ch.pan, -1.0), 1.0)
             params.chokeGroup = Int32(ch.chokeGroup ?? 0)
             params.outputBus = Int32(ch.outputBus)
             params.monoRetrigger = ch.slots[globalAuditionSlot.rawValue].monoRetrigger
+
+            params.allAttackMs = Float(ch.allAttackMs)
+            params.allHoldMs = Float(ch.allHoldMs)
+            params.allDecayMs = Float(ch.allDecayMs)
+            params.allIsFullDecay = ch.allIsFullDecay
+
+            params.allEqEnabled = ch.allEqEnabled
+            params.allLowShelfFreq = ch.allLowShelfFreq
+            params.allLowShelfGain = ch.allLowShelfGain
+            params.allLowShelfQ = ch.allLowShelfQ
+            params.allLowShelfHardCut = ch.allLowShelfHardCut
+            params.allPeakFreq = ch.allPeakFreq
+            params.allPeakGain = ch.allPeakGain
+            params.allPeakQ = ch.allPeakQ
+            params.allHighShelfFreq = ch.allHighShelfFreq
+            params.allHighShelfGain = ch.allHighShelfGain
+            params.allHighShelfQ = ch.allHighShelfQ
+            params.allHighShelfHardCut = ch.allHighShelfHardCut
+
             drumba_dsp_set_channel_params(dsp, Int32(i), params)
         }
     }
@@ -1693,19 +1821,15 @@ final class AudioEngine: ObservableObject {
         guard let buffer = buffer,
               let data = buffer.floatChannelData?[0],
               buffer.frameLength > 0 else { return [] }
-
         let total = Int(buffer.frameLength)
         let samplesPerBin = max(1, total / binCount)
         var result: [Float] = []
         result.reserveCapacity(binCount)
-
         for i in 0..<binCount {
             let start = i * samplesPerBin
             let end = min(total, start + samplesPerBin)
             var peak: Float = 0.0
-            if start < end {
-                vDSP_maxmgv(data.advanced(by: start), 1, &peak, vDSP_Length(end - start))
-            }
+            if start < end { vDSP_maxmgv(data.advanced(by: start), 1, &peak, vDSP_Length(end - start)) }
             result.append(min(1.0, peak))
         }
         return result
@@ -1722,12 +1846,9 @@ final class AudioEngine: ObservableObject {
                 return nil
             }
             try file.read(into: srcBuffer)
-
-            // Keep native sample rate and mono/stereo layout directly (zero resampling overhead)
             if srcFormat.commonFormat == .pcmFormatFloat32 && !srcFormat.isInterleaved && srcFormat.channelCount >= 1 {
                 return srcBuffer
             }
-
             let targetChannels: AVAudioChannelCount = srcFormat.channelCount > 1 ? 2 : 1
             guard let targetFormat = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
@@ -1739,19 +1860,12 @@ final class AudioEngine: ObservableObject {
                 lastError = "Could not create audio converter."
                 return nil
             }
-
             var supplied = false
             var convError: NSError?
             let status = converter.convert(to: outBuffer, error: &convError) { _, outStatus in
-                if supplied {
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
-                supplied = true
-                outStatus.pointee = .haveData
-                return srcBuffer
+                if supplied { outStatus.pointee = .endOfStream; return nil }
+                supplied = true; outStatus.pointee = .haveData; return srcBuffer
             }
-
             if status == .error || outBuffer.frameLength == 0 {
                 lastError = "Convert error: \(convError?.localizedDescription ?? "Unknown")"
                 return nil
@@ -1766,21 +1880,12 @@ final class AudioEngine: ObservableObject {
     func loadWavFile(at url: URL, toChannel chIdx: Int, slot: AuditionSlot, layer lIdx: Int) {
         let sIdx = slot.rawValue
         guard chIdx >= 0, chIdx < channels.count, lIdx >= 0, lIdx < Self.layerCount else { return }
-
         let localURL: URL
-        do {
-            localURL = try storage.copySampleToSandbox(from: url)
-        } catch {
-            lastError = "Sample copy error: \(error.localizedDescription)"
-            return
-        }
-
-        guard let loaded = readAudioFile(at: localURL) else {
-            return
-        }
+        do { localURL = try storage.copySampleToSandbox(from: url) }
+        catch { lastError = "Sample copy error: \(error.localizedDescription)"; return }
+        guard let loaded = readAudioFile(at: localURL) else { return }
 
         let oldBuf = channels[chIdx].slots[sIdx].layers[lIdx].rawBuffer
-
         channels[chIdx].slots[sIdx].layers[lIdx].rawBuffer = loaded
         channels[chIdx].slots[sIdx].layers[lIdx].waveformBins =
             Self.computeWaveformBins(from: loaded, binCount: Self.waveformBinCount)
@@ -1798,7 +1903,7 @@ final class AudioEngine: ObservableObject {
         }
 
         pushLayerSampleToDSP(channelIndex: chIdx, slot: slot, layerIndex: lIdx)
-        pushLayerParamsToDSP(channelIndex: chIdx, slot: slot, layerIndex: lIdx)
+        pushSlotLayerParamsToDSP(channelIndex: chIdx, slot: slot)
         retireBuffer(oldBuf)
 
         lastError = nil
@@ -1806,100 +1911,45 @@ final class AudioEngine: ObservableObject {
         scheduleAutosave()
     }
 
-    // MARK: - 16 Distinct Stereo Starter Hits
-
     private func makeSyntheticSample(for index: Int, format: AVAudioFormat) -> AVAudioPCMBuffer? {
         let sr = format.sampleRate
         let duration: Double
         switch index {
-        case 0: duration = 0.28
-        case 1: duration = 0.19
-        case 2: duration = 0.34
-        case 3: duration = 0.07
-        case 4: duration = 0.08
-        case 5: duration = 0.22
-        case 6: duration = 0.26
-        case 7: duration = 0.55
-        case 8: duration = 0.65
-        case 9: duration = 0.17
-        case 10: duration = 0.15
-        case 11: duration = 0.14
-        case 12: duration = 0.09
-        case 13: duration = 0.24
-        case 14: duration = 0.60
-        default: duration = 0.45
+        case 0: duration = 0.28; case 1: duration = 0.19; case 2: duration = 0.34; case 3: duration = 0.07
+        case 4: duration = 0.08; case 5: duration = 0.22; case 6: duration = 0.26; case 7: duration = 0.55
+        case 8: duration = 0.65; case 9: duration = 0.17; case 10: duration = 0.15; case 11: duration = 0.14
+        case 12: duration = 0.09; case 13: duration = 0.24; case 14: duration = 0.60; default: duration = 0.45
         }
-
         let frameCount = AVAudioFrameCount(sr * duration)
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
-              let left = buffer.floatChannelData?[0],
-              let right = buffer.floatChannelData?[1] else {
-            return nil
-        }
+              let left = buffer.floatChannelData?[0], let right = buffer.floatChannelData?[1] else { return nil }
         buffer.frameLength = frameCount
-
-        var phase = 0.0
-        var phase2 = 0.0
+        var phase = 0.0, phase2 = 0.0
         var seed: UInt64 = 987654321 + UInt64(index) * 7919
-
         func nextNoise() -> Double {
             seed = seed &* 6364136223846793005 &+ 1442695040888963407
             return Double(Int64(bitPattern: seed) >> 33) / Double(Int32.max)
         }
-
         for frame in 0..<Int(frameCount) {
             let t = Double(frame) / sr
             var sample = 0.0
-
             switch index {
-            case 0:
-                let f = 48.0 + 115.0 * exp(-t * 30.0)
-                phase += (2.0 * .pi * f) / sr
-                sample = sin(phase) * exp(-t * 13.0) * 0.85
-            case 1:
-                phase += (2.0 * .pi * 195.0) / sr
-                sample = (sin(phase) * exp(-t * 28.0) * 0.45 + nextNoise() * exp(-t * 16.0) * 0.55) * 0.78
-            case 2:
-                sample = nextNoise() * exp(-t * 8.5) * 0.45
-            case 3:
-                sample = nextNoise() * exp(-t * 58.0) * 0.48
-            case 4:
-                phase += (2.0 * .pi * 860.0) / sr
-                sample = (sin(phase) * 0.7 + nextNoise() * 0.3) * exp(-t * 48.0) * 0.72
-            case 5:
-                phase += (2.0 * .pi * 540.0) / sr
-                phase2 += (2.0 * .pi * 800.0) / sr
-                sample = ((sin(phase) > 0 ? 0.5 : -0.5) + (sin(phase2) > 0 ? 0.5 : -0.5)) * exp(-t * 16.0) * 0.35
-            case 6:
-                let f = 110.0 + 75.0 * exp(-t * 18.0)
-                phase += (2.0 * .pi * f) / sr
-                sample = sin(phase) * exp(-t * 11.0) * 0.8
-            case 7, 14, 15:
-                let decay = index == 15 ? 6.5 : 4.2
-                sample = nextNoise() * exp(-t * decay) * 0.42
-            case 8:
-                let f = 41.0 + 50.0 * exp(-t * 16.0)
-                phase += (2.0 * .pi * f) / sr
-                sample = tanh(sin(phase) * 1.45) * exp(-t * 3.8) * 0.85
-            case 9:
-                let burst = (t < 0.024) ? 0.6 : 1.0
-                sample = nextNoise() * exp(-t * 21.0) * burst * 0.72
-            case 10, 11:
-                let baseF = index == 10 ? 290.0 : 410.0
-                let f = baseF + 160.0 * exp(-t * 24.0)
-                phase += (2.0 * .pi * f) / sr
-                sample = sin(phase) * exp(-t * 19.0) * 0.72
-            case 12:
-                sample = nextNoise() * min(1.0, t / 0.015) * exp(-t * 36.0) * 0.45
-            default:
-                let f = 185.0 + 90.0 * exp(-t * 22.0)
-                phase += (2.0 * .pi * f) / sr
-                sample = sin(phase) * exp(-t * 13.0) * 0.78
+            case 0: let f = 48.0 + 115.0 * exp(-t * 30.0); phase += (2.0 * .pi * f) / sr; sample = sin(phase) * exp(-t * 13.0) * 0.85
+            case 1: phase += (2.0 * .pi * 195.0) / sr; sample = (sin(phase) * exp(-t * 28.0) * 0.45 + nextNoise() * exp(-t * 16.0) * 0.55) * 0.78
+            case 2: sample = nextNoise() * exp(-t * 8.5) * 0.45
+            case 3: sample = nextNoise() * exp(-t * 58.0) * 0.48
+            case 4: phase += (2.0 * .pi * 860.0) / sr; sample = (sin(phase) * 0.7 + nextNoise() * 0.3) * exp(-t * 48.0) * 0.72
+            case 5: phase += (2.0 * .pi * 540.0) / sr; phase2 += (2.0 * .pi * 800.0) / sr; sample = ((sin(phase) > 0 ? 0.5 : -0.5) + (sin(phase2) > 0 ? 0.5 : -0.5)) * exp(-t * 16.0) * 0.35
+            case 6: let f = 110.0 + 75.0 * exp(-t * 18.0); phase += (2.0 * .pi * f) / sr; sample = sin(phase) * exp(-t * 11.0) * 0.8
+            case 7, 14, 15: let decay = index == 15 ? 6.5 : 4.2; sample = nextNoise() * exp(-t * decay) * 0.42
+            case 8: let f = 41.0 + 50.0 * exp(-t * 16.0); phase += (2.0 * .pi * f) / sr; sample = tanh(sin(phase) * 1.45) * exp(-t * 3.8) * 0.85
+            case 9: let burst = (t < 0.024) ? 0.6 : 1.0; sample = nextNoise() * exp(-t * 21.0) * burst * 0.72
+            case 10, 11: let baseF = index == 10 ? 290.0 : 410.0; let f = baseF + 160.0 * exp(-t * 24.0); phase += (2.0 * .pi * f) / sr; sample = sin(phase) * exp(-t * 19.0) * 0.72
+            case 12: sample = nextNoise() * min(1.0, t / 0.015) * exp(-t * 36.0) * 0.45
+            default: let f = 185.0 + 90.0 * exp(-t * 22.0); phase += (2.0 * .pi * f) / sr; sample = sin(phase) * exp(-t * 13.0) * 0.78
             }
-
             let val = Float(sample)
-            left[frame] = val
-            right[frame] = val
+            left[frame] = val; right[frame] = val
         }
         return buffer
     }

@@ -9,6 +9,16 @@ enum DrumbaConstants {
     static let spectrumBarCount = 32
     static let waveformBinCount = 100
     static let maxOffsetMs: Double = 500.0
+    static let maxAllEnvelopeSpanMs: Double = 30_000.0
+    static let defaultShelfQ: Float = 0.71
+    static let minShelfQ: Float = 0.35
+    static let maxShelfQ: Float = 2.0
+}
+
+enum EQBandTarget: String, CaseIterable, Codable {
+    case lowShelf
+    case peak
+    case highShelf
 }
 
 enum AuditionSlot: Int, CaseIterable, Identifiable, Codable {
@@ -89,14 +99,17 @@ struct LayerSoundData {
 struct LayerSettingsData {
     var eqEnabled: Bool
     var gainTrimDb: Float
+    var pan: Float
     var lowShelfFreq: Float
     var lowShelfGain: Float
+    var lowShelfQ: Float
     var lowShelfHardCut: Bool
     var peakFreq: Float
     var peakGain: Float
     var peakQ: Float
     var highShelfFreq: Float
     var highShelfGain: Float
+    var highShelfQ: Float
     var highShelfHardCut: Bool
     var pitchEnabled: Bool
     var pitchSemitones: Float
@@ -136,6 +149,7 @@ struct ChannelLayer {
     var waveformBins: [Float] = []
 
     var isEnabled: Bool = false
+    var isSoloed: Bool = false
     var eqEnabled: Bool = false
     var pitchEnabled: Bool = false
 
@@ -144,40 +158,35 @@ struct ChannelLayer {
     var loopEnabled: Bool = false
     var reverseEnabled: Bool = false
     var gainTrimDb: Float = 0.0
+    var pan: Float = 0.0
     var pitchSemitones: Float = 0.0
     var steppedPitch: Bool = false
     var oneShotEnabled: Bool = true
-    var offsetMs: Double = 0.0 // Unipolar delayed trigger: 0..500 ms
+    var offsetMs: Double = 0.0
 
     var velocityMin: Int = 1
     var velocityMax: Int = 127
 
     var lowShelfFreq: Float = 80.0
     var lowShelfGain: Float = 0.0
+    var lowShelfQ: Float = DrumbaConstants.defaultShelfQ
     var lowShelfHardCut: Bool = false
     var peakFreq: Float = 1200.0
     var peakGain: Float = 0.0
     var peakQ: Float = 1.2
     var highShelfFreq: Float = 8500.0
     var highShelfGain: Float = 0.0
+    var highShelfQ: Float = DrumbaConstants.defaultShelfQ
     var highShelfHardCut: Bool = false
+    var lastTouchedEQBand: EQBandTarget = .peak
 
     var attackMs: Double = 0.0
     var holdMs: Double = 0.0
     var decayMs: Double = ChannelLayer.fullDecaySentinelMs
 
-    /// Compatibility alias (zero extra RAM: DSP reads rawBuffer live with trim/reverse/AHD)
-    var renderedBuffer: AVAudioPCMBuffer? {
-        rawBuffer
-    }
-
-    var hasAudio: Bool {
-        rawBuffer != nil
-    }
-
-    var isFullDecay: Bool {
-        decayMs >= (ChannelLayer.fullDecaySentinelMs - 5.0)
-    }
+    var renderedBuffer: AVAudioPCMBuffer? { rawBuffer }
+    var hasAudio: Bool { rawBuffer != nil }
+    var isFullDecay: Bool { decayMs >= (ChannelLayer.fullDecaySentinelMs - 5.0) }
 
     var rawDurationMs: Double {
         guard let buf = rawBuffer else { return 250.0 }
@@ -232,38 +241,70 @@ struct AuditionSlotData {
         return layers.firstIndex(where: { $0.hasAudio })
     }
 
-    var hasAudio: Bool {
-        primaryLayerIndex != nil
-    }
-
+    var hasAudio: Bool { primaryLayerIndex != nil }
     var primarySampleName: String {
         guard let idx = primaryLayerIndex else { return "Empty" }
         return layers[idx].sampleName
     }
-
     var primaryWaveformBins: [Float] {
         guard let idx = primaryLayerIndex else { return [] }
         return layers[idx].waveformBins
     }
-
     var activeLayerCount: Int {
         layers.filter { $0.isEnabled && $0.hasAudio }.count
     }
 }
 
 struct DrumChannel: Identifiable {
+    static let fullAllDecaySentinelMs: Double = DrumbaConstants.maxAllEnvelopeSpanMs
+
     let id: Int
     var name: String
     let colorHex: String
     var chokeGroup: Int?
     var outputBus: Int
     var volume: Float = DrumbaConstants.unityFaderPosition
+    var allGainDb: Float = 0.0
     var pan: Float = 0.0
     var isMuted: Bool = false
     var isSoloed: Bool = false
     var envelopeLocked: Bool = false
 
+    // Non-destructive ALL AHD envelope (gates summed 4-layer bus)
+    var allAttackMs: Double = 0.0
+    var allHoldMs: Double = 0.0
+    var allDecayMs: Double = DrumChannel.fullAllDecaySentinelMs
+
+    // Independent ALL 3-band Pre-EQ (5th EQ per channel)
+    var allEqEnabled: Bool = false
+    var allLowShelfFreq: Float = 80.0
+    var allLowShelfGain: Float = 0.0
+    var allLowShelfQ: Float = DrumbaConstants.defaultShelfQ
+    var allLowShelfHardCut: Bool = false
+    var allPeakFreq: Float = 1200.0
+    var allPeakGain: Float = 0.0
+    var allPeakQ: Float = 1.2
+    var allHighShelfFreq: Float = 8500.0
+    var allHighShelfGain: Float = 0.0
+    var allHighShelfQ: Float = DrumbaConstants.defaultShelfQ
+    var allHighShelfHardCut: Bool = false
+    var allLastTouchedEQBand: EQBandTarget = .peak
+
     var slots: [AuditionSlotData] = (0..<4).map { _ in AuditionSlotData.empty() }
+
+    var allIsFullDecay: Bool {
+        allDecayMs >= (Self.fullAllDecaySentinelMs - 5.0)
+    }
+
+    func allEnvelopeSpanMs(for slot: AuditionSlot) -> Double {
+        let slotData = slots[slot.rawValue]
+        var maxEndMs: Double = 250.0
+        for layer in slotData.layers where layer.hasAudio {
+            let endMs = layer.trimmedDurationMs + layer.offsetMs
+            if endMs > maxEndMs { maxEndMs = endMs }
+        }
+        return min(max(maxEndMs, 50.0), DrumbaConstants.maxAllEnvelopeSpanMs)
+    }
 }
 
 enum CenterViewMode {
@@ -277,13 +318,16 @@ final class MeterStore: ObservableObject {
     @Published var level: Float = 0.0
     @Published var levelL: Float = 0.0
     @Published var levelR: Float = 0.0
+    @Published var masterLevel: Float = 0.0
+    @Published var masterLevelL: Float = 0.0
+    @Published var masterLevelR: Float = 0.0
     @Published var channelLevels: [Float] = Array(repeating: 0.0, count: DrumbaConstants.channelCount)
     @Published var spectrumBars: [Float] = Array(repeating: 0.0, count: DrumbaConstants.spectrumBarCount)
     @Published var dspLoad: Float = 0.0
     @Published var cpuUsage: Float = 0.0
 }
 
-// MARK: - Audio Taper & Conversion Math (Shared Between UI, Engine & AUv3)
+// MARK: - Audio Taper & Conversion Math
 
 enum DrumbaMath {
     static func faderGain(for normalized: Float) -> Float {
@@ -319,14 +363,13 @@ enum DrumbaMath {
         return Float(min(max(bw, 0.05), 5.0))
     }
 
-    /// Mirrors DrumbaDSP.c AHD decay slope so the waveform overlay matches audio output
     static func ahdDecayGain(progress p: Double) -> Double {
         let cp = min(max(p, 0.0), 1.0)
         return pow(1.0 - cp, 2.2)
     }
 }
 
-// MARK: - Codable Save State Schema v5 (AHD Envelope + Offset, Legacy-Compatible)
+// MARK: - Codable Save State Schema v6 (Per-Layer Pan, Shelf Q, ALL AHD & ALL Pre-EQ)
 
 struct LayerState: Codable {
     var sampleName: String
@@ -335,6 +378,7 @@ struct LayerState: Codable {
     var syntheticStarterIndex: Int?
 
     var isEnabled: Bool
+    var isSoloed: Bool
     var eqEnabled: Bool
     var pitchEnabled: Bool
 
@@ -343,6 +387,7 @@ struct LayerState: Codable {
     var loopEnabled: Bool
     var reverseEnabled: Bool
     var gainTrimDb: Float
+    var pan: Float
     var pitchSemitones: Float
     var steppedPitch: Bool
     var oneShotEnabled: Bool
@@ -353,13 +398,16 @@ struct LayerState: Codable {
 
     var lowShelfFreq: Float
     var lowShelfGain: Float
+    var lowShelfQ: Float
     var lowShelfHardCut: Bool
     var peakFreq: Float
     var peakGain: Float
     var peakQ: Float
     var highShelfFreq: Float
     var highShelfGain: Float
+    var highShelfQ: Float
     var highShelfHardCut: Bool
+    var lastTouchedEQBand: EQBandTarget
 
     var attackMs: Double
     var holdMs: Double
@@ -375,6 +423,7 @@ struct LayerState: Codable {
         self.isSyntheticStarter = layer.syntheticStarterIndex != nil
         self.syntheticStarterIndex = layer.syntheticStarterIndex
         self.isEnabled = layer.isEnabled
+        self.isSoloed = layer.isSoloed
         self.eqEnabled = layer.eqEnabled
         self.pitchEnabled = layer.pitchEnabled
         self.trimStart = layer.trimStart
@@ -382,6 +431,7 @@ struct LayerState: Codable {
         self.loopEnabled = layer.loopEnabled
         self.reverseEnabled = layer.reverseEnabled
         self.gainTrimDb = layer.gainTrimDb
+        self.pan = layer.pan
         self.pitchSemitones = layer.pitchSemitones
         self.steppedPitch = layer.steppedPitch
         self.oneShotEnabled = layer.oneShotEnabled
@@ -390,13 +440,16 @@ struct LayerState: Codable {
         self.velocityMax = layer.velocityMax
         self.lowShelfFreq = layer.lowShelfFreq
         self.lowShelfGain = layer.lowShelfGain
+        self.lowShelfQ = layer.lowShelfQ
         self.lowShelfHardCut = layer.lowShelfHardCut
         self.peakFreq = layer.peakFreq
         self.peakGain = layer.peakGain
         self.peakQ = layer.peakQ
         self.highShelfFreq = layer.highShelfFreq
         self.highShelfGain = layer.highShelfGain
+        self.highShelfQ = layer.highShelfQ
         self.highShelfHardCut = layer.highShelfHardCut
+        self.lastTouchedEQBand = layer.lastTouchedEQBand
         self.attackMs = layer.attackMs
         self.holdMs = layer.holdMs
         self.decayMs = layer.decayMs
@@ -408,12 +461,14 @@ struct LayerState: Codable {
         self.relativeSampleFile = try c.decodeIfPresent(String.self, forKey: .relativeSampleFile)
         self.syntheticStarterIndex = try c.decodeIfPresent(Int.self, forKey: .syntheticStarterIndex)
         self.isSyntheticStarter = try c.decodeIfPresent(Bool.self, forKey: .isSyntheticStarter) ?? (self.syntheticStarterIndex != nil)
+        self.isSoloed = try c.decodeIfPresent(Bool.self, forKey: .isSoloed) ?? false
 
         self.trimStart = try c.decodeIfPresent(Double.self, forKey: .trimStart) ?? 0.0
         self.trimEnd = try c.decodeIfPresent(Double.self, forKey: .trimEnd) ?? 1.0
         self.loopEnabled = try c.decodeIfPresent(Bool.self, forKey: .loopEnabled) ?? false
         self.reverseEnabled = try c.decodeIfPresent(Bool.self, forKey: .reverseEnabled) ?? false
         self.gainTrimDb = try c.decodeIfPresent(Float.self, forKey: .gainTrimDb) ?? 0.0
+        self.pan = try c.decodeIfPresent(Float.self, forKey: .pan) ?? 0.0
         self.pitchSemitones = try c.decodeIfPresent(Float.self, forKey: .pitchSemitones) ?? 0.0
         self.steppedPitch = try c.decodeIfPresent(Bool.self, forKey: .steppedPitch) ?? false
         self.oneShotEnabled = try c.decodeIfPresent(Bool.self, forKey: .oneShotEnabled) ?? true
@@ -424,13 +479,16 @@ struct LayerState: Codable {
 
         self.lowShelfFreq = try c.decodeIfPresent(Float.self, forKey: .lowShelfFreq) ?? 80.0
         self.lowShelfGain = try c.decodeIfPresent(Float.self, forKey: .lowShelfGain) ?? 0.0
+        self.lowShelfQ = try c.decodeIfPresent(Float.self, forKey: .lowShelfQ) ?? DrumbaConstants.defaultShelfQ
         self.lowShelfHardCut = try c.decodeIfPresent(Bool.self, forKey: .lowShelfHardCut) ?? false
         self.peakFreq = try c.decodeIfPresent(Float.self, forKey: .peakFreq) ?? 1200.0
         self.peakGain = try c.decodeIfPresent(Float.self, forKey: .peakGain) ?? 0.0
         self.peakQ = try c.decodeIfPresent(Float.self, forKey: .peakQ) ?? 1.2
         self.highShelfFreq = try c.decodeIfPresent(Float.self, forKey: .highShelfFreq) ?? 8500.0
         self.highShelfGain = try c.decodeIfPresent(Float.self, forKey: .highShelfGain) ?? 0.0
+        self.highShelfQ = try c.decodeIfPresent(Float.self, forKey: .highShelfQ) ?? DrumbaConstants.defaultShelfQ
         self.highShelfHardCut = try c.decodeIfPresent(Bool.self, forKey: .highShelfHardCut) ?? false
+        self.lastTouchedEQBand = try c.decodeIfPresent(EQBandTarget.self, forKey: .lastTouchedEQBand) ?? .peak
 
         self.attackMs = try c.decodeIfPresent(Double.self, forKey: .attackMs) ?? 0.0
         self.holdMs = try c.decodeIfPresent(Double.self, forKey: .holdMs) ?? 0.0
@@ -495,10 +553,27 @@ struct ChannelState: Codable {
     var chokeGroup: Int?
     var outputBus: Int
     var volume: Float
+    var allGainDb: Float
     var pan: Float
     var isMuted: Bool
     var isSoloed: Bool
     var envelopeLocked: Bool
+    var allAttackMs: Double
+    var allHoldMs: Double
+    var allDecayMs: Double
+    var allEqEnabled: Bool
+    var allLowShelfFreq: Float
+    var allLowShelfGain: Float
+    var allLowShelfQ: Float
+    var allLowShelfHardCut: Bool
+    var allPeakFreq: Float
+    var allPeakGain: Float
+    var allPeakQ: Float
+    var allHighShelfFreq: Float
+    var allHighShelfGain: Float
+    var allHighShelfQ: Float
+    var allHighShelfHardCut: Bool
+    var allLastTouchedEQBand: EQBandTarget
     var auditionSlots: [AuditionSlotState]
 
     init(from ch: DrumChannel) {
@@ -507,10 +582,27 @@ struct ChannelState: Codable {
         self.chokeGroup = ch.chokeGroup
         self.outputBus = ch.outputBus
         self.volume = ch.volume
+        self.allGainDb = ch.allGainDb
         self.pan = ch.pan
         self.isMuted = ch.isMuted
         self.isSoloed = ch.isSoloed
         self.envelopeLocked = ch.envelopeLocked
+        self.allAttackMs = ch.allAttackMs
+        self.allHoldMs = ch.allHoldMs
+        self.allDecayMs = ch.allDecayMs
+        self.allEqEnabled = ch.allEqEnabled
+        self.allLowShelfFreq = ch.allLowShelfFreq
+        self.allLowShelfGain = ch.allLowShelfGain
+        self.allLowShelfQ = ch.allLowShelfQ
+        self.allLowShelfHardCut = ch.allLowShelfHardCut
+        self.allPeakFreq = ch.allPeakFreq
+        self.allPeakGain = ch.allPeakGain
+        self.allPeakQ = ch.allPeakQ
+        self.allHighShelfFreq = ch.allHighShelfFreq
+        self.allHighShelfGain = ch.allHighShelfGain
+        self.allHighShelfQ = ch.allHighShelfQ
+        self.allHighShelfHardCut = ch.allHighShelfHardCut
+        self.allLastTouchedEQBand = ch.allLastTouchedEQBand
         self.auditionSlots = ch.slots.map { AuditionSlotState(from: $0) }
     }
 
@@ -526,10 +618,27 @@ struct ChannelState: Codable {
         self.chokeGroup = try c.decodeIfPresent(Int.self, forKey: .chokeGroup)
         self.outputBus = try c.decodeIfPresent(Int.self, forKey: .outputBus) ?? self.id
         self.volume = try c.decodeIfPresent(Float.self, forKey: .volume) ?? DrumbaConstants.unityFaderPosition
+        self.allGainDb = try c.decodeIfPresent(Float.self, forKey: .allGainDb) ?? 0.0
         self.pan = try c.decodeIfPresent(Float.self, forKey: .pan) ?? 0.0
         self.isMuted = try c.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
         self.isSoloed = try c.decodeIfPresent(Bool.self, forKey: .isSoloed) ?? false
         self.envelopeLocked = try c.decodeIfPresent(Bool.self, forKey: .envelopeLocked) ?? false
+        self.allAttackMs = try c.decodeIfPresent(Double.self, forKey: .allAttackMs) ?? 0.0
+        self.allHoldMs = try c.decodeIfPresent(Double.self, forKey: .allHoldMs) ?? 0.0
+        self.allDecayMs = try c.decodeIfPresent(Double.self, forKey: .allDecayMs) ?? DrumChannel.fullAllDecaySentinelMs
+        self.allEqEnabled = try c.decodeIfPresent(Bool.self, forKey: .allEqEnabled) ?? false
+        self.allLowShelfFreq = try c.decodeIfPresent(Float.self, forKey: .allLowShelfFreq) ?? 80.0
+        self.allLowShelfGain = try c.decodeIfPresent(Float.self, forKey: .allLowShelfGain) ?? 0.0
+        self.allLowShelfQ = try c.decodeIfPresent(Float.self, forKey: .allLowShelfQ) ?? DrumbaConstants.defaultShelfQ
+        self.allLowShelfHardCut = try c.decodeIfPresent(Bool.self, forKey: .allLowShelfHardCut) ?? false
+        self.allPeakFreq = try c.decodeIfPresent(Float.self, forKey: .allPeakFreq) ?? 1200.0
+        self.allPeakGain = try c.decodeIfPresent(Float.self, forKey: .allPeakGain) ?? 0.0
+        self.allPeakQ = try c.decodeIfPresent(Float.self, forKey: .allPeakQ) ?? 1.2
+        self.allHighShelfFreq = try c.decodeIfPresent(Float.self, forKey: .allHighShelfFreq) ?? 8500.0
+        self.allHighShelfGain = try c.decodeIfPresent(Float.self, forKey: .allHighShelfGain) ?? 0.0
+        self.allHighShelfQ = try c.decodeIfPresent(Float.self, forKey: .allHighShelfQ) ?? DrumbaConstants.defaultShelfQ
+        self.allHighShelfHardCut = try c.decodeIfPresent(Bool.self, forKey: .allHighShelfHardCut) ?? false
+        self.allLastTouchedEQBand = try c.decodeIfPresent(EQBandTarget.self, forKey: .allLastTouchedEQBand) ?? .peak
 
         if let slots = try c.decodeIfPresent([AuditionSlotState].self, forKey: .auditionSlots), !slots.isEmpty {
             self.auditionSlots = slots

@@ -1,273 +1,789 @@
 import SwiftUI
 
-// MARK: - Per-Layer 3-Band PRE EQ Display with Isolated Spectrum Canvas
+// MARK: - Isolated 60 FPS FFT Spectrum Layer (Prevents Curve & Control Redraws)
+
+private struct PreEQSpectrumLayer: View {
+    @ObservedObject var meters: MeterStore
+    let accentColor: Color
+
+    var body: some View {
+        Canvas { context, size in
+            let bars = meters.spectrumBars
+            let count = bars.count
+            guard count > 0 else { return }
+            let gap: CGFloat = 2.0
+            let barW = max(1.5, (size.width - gap * CGFloat(count - 1)) / CGFloat(count))
+
+            for i in 0..<count {
+                let v = CGFloat(min(max(bars[i], 0.0), 1.0))
+                guard v > 0.004 else { continue }
+                let h = v * size.height * 0.92
+                let x = CGFloat(i) * (barW + gap)
+                let rect = CGRect(x: x, y: size.height - h, width: barW, height: h)
+                context.fill(
+                    Path(roundedRect: rect, cornerRadius: 1.5),
+                    with: .color(accentColor.opacity(0.16))
+                )
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - RBJ Biquad Magnitude Response Helper (Matches DrumbaDSP.c 1:1)
+
+private struct EQBiquadPreview {
+    var b0: Double = 1
+    var b1: Double = 0
+    var b2: Double = 0
+    var a1: Double = 0
+    var a2: Double = 0
+    var active: Bool = false
+
+    func magnitudeDb(at freq: Double, sampleRate: Double) -> Double {
+        guard active else { return 0.0 }
+        let w = 2.0 * Double.pi * freq / sampleRate
+        let c1 = cos(w)
+        let s1 = sin(w)
+        let c2 = cos(2.0 * w)
+        let s2 = sin(2.0 * w)
+
+        let numRe = b0 + b1 * c1 + b2 * c2
+        let numIm = -b1 * s1 - b2 * s2
+        let denRe = 1.0 + a1 * c1 + a2 * c2
+        let denIm = -a1 * s1 - a2 * s2
+
+        let magSq = (numRe * numRe + numIm * numIm) / max(1e-18, denRe * denRe + denIm * denIm)
+        return 10.0 * log10(max(magSq, 1e-12))
+    }
+
+    static func lowBand(sr: Double, freq: Double, gainDb: Double, qVal: Double, hardCut: Bool) -> EQBiquadPreview {
+        let f = min(max(freq, 20.0), sr * 0.45)
+        let w0 = 2.0 * Double.pi * f / sr
+        let cosw = cos(w0)
+        let sinw = sin(w0)
+
+        if hardCut {
+            let alpha = sinw / (2.0 * 0.7071067811865476)
+            let a0 = 1.0 + alpha
+            return EQBiquadPreview(
+                b0: ((1.0 + cosw) * 0.5) / a0,
+                b1: (-(1.0 + cosw)) / a0,
+                b2: ((1.0 + cosw) * 0.5) / a0,
+                a1: (-2.0 * cosw) / a0,
+                a2: (1.0 - alpha) / a0,
+                active: true
+            )
+        }
+
+        if abs(gainDb) < 0.05 { return EQBiquadPreview() }
+        let A = pow(10.0, gainDb / 40.0)
+        let q = min(max(qVal, Double(DrumbaConstants.minShelfQ)), Double(DrumbaConstants.maxShelfQ))
+        let alpha = sinw / (2.0 * q)
+        let twoSqrtAAlpha = 2.0 * sqrt(A) * alpha
+
+        let b0 = A * ((A + 1.0) - (A - 1.0) * cosw + twoSqrtAAlpha)
+        let b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cosw)
+        let b2 = A * ((A + 1.0) - (A - 1.0) * cosw - twoSqrtAAlpha)
+        let a0 = (A + 1.0) + (A - 1.0) * cosw + twoSqrtAAlpha
+        let a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosw)
+        let a2 = (A + 1.0) + (A - 1.0) * cosw - twoSqrtAAlpha
+        return EQBiquadPreview(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0, active: true)
+    }
+
+    static func peakBand(sr: Double, freq: Double, gainDb: Double, qVal: Double) -> EQBiquadPreview {
+        if abs(gainDb) < 0.05 { return EQBiquadPreview() }
+        let f = min(max(freq, 40.0), sr * 0.45)
+        let q = min(max(qVal, 0.3), 4.0)
+        let A = pow(10.0, gainDb / 40.0)
+        let w0 = 2.0 * Double.pi * f / sr
+        let cosw = cos(w0)
+        let sinw = sin(w0)
+        let alpha = sinw / (2.0 * q)
+
+        let b0 = 1.0 + alpha * A
+        let b1 = -2.0 * cosw
+        let b2 = 1.0 - alpha * A
+        let a0 = 1.0 + alpha / A
+        let a1 = -2.0 * cosw
+        let a2 = 1.0 - alpha / A
+        return EQBiquadPreview(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0, active: true)
+    }
+
+    static func highBand(sr: Double, freq: Double, gainDb: Double, qVal: Double, hardCut: Bool) -> EQBiquadPreview {
+        let f = min(max(freq, 200.0), sr * 0.45)
+        let w0 = 2.0 * Double.pi * f / sr
+        let cosw = cos(w0)
+        let sinw = sin(w0)
+
+        if hardCut {
+            let alpha = sinw / (2.0 * 0.7071067811865476)
+            let a0 = 1.0 + alpha
+            return EQBiquadPreview(
+                b0: ((1.0 - cosw) * 0.5) / a0,
+                b1: (1.0 - cosw) / a0,
+                b2: ((1.0 - cosw) * 0.5) / a0,
+                a1: (-2.0 * cosw) / a0,
+                a2: (1.0 - alpha) / a0,
+                active: true
+            )
+        }
+
+        if abs(gainDb) < 0.05 { return EQBiquadPreview() }
+        let A = pow(10.0, gainDb / 40.0)
+        let q = min(max(qVal, Double(DrumbaConstants.minShelfQ)), Double(DrumbaConstants.maxShelfQ))
+        let alpha = sinw / (2.0 * q)
+        let twoSqrtAAlpha = 2.0 * sqrt(A) * alpha
+
+        let b0 = A * ((A + 1.0) + (A - 1.0) * cosw + twoSqrtAAlpha)
+        let b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cosw)
+        let b2 = A * ((A + 1.0) + (A - 1.0) * cosw - twoSqrtAAlpha)
+        let a0 = (A + 1.0) - (A - 1.0) * cosw + twoSqrtAAlpha
+        let a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosw)
+        let a2 = (A + 1.0) - (A - 1.0) * cosw - twoSqrtAAlpha
+        return EQBiquadPreview(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0, active: true)
+    }
+}
+
+// MARK: - 3-Band Pre-FX EQ View (Supports Both L1–L4 Amber & ALL Cyan Sum Bus)
 
 struct PreEQDisplayView: View {
-    @ObservedObject var audio: AudioEngine
+    @ObservedObject var engine: AudioEngine
     let channelIndex: Int
     let slot: AuditionSlot
     let layerIndex: Int
-    let amber: Color
+    let isAllMode: Bool
 
-    private let minFreq = 20.0
-    private let maxFreq = 20000.0
-    private let minGain = -24.0
-    private let maxGain = 12.0
+    @State private var draggingBand: EQBandTarget? = nil
 
-    var body: some View {
-        let sIdx = slot.rawValue
-        let layer = audio.channels[channelIndex].slots[sIdx].layers[layerIndex]
-        let eqActive = layer.isEnabled && layer.eqEnabled
-        let lowLabel = (layer.lowShelfHardCut || layer.lowShelfGain <= -23.5)
-            ? "CUT"
-            : String(format: "%+.1f dB", layer.lowShelfGain)
-        let highLabel = (layer.highShelfHardCut || layer.highShelfGain <= -23.5)
-            ? "CUT"
-            : String(format: "%+.1f dB", layer.highShelfGain)
+    private let minFreq: Double = 20.0
+    private let maxFreq: Double = 20_000.0
+    private let minGainDb: Double = -24.0
+    private let maxGainDb: Double = 12.0
 
-        let qBinding = Binding<Double>(
-            get: { Double(audio.channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ) },
-            set: {
-                audio.setLayerPeakEQ(q: Float($0), channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
-            }
-        )
+    private static let freqTicks: [(Double, String)] = [
+        (20, "20Hz"), (50, "50Hz"), (100, "100Hz"), (200, "200Hz"),
+        (500, "500Hz"), (1000, "1kHz"), (2000, "2kHz"), (5000, "5kHz"),
+        (10000, "10kHz"), (20000, "20kHz")
+    ]
+    private static let dbTicks: [Double] = [12, 6, 0, -6, -12, -24]
 
-        VStack(spacing: 5) {
-            HStack(spacing: 6) {
-                Button(action: {
-                    audio.setEQEnabled(!layer.eqEnabled, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
-                }) {
-                    Text(layer.eqEnabled ? "EQ ON" : "EQ BYP")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundColor(eqActive ? .green : .gray)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(eqActive ? Color.green.opacity(0.16) : Color(red: 0.16, green: 0.17, blue: 0.20))
-                        .cornerRadius(4)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .stroke(eqActive ? Color.green.opacity(0.75) : Color.white.opacity(0.14), lineWidth: 1)
-                        )
-                }
+    private var theme: DrumbaThemePalette { DrumbaTheme.current }
+    private var accentColor: Color { isAllMode ? theme.allAccent : theme.layerAccent }
 
-                Text("L\(layerIndex + 1)")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(.gray)
+    private struct EQSnapshot {
+        var enabled: Bool
+        var lowFreq: Float
+        var lowGain: Float
+        var lowQ: Float
+        var lowHardCut: Bool
+        var peakFreq: Float
+        var peakGain: Float
+        var peakQ: Float
+        var highFreq: Float
+        var highGain: Float
+        var highQ: Float
+        var highHardCut: Bool
+        var lastTouched: EQBandTarget
+    }
 
-                Spacer()
-                eqBadge("LOW: \(Int(layer.lowShelfFreq))Hz | \(lowLabel)")
-                eqBadge(String(format: "PEAK: %dHz | %+.1fdB | Q%.1f", Int(layer.peakFreq), layer.peakGain, layer.peakQ))
-                eqBadge("HIGH: \(Int(layer.highShelfFreq))Hz | \(highLabel)")
-            }
-
-            GeometryReader { geo in
-                let w = max(1, geo.size.width)
-                let h = max(1, geo.size.height)
-
-                ZStack {
-                    Color.black.opacity(0.62).cornerRadius(6)
-
-                    // Isolated spectrum canvas: high-frequency FFT updates do not redraw EQ handles or badges
-                    LiveSpectrumCanvasView(meters: audio.meters, amber: amber)
-
-                    Canvas { context, size in
-                        let cw = max(1, size.width)
-                        let ch = max(1, size.height)
-
-                        var grid = Path()
-                        let zeroY = yForGain(0.0, height: ch)
-                        grid.move(to: CGPoint(x: 0, y: zeroY))
-                        grid.addLine(to: CGPoint(x: cw, y: zeroY))
-                        for hz in [60.0, 250.0, 1000.0, 4000.0, 12000.0] {
-                            let x = xForFreq(hz, width: cw)
-                            grid.move(to: CGPoint(x: x, y: 0))
-                            grid.addLine(to: CGPoint(x: x, y: ch))
-                        }
-                        context.stroke(grid, with: .color(Color.white.opacity(0.09)), lineWidth: 1)
-
-                        let curve = eqCurvePath(layer: layer, width: cw, height: ch)
-                        context.stroke(
-                            curve,
-                            with: .color(eqActive ? amber : Color.gray.opacity(0.55)),
-                            lineWidth: 2.5
-                        )
-                    }
-                    .allowsHitTesting(false)
-
-                    HStack {
-                        Text(eqActive ? "DRAG L / H ALL THE WAY DOWN → HARD CUT" : "BYPASSED — TAP 'EQ ON' OR DRAG A NODE")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundColor(eqActive ? Color.cyan.opacity(0.75) : Color.gray.opacity(0.85))
-                        Spacer()
-                        HStack(spacing: 4) {
-                            Text("Q")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.gray)
-                            Slider(value: qBinding, in: 0.3...4.0)
-                                .frame(width: 90)
-                                .tint(eqActive ? amber : .gray)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .position(x: w / 2, y: h - 12)
-
-                    eqNode(
-                        label: "L",
-                        color: !eqActive ? .gray : ((layer.lowShelfHardCut || layer.lowShelfGain <= -23.5) ? .cyan : amber)
-                    )
-                    .position(
-                        x: xForFreq(Double(layer.lowShelfFreq), width: w),
-                        y: yForGain(Double(layer.lowShelfGain), height: h)
-                    )
-                    .gesture(
-                        DragGesture(minimumDistance: 0).onChanged { value in
-                            let newFreq = freqForX(value.location.x, width: w)
-                            let newGain = gainForY(value.location.y, height: h)
-                            audio.setLayerLowEQ(
-                                freq: newFreq,
-                                gain: newGain,
-                                channelIndex: channelIndex,
-                                slot: slot,
-                                layerIndex: layerIndex
-                            )
-                        }
-                    )
-
-                    eqNode(label: "P", color: eqActive ? amber : .gray)
-                        .position(
-                            x: xForFreq(Double(layer.peakFreq), width: w),
-                            y: yForGain(Double(layer.peakGain), height: h)
-                        )
-                        .gesture(
-                            DragGesture(minimumDistance: 0).onChanged { value in
-                                let newFreq = freqForX(value.location.x, width: w)
-                                let newGain = gainForY(value.location.y, height: h)
-                                audio.setLayerPeakEQ(
-                                    freq: newFreq,
-                                    gain: newGain,
-                                    channelIndex: channelIndex,
-                                    slot: slot,
-                                    layerIndex: layerIndex
-                                )
-                            }
-                        )
-
-                    eqNode(
-                        label: "H",
-                        color: !eqActive ? .gray : ((layer.highShelfHardCut || layer.highShelfGain <= -23.5) ? .cyan : amber)
-                    )
-                    .position(
-                        x: xForFreq(Double(layer.highShelfFreq), width: w),
-                        y: yForGain(Double(layer.highShelfGain), height: h)
-                    )
-                    .gesture(
-                        DragGesture(minimumDistance: 0).onChanged { value in
-                            let newFreq = freqForX(value.location.x, width: w)
-                            let newGain = gainForY(value.location.y, height: h)
-                            audio.setLayerHighEQ(
-                                freq: newFreq,
-                                gain: newGain,
-                                channelIndex: channelIndex,
-                                slot: slot,
-                                layerIndex: layerIndex
-                            )
-                        }
-                    )
-                }
-                .clipped()
-            }
+    private var currentEQ: EQSnapshot {
+        guard channelIndex >= 0, channelIndex < engine.channels.count else {
+            return EQSnapshot(
+                enabled: false, lowFreq: 80, lowGain: 0, lowQ: DrumbaConstants.defaultShelfQ, lowHardCut: false,
+                peakFreq: 1200, peakGain: 0, peakQ: 1.2,
+                highFreq: 8500, highGain: 0, highQ: DrumbaConstants.defaultShelfQ, highHardCut: false,
+                lastTouched: .peak
+            )
+        }
+        let ch = engine.channels[channelIndex]
+        if isAllMode {
+            return EQSnapshot(
+                enabled: ch.allEqEnabled,
+                lowFreq: ch.allLowShelfFreq,
+                lowGain: ch.allLowShelfGain,
+                lowQ: ch.allLowShelfQ,
+                lowHardCut: ch.allLowShelfHardCut,
+                peakFreq: ch.allPeakFreq,
+                peakGain: ch.allPeakGain,
+                peakQ: ch.allPeakQ,
+                highFreq: ch.allHighShelfFreq,
+                highGain: ch.allHighShelfGain,
+                highQ: ch.allHighShelfQ,
+                highHardCut: ch.allHighShelfHardCut,
+                lastTouched: ch.allLastTouchedEQBand
+            )
+        } else {
+            let safeL = min(max(layerIndex, 0), AudioEngine.layerCount - 1)
+            let l = ch.slots[slot.rawValue].layers[safeL]
+            return EQSnapshot(
+                enabled: l.eqEnabled,
+                lowFreq: l.lowShelfFreq,
+                lowGain: l.lowShelfGain,
+                lowQ: l.lowShelfQ,
+                lowHardCut: l.lowShelfHardCut,
+                peakFreq: l.peakFreq,
+                peakGain: l.peakGain,
+                peakQ: l.peakQ,
+                highFreq: l.highShelfFreq,
+                highGain: l.highShelfGain,
+                highQ: l.highShelfQ,
+                highHardCut: l.highShelfHardCut,
+                lastTouched: l.lastTouchedEQBand
+            )
         }
     }
 
-    private func eqBadge(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-            .foregroundColor(.white.opacity(0.85))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(Color(red: 0.16, green: 0.17, blue: 0.20))
-            .cornerRadius(4)
-    }
-
-    private func eqNode(label: String, color: Color) -> some View {
-        ZStack {
-            Circle().fill(color).frame(width: 22, height: 22)
-            Text(label)
-                .font(.system(size: 9, weight: .bold))
-                .foregroundColor(.black)
-        }
-        .frame(width: 36, height: 36)
-        .contentShape(Circle())
-    }
+    // MARK: - Coordinate Mapping
 
     private func xForFreq(_ freq: Double, width: CGFloat) -> CGFloat {
         let clamped = min(max(freq, minFreq), maxFreq)
-        let norm = (log10(clamped) - log10(minFreq)) / (log10(maxFreq) - log10(minFreq))
+        let norm = log10(clamped / minFreq) / log10(maxFreq / minFreq)
         return CGFloat(norm) * width
     }
 
-    private func freqForX(_ x: CGFloat, width: CGFloat) -> Float {
-        let norm = min(max(Double(x) / max(1.0, Double(width)), 0.0), 1.0)
-        return Float(pow(10.0, log10(minFreq) + norm * (log10(maxFreq) - log10(minFreq))))
+    private func freqForX(_ x: CGFloat, width: CGFloat) -> Double {
+        let norm = min(max(Double(x / max(width, 1.0)), 0.0), 1.0)
+        return minFreq * pow(maxFreq / minFreq, norm)
     }
 
-    private func yForGain(_ gainDb: Double, height: CGFloat) -> CGFloat {
-        let clamped = min(max(gainDb, minGain), maxGain)
-        let norm = (maxGain - clamped) / (maxGain - minGain)
+    private func yForDb(_ db: Double, height: CGFloat) -> CGFloat {
+        let clamped = min(max(db, minGainDb), maxGainDb)
+        let norm = (maxGainDb - clamped) / (maxGainDb - minGainDb)
         return CGFloat(norm) * height
     }
 
-    private func gainForY(_ y: CGFloat, height: CGFloat) -> Float {
-        let norm = min(max(Double(y) / max(1.0, Double(height)), 0.0), 1.0)
-        return Float(maxGain - norm * (maxGain - minGain))
+    private func dbForY(_ y: CGFloat, height: CGFloat) -> Double {
+        let norm = min(max(Double(y / max(height, 1.0)), 0.0), 1.0)
+        return maxGainDb - norm * (maxGainDb - minGainDb)
     }
 
-    private func eqCurvePath(layer: ChannelLayer, width: CGFloat, height: CGFloat) -> Path {
-        let lFreq = log10(Double(max(layer.lowShelfFreq, 20)))
-        let lGain = Double(layer.lowShelfGain)
-        let lCut = layer.lowShelfHardCut || layer.lowShelfGain <= -23.5
+    private func formatFreq(_ hz: Float) -> String {
+        if hz >= 1000.0 {
+            return String(format: "%.1fkHz", hz / 1000.0)
+        }
+        return "\(Int(round(hz)))Hz"
+    }
 
-        let pFreq = log10(Double(max(layer.peakFreq, 20)))
-        let pGain = Double(layer.peakGain)
-        let pWidth = max(0.06, 0.35 / Double(max(layer.peakQ, 0.3)))
+    private func formatGain(_ db: Float, hardCut: Bool = false) -> String {
+        if hardCut { return "CUT" }
+        if abs(db) < 0.05 { return "0.0dB" }
+        return String(format: "%+.1fdB", db)
+    }
 
-        let hFreq = log10(Double(max(layer.highShelfFreq, 20)))
-        let hGain = Double(layer.highShelfGain)
-        let hCut = layer.highShelfHardCut || layer.highShelfGain <= -23.5
+    // MARK: - Engine Dispatch Helpers
 
-        var path = Path()
-        let steps = 80
-        for i in 0...steps {
-            let norm = Double(i) / Double(steps)
-            let logF = log10(minFreq) + norm * (log10(maxFreq) - log10(minFreq))
+    private func setEnabled(_ enabled: Bool) {
+        if isAllMode {
+            engine.setChannelAllEQEnabled(enabled, channelIndex: channelIndex)
+        } else {
+            engine.setEQEnabled(enabled, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        }
+    }
 
-            let lowResp: Double
-            if lCut {
-                let d = (lFreq - logF) / 0.16
-                lowResp = d > 0 ? -24.0 * tanh(d * 1.4) : 0.0
-            } else {
-                lowResp = lGain * 0.5 * (1.0 - tanh((logF - lFreq) * 4.5))
+    private func setLastTouched(_ band: EQBandTarget) {
+        if isAllMode {
+            engine.setChannelAllLastTouchedEQBand(band, channelIndex: channelIndex)
+        } else {
+            engine.setLayerLastTouchedEQBand(band, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        }
+    }
+
+    private func updateLow(freq: Float, gain: Float, q: Float? = nil) {
+        if isAllMode {
+            engine.setChannelAllLowEQ(freq: freq, gain: gain, q: q, channelIndex: channelIndex)
+        } else {
+            engine.setLayerLowEQ(freq: freq, gain: gain, q: q, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        }
+    }
+
+    private func updatePeak(freq: Float? = nil, gain: Float? = nil, q: Float? = nil) {
+        if isAllMode {
+            engine.setChannelAllPeakEQ(freq: freq, gain: gain, q: q, channelIndex: channelIndex)
+        } else {
+            engine.setLayerPeakEQ(freq: freq, gain: gain, q: q, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        }
+    }
+
+    private func updateHigh(freq: Float, gain: Float, q: Float? = nil) {
+        if isAllMode {
+            engine.setChannelAllHighEQ(freq: freq, gain: gain, q: q, channelIndex: channelIndex)
+        } else {
+            engine.setLayerHighEQ(freq: freq, gain: gain, q: q, channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        }
+    }
+
+    private func flattenEQ() {
+        updateLow(freq: 80.0, gain: 0.0, q: DrumbaConstants.defaultShelfQ)
+        updatePeak(freq: 1200.0, gain: 0.0, q: 1.2)
+        updateHigh(freq: 8500.0, gain: 0.0, q: DrumbaConstants.defaultShelfQ)
+    }
+
+    // MARK: - Body
+
+    var body: some View {
+        let eq = currentEQ
+        let sr = max(8000.0, drumba_dsp_sample_rate(engine.dspHandle))
+        let lowBiquad = EQBiquadPreview.lowBand(sr: sr, freq: Double(eq.lowFreq), gainDb: Double(eq.lowGain), qVal: Double(eq.lowQ), hardCut: eq.lowHardCut)
+        let peakBiquad = EQBiquadPreview.peakBand(sr: sr, freq: Double(eq.peakFreq), gainDb: Double(eq.peakGain), qVal: Double(eq.peakQ))
+        let highBiquad = EQBiquadPreview.highBand(sr: sr, freq: Double(eq.highFreq), gainDb: Double(eq.highGain), qVal: Double(eq.highQ), hardCut: eq.highHardCut)
+
+        VStack(spacing: 6) {
+            // Signal-Flow Header Row
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1.5) {
+                    HStack(spacing: 6) {
+                        Text(isAllMode ? "PRE-FX EQ // ALL → TRACK FX" : "PRE-FX EQ // L\(layerIndex + 1) → TRACK FX")
+                            .font(.system(size: 11, weight: .heavy, design: .rounded))
+                            .tracking(0.5)
+                            .foregroundColor(theme.textPrimary)
+
+                        if isAllMode {
+                            WireframeGlobeIcon(size: 12, color: accentColor, isSpinning: true)
+                        }
+                    }
+
+                    Text(isAllMode ? "EQs ALL LAYERS" : "EQs LAYER \(layerIndex + 1)")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(accentColor.opacity(0.88))
+                }
+
+                Spacer()
+
+                Button {
+                    setEnabled(!eq.enabled)
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(eq.enabled ? accentColor : theme.textMuted)
+                            .frame(width: 6, height: 6)
+                        Text(eq.enabled ? "ACTIVE" : "BYPASS")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(eq.enabled ? theme.textPrimary : theme.textMuted)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(eq.enabled ? accentColor.opacity(0.16) : Color.white.opacity(0.05))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(eq.enabled ? accentColor.opacity(0.55) : theme.panelBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    flattenEQ()
+                } label: {
+                    Text("FLAT")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(theme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Color.white.opacity(0.05))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .stroke(theme.panelBorder, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
             }
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
 
-            let peakResp = pGain * exp(-pow((logF - pFreq) / pWidth, 2.0))
+            // Interactive Frequency Response Graph + Live FFT Spectrum
+            GeometryReader { geo in
+                let padL: CGFloat = 34
+                let padR: CGFloat = 10
+                let padT: CGFloat = 8
+                let padB: CGFloat = 18
+                let plotW = max(1, geo.size.width - padL - padR)
+                let plotH = max(1, geo.size.height - padT - padB)
 
-            let highResp: Double
-            if hCut {
-                let d = (logF - hFreq) / 0.16
-                highResp = d > 0 ? -24.0 * tanh(d * 1.4) : 0.0
-            } else {
-                highResp = hGain * 0.5 * (1.0 + tanh((logF - hFreq) * 4.5))
+                let lowPt = CGPoint(
+                    x: padL + xForFreq(Double(eq.lowFreq), width: plotW),
+                    y: padT + yForDb(eq.lowHardCut ? minGainDb : Double(eq.lowGain), height: plotH)
+                )
+                let midPt = CGPoint(
+                    x: padL + xForFreq(Double(eq.peakFreq), width: plotW),
+                    y: padT + yForDb(Double(eq.peakGain), height: plotH)
+                )
+                let highPt = CGPoint(
+                    x: padL + xForFreq(Double(eq.highFreq), width: plotW),
+                    y: padT + yForDb(eq.highHardCut ? minGainDb : Double(eq.highGain), height: plotH)
+                )
+
+                ZStack {
+                    // Live FFT spectrum behind EQ curve
+                    PreEQSpectrumLayer(meters: engine.meters, accentColor: accentColor)
+                        .frame(width: plotW, height: plotH)
+                        .position(x: padL + plotW * 0.5, y: padT + plotH * 0.5)
+
+                    // Grid, Biquad Curve & Nodes
+                    Canvas { context, _ in
+                        // Horizontal dB lines
+                        for db in Self.dbTicks {
+                            let y = padT + yForDb(db, height: plotH)
+                            var line = Path()
+                            line.move(to: CGPoint(x: padL, y: y))
+                            line.addLine(to: CGPoint(x: padL + plotW, y: y))
+                            let isZero = (db == 0)
+                            context.stroke(
+                                line,
+                                with: .color(Color.white.opacity(isZero ? 0.22 : 0.06)),
+                                lineWidth: isZero ? 1.2 : 1.0
+                            )
+                        }
+
+                        // Vertical frequency lines
+                        for tick in Self.freqTicks {
+                            let x = padL + xForFreq(tick.0, width: plotW)
+                            var line = Path()
+                            line.move(to: CGPoint(x: x, y: padT))
+                            line.addLine(to: CGPoint(x: x, y: padT + plotH))
+                            context.stroke(line, with: .color(Color.white.opacity(0.05)), lineWidth: 1)
+                        }
+
+                        // Summed 3-band magnitude curve
+                        let samples = 96
+                        let zeroY = padT + yForDb(0.0, height: plotH)
+                        var curve = Path()
+                        for i in 0...samples {
+                            let t = Double(i) / Double(samples)
+                            let f = minFreq * pow(maxFreq / minFreq, t)
+                            let totalDb: Double = eq.enabled
+                                ? (lowBiquad.magnitudeDb(at: f, sampleRate: sr)
+                                    + peakBiquad.magnitudeDb(at: f, sampleRate: sr)
+                                    + highBiquad.magnitudeDb(at: f, sampleRate: sr))
+                                : 0.0
+                            let x = padL + CGFloat(t) * plotW
+                            let y = padT + yForDb(totalDb, height: plotH)
+                            if i == 0 {
+                                curve.move(to: CGPoint(x: x, y: y))
+                            } else {
+                                curve.addLine(to: CGPoint(x: x, y: y))
+                            }
+                        }
+
+                        var fill = curve
+                        fill.addLine(to: CGPoint(x: padL + plotW, y: zeroY))
+                        fill.addLine(to: CGPoint(x: padL, y: zeroY))
+                        fill.closeSubpath()
+
+                        let curveColor = eq.enabled ? accentColor : theme.textMuted
+                        context.fill(fill, with: .color(curveColor.opacity(eq.enabled ? 0.16 : 0.05)))
+                        context.stroke(
+                            curve,
+                            with: .color(curveColor.opacity(eq.enabled ? 0.32 : 0.08)),
+                            style: StrokeStyle(lineWidth: 5.0, lineCap: .round, lineJoin: .round)
+                        )
+                        context.stroke(
+                            curve,
+                            with: .color(curveColor),
+                            style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round)
+                        )
+
+                        // Interactive band nodes (halo marks last-touched band for Q targeting)
+                        let nodes: [(CGPoint, EQBandTarget, Bool)] = [
+                            (lowPt, .lowShelf, eq.lowHardCut),
+                            (midPt, .peak, false),
+                            (highPt, .highShelf, eq.highHardCut)
+                        ]
+                        for (pt, band, isCut) in nodes {
+                            let isActive = (eq.lastTouched == band)
+                            let nodeTint = eq.enabled ? (isCut ? theme.muteRed : accentColor) : theme.textMuted
+
+                            if isActive {
+                                let haloR: CGFloat = 12.5
+                                context.stroke(
+                                    Path(ellipseIn: CGRect(x: pt.x - haloR, y: pt.y - haloR, width: haloR * 2, height: haloR * 2)),
+                                    with: .color(nodeTint.opacity(0.85)),
+                                    lineWidth: 1.5
+                                )
+                            }
+
+                            let glowR: CGFloat = isActive ? 9.0 : 7.5
+                            let coreR: CGFloat = isActive ? 5.2 : 4.4
+                            context.fill(
+                                Path(ellipseIn: CGRect(x: pt.x - glowR, y: pt.y - glowR, width: glowR * 2, height: glowR * 2)),
+                                with: .color(nodeTint.opacity(0.24))
+                            )
+                            context.fill(
+                                Path(ellipseIn: CGRect(x: pt.x - coreR, y: pt.y - coreR, width: coreR * 2, height: coreR * 2)),
+                                with: .color(nodeTint)
+                            )
+                        }
+                    }
+
+                    // Left dB Axis Labels
+                    ForEach(Self.dbTicks, id: \.self) { db in
+                        let y = padT + yForDb(db, height: plotH)
+                        Text(db > 0 ? "+\(Int(db))" : "\(Int(db))")
+                            .font(.system(size: 8, weight: .medium, design: .monospaced))
+                            .foregroundColor(db == 0 ? theme.textSecondary : theme.textMuted)
+                            .position(x: 16, y: y)
+                    }
+
+                    // Bottom Frequency Axis Labels
+                    ForEach(Self.freqTicks, id: \.0) { tick in
+                        let x = padL + xForFreq(tick.0, width: plotW)
+                        let clampedX = min(max(x, padL + 14), padL + plotW - 14)
+                        Text(tick.1)
+                            .font(.system(size: 8, weight: .medium, design: .monospaced))
+                            .foregroundColor(theme.textMuted)
+                            .position(x: clampedX, y: padT + plotH + 10)
+                    }
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { drag in
+                            let loc = drag.location
+                            if draggingBand == nil {
+                                let dL = hypot(loc.x - lowPt.x, loc.y - lowPt.y)
+                                let dM = hypot(loc.x - midPt.x, loc.y - midPt.y)
+                                let dH = hypot(loc.x - highPt.x, loc.y - highPt.y)
+                                if dL <= dM && dL <= dH {
+                                    draggingBand = .lowShelf
+                                } else if dM <= dH {
+                                    draggingBand = .peak
+                                } else {
+                                    draggingBand = .highShelf
+                                }
+                                if let chosen = draggingBand {
+                                    setLastTouched(chosen)
+                                }
+                            }
+
+                            let f = Float(freqForX(loc.x - padL, width: plotW))
+                            let g = Float(dbForY(loc.y - padT, height: plotH))
+
+                            switch draggingBand {
+                            case .lowShelf:
+                                updateLow(freq: f, gain: g)
+                            case .peak:
+                                updatePeak(freq: f, gain: g)
+                            case .highShelf:
+                                updateHigh(freq: f, gain: g)
+                            case .none:
+                                break
+                            }
+                        }
+                        .onEnded { _ in
+                            draggingBand = nil
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    // Double-tap resets the currently active/last-touched band
+                    switch eq.lastTouched {
+                    case .lowShelf:
+                        updateLow(freq: eq.lowFreq, gain: 0.0, q: DrumbaConstants.defaultShelfQ)
+                    case .peak:
+                        updatePeak(freq: eq.peakFreq, gain: 0.0, q: 1.2)
+                    case .highShelf:
+                        updateHigh(freq: eq.highFreq, gain: 0.0, q: DrumbaConstants.defaultShelfQ)
+                    }
+                }
             }
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(theme.wellFill)
+            )
+            .padding(.horizontal, 8)
 
-            let totalDb = lowResp + peakResp + highResp
-            let pt = CGPoint(x: CGFloat(norm) * width, y: yForGain(totalDb, height: height))
+            // Bottom Band Selectors + Last-Touched Q Control Strip
+            HStack(spacing: 8) {
+                bandChip(
+                    title: eq.lowHardCut ? "LOW CUT" : "LOW",
+                    detail: "\(formatFreq(eq.lowFreq)) \(formatGain(eq.lowGain, hardCut: eq.lowHardCut))",
+                    isSelected: eq.lastTouched == .lowShelf,
+                    isCut: eq.lowHardCut,
+                    onSelect: { setLastTouched(.lowShelf) },
+                    onToggleCut: {
+                        let willCut = !eq.lowHardCut
+                        updateLow(freq: eq.lowFreq, gain: willCut ? -24.0 : 0.0, q: eq.lowQ)
+                    }
+                )
 
-            if i == 0 {
-                path.move(to: pt)
-            } else {
-                path.addLine(to: pt)
+                bandChip(
+                    title: "MID",
+                    detail: "\(formatFreq(eq.peakFreq)) \(formatGain(eq.peakGain))",
+                    isSelected: eq.lastTouched == .peak,
+                    isCut: false,
+                    onSelect: { setLastTouched(.peak) },
+                    onToggleCut: nil
+                )
+
+                bandChip(
+                    title: eq.highHardCut ? "HI CUT" : "HIGH",
+                    detail: "\(formatFreq(eq.highFreq)) \(formatGain(eq.highGain, hardCut: eq.highHardCut))",
+                    isSelected: eq.lastTouched == .highShelf,
+                    isCut: eq.highHardCut,
+                    onSelect: { setLastTouched(.highShelf) },
+                    onToggleCut: {
+                        let willCut = !eq.highHardCut
+                        updateHigh(freq: eq.highFreq, gain: willCut ? -24.0 : 0.0, q: eq.highQ)
+                    }
+                )
+
+                Divider()
+                    .frame(height: 18)
+                    .background(Color.white.opacity(0.12))
+
+                // Last-Touched Q Control (Grayed out for Hard Cuts)
+                lastTouchedQStrip(eq: eq)
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 6)
+        }
+    }
+
+    // MARK: - Subviews
+
+    private func bandChip(
+        title: String,
+        detail: String,
+        isSelected: Bool,
+        isCut: Bool,
+        onSelect: @escaping () -> Void,
+        onToggleCut: (() -> Void)?
+    ) -> some View {
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
+                HStack(spacing: 4) {
+                    Text(title)
+                        .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                        .foregroundColor(isCut ? theme.muteRed : (isSelected ? accentColor : theme.textSecondary))
+                    Text(detail)
+                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(isSelected ? theme.textPrimary : theme.textMuted)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if let toggleCut = onToggleCut {
+                Button(action: toggleCut) {
+                    Text("CUT")
+                        .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(isCut ? .black : theme.textMuted)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(isCut ? theme.muteRed : Color.white.opacity(0.06))
+                        )
+                }
+                .buttonStyle(.plain)
             }
         }
-        return path
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3.5)
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(isSelected ? accentColor.opacity(0.12) : Color.white.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .stroke(isSelected ? accentColor.opacity(0.60) : theme.panelBorder, lineWidth: 1)
+        )
+    }
+
+    private func lastTouchedQStrip(eq: EQSnapshot) -> some View {
+        let isCutDisabled: Bool
+        let bandLabel: String
+        let qValue: Double
+        let qRange: ClosedRange<Double>
+        let defaultQ: Float
+
+        switch eq.lastTouched {
+        case .lowShelf:
+            isCutDisabled = eq.lowHardCut
+            bandLabel = eq.lowHardCut ? "LOW CUT" : "LOW SHELF"
+            qValue = Double(eq.lowQ)
+            qRange = Double(DrumbaConstants.minShelfQ)...Double(DrumbaConstants.maxShelfQ)
+            defaultQ = DrumbaConstants.defaultShelfQ
+        case .peak:
+            isCutDisabled = false
+            bandLabel = "PEAK"
+            qValue = Double(eq.peakQ)
+            qRange = 0.30...4.00
+            defaultQ = 1.20
+        case .highShelf:
+            isCutDisabled = eq.highHardCut
+            bandLabel = eq.highHardCut ? "HIGH CUT" : "HIGH SHELF"
+            qValue = Double(eq.highQ)
+            qRange = Double(DrumbaConstants.minShelfQ)...Double(DrumbaConstants.maxShelfQ)
+            defaultQ = DrumbaConstants.defaultShelfQ
+        }
+
+        return HStack(spacing: 6) {
+            // Explicit Last-Touched Indicator Pill
+            Text(bandLabel)
+                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                .foregroundColor(isCutDisabled ? theme.textMuted : .black)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(isCutDisabled ? Color.white.opacity(0.08) : accentColor)
+                )
+
+            Text("Q")
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundColor(isCutDisabled ? theme.textMuted : theme.textSecondary)
+
+            DrumbaAccentSlider(
+                value: isCutDisabled ? 0.71 : qValue,
+                range: qRange,
+                accentColor: accentColor,
+                isDisabled: isCutDisabled,
+                onChange: { newVal in
+                    let qf = Float(newVal)
+                    switch eq.lastTouched {
+                    case .lowShelf:
+                        updateLow(freq: eq.lowFreq, gain: eq.lowGain, q: qf)
+                    case .peak:
+                        updatePeak(q: qf)
+                    case .highShelf:
+                        updateHigh(freq: eq.highFreq, gain: eq.highGain, q: qf)
+                    }
+                },
+                onDoubleTapReset: {
+                    switch eq.lastTouched {
+                    case .lowShelf:
+                        updateLow(freq: eq.lowFreq, gain: eq.lowGain, q: defaultQ)
+                    case .peak:
+                        updatePeak(q: defaultQ)
+                    case .highShelf:
+                        updateHigh(freq: eq.highFreq, gain: eq.highGain, q: defaultQ)
+                    }
+                }
+            )
+            .frame(minWidth: 70, maxWidth: 115)
+
+            Button {
+                guard !isCutDisabled else { return }
+                switch eq.lastTouched {
+                case .lowShelf:
+                    updateLow(freq: eq.lowFreq, gain: eq.lowGain, q: defaultQ)
+                case .peak:
+                    updatePeak(q: defaultQ)
+                case .highShelf:
+                    updateHigh(freq: eq.highFreq, gain: eq.highGain, q: defaultQ)
+                }
+            } label: {
+                Text(isCutDisabled ? "FIXED" : String(format: "%.2f", qValue))
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(isCutDisabled ? theme.textMuted : accentColor)
+                    .frame(width: 36, alignment: .trailing)
+            }
+            .buttonStyle(.plain)
+            .disabled(isCutDisabled)
+        }
     }
 }
