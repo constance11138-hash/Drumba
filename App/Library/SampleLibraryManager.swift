@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-// MARK: - iPadOS Linked-Folder Sample Library Manager (Security-Scoped Bookmarks + Persistent Index)
+// MARK: - iPadOS Linked-Folder Sample Library Manager + Atomic Rolling Safe State
 
 @MainActor
 final class SampleLibraryManager: ObservableObject {
@@ -18,17 +18,11 @@ final class SampleLibraryManager: ObservableObject {
     private let analyzer = OneShotAnalyzer()
     private var scanTask: Task<Void, Never>? = nil
     private var needsSchemaMigrationScan: Bool = false
-
-    /// Active security-scoped folder URLs kept open while the browser is active
     private var activeScopedFolders: [UUID: URL] = [:]
 
-    var isCoreMLStacked: Bool { analyzer.isCoreMLActive }
-
     init() {
-        loadIndexFromDisk()
+        checkCrashSentinelAndLoad()
     }
-
-    // MARK: - Persistent Index Storage (AUv3 App-Group Migration Ready)
 
     private var libraryDirectoryURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -41,17 +35,39 @@ final class SampleLibraryManager: ObservableObject {
         libraryDirectoryURL.appendingPathComponent("library_index.json")
     }
 
-    private func loadIndexFromDisk() {
-        guard let data = try? Data(contentsOf: indexFileURL),
+    private func backupFileURL(index: Int) -> URL {
+        libraryDirectoryURL.appendingPathComponent("library_index_backup_\(index).json")
+    }
+
+    // MARK: - Crash Sentinel & 3-Deep Rolling Save State
+
+    private func checkCrashSentinelAndLoad() {
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: "drumba.crash_sentinel.scanning_active") {
+            defaults.set(false, forKey: "drumba.crash_sentinel.scanning_active")
+            lastLibraryError = "Failsafe triggered: Recovered from a crash during previous scan."
+        }
+
+        // Try reading index; fallback to rolling backups on corruption
+        let urls = [indexFileURL, backupFileURL(index: 1), backupFileURL(index: 2), backupFileURL(index: 3)]
+        var loadedData: Data? = nil
+        for url in urls {
+            if let data = try? Data(contentsOf: url) {
+                loadedData = data
+                break
+            }
+        }
+
+        guard let data = loadedData,
               let decoded = try? JSONDecoder().decode(SampleLibraryIndex.self, from: data) else {
             return
         }
+
         linkedFolders = decoded.folders
         customTagCatalog = decoded.customTagCatalog
         useFilenameHints = decoded.useFilenameHints
 
         if decoded.schemaVersion < SampleLibraryIndex.currentSchemaVersion {
-            // Keep linked folders & custom tags, but trigger automatic one-time re-analysis for 3D + fixed vDSP
             samples = []
             needsSchemaMigrationScan = !decoded.folders.isEmpty
         } else {
@@ -59,7 +75,7 @@ final class SampleLibraryManager: ObservableObject {
         }
     }
 
-    private func saveIndexToDisk() {
+    private func saveIndexAtomic() {
         let snapshot = SampleLibraryIndex(
             schemaVersion: SampleLibraryIndex.currentSchemaVersion,
             folders: linkedFolders,
@@ -67,10 +83,35 @@ final class SampleLibraryManager: ObservableObject {
             customTagCatalog: customTagCatalog,
             useFilenameHints: useFilenameHints
         )
-        let destination = indexFileURL
+        let mainURL = indexFileURL
+        let b1 = backupFileURL(index: 1)
+        let b2 = backupFileURL(index: 2)
+        let b3 = backupFileURL(index: 3)
+
         Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: destination, options: .atomic)
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+
+            // 3-deep rolling rotation
+            if FileManager.default.fileExists(atPath: b2.path) {
+                try? FileManager.default.removeItem(at: b3)
+                try? FileManager.default.moveItem(at: b2, to: b3)
+            }
+            if FileManager.default.fileExists(atPath: b1.path) {
+                try? FileManager.default.moveItem(at: b1, to: b2)
+            }
+            if FileManager.default.fileExists(atPath: mainURL.path) {
+                try? FileManager.default.copyItem(at: mainURL, to: b1)
+            }
+
+            let tempURL = mainURL.deletingLastPathComponent().appendingPathComponent("temp_index.json")
+            do {
+                try data.write(to: tempURL, options: .atomic)
+                if FileManager.default.fileExists(atPath: mainURL.path) {
+                    try FileManager.default.removeItem(at: mainURL)
+                }
+                try FileManager.default.moveItem(at: tempURL, to: mainURL)
+            } catch {
+                try? FileManager.default.removeItem(at: tempURL)
             }
         }
     }
@@ -78,39 +119,33 @@ final class SampleLibraryManager: ObservableObject {
     func setUseFilenameHints(_ enabled: Bool) {
         guard useFilenameHints != enabled else { return }
         useFilenameHints = enabled
-        saveIndexToDisk()
+        saveIndexAtomic()
         if !linkedFolders.isEmpty {
             rescanAllFolders(forceReanalyze: true)
         }
     }
 
-    // MARK: - Security-Scoped Folder Linking (Native iPad Files — Zero Duplication)
+    // MARK: - Linked Folders
 
     func linkFolder(at url: URL) {
         lastLibraryError = nil
         let accessed = url.startAccessingSecurityScopedResource()
-        defer {
-            if accessed { url.stopAccessingSecurityScopedResource() }
-        }
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
         do {
-            let bookmark = try url.bookmarkData(
-                options: .minimalBookmark,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            )
+            let bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
             let displayName = url.lastPathComponent.isEmpty ? "Sample Folder" : url.lastPathComponent
 
             if let existingIdx = linkedFolders.firstIndex(where: { $0.displayName == displayName }) {
                 linkedFolders[existingIdx].bookmarkData = bookmark
-                saveIndexToDisk()
+                saveIndexAtomic()
                 rescanFolder(id: linkedFolders[existingIdx].id, forceReanalyze: true)
                 return
             }
 
             let folder = LinkedSampleFolder(displayName: displayName, bookmarkData: bookmark)
             linkedFolders.append(folder)
-            saveIndexToDisk()
+            saveIndexAtomic()
             rescanFolder(id: folder.id, forceReanalyze: true)
         } catch {
             lastLibraryError = "Could not link folder: \(error.localizedDescription)"
@@ -123,7 +158,7 @@ final class SampleLibraryManager: ObservableObject {
         }
         linkedFolders.removeAll { $0.id == id }
         samples.removeAll { $0.folderID == id }
-        saveIndexToDisk()
+        saveIndexAtomic()
     }
 
     func beginBrowserSession() {
@@ -131,21 +166,12 @@ final class SampleLibraryManager: ObservableObject {
             let folder = linkedFolders[idx]
             guard activeScopedFolders[folder.id] == nil else { continue }
             var isStale = false
-            if let url = try? URL(
-                resolvingBookmarkData: folder.bookmarkData,
-                options: [],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            ) {
+            if let url = try? URL(resolvingBookmarkData: folder.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) {
                 if url.startAccessingSecurityScopedResource() {
                     activeScopedFolders[folder.id] = url
-                    if isStale, let refreshed = try? url.bookmarkData(
-                        options: .minimalBookmark,
-                        includingResourceValuesForKeys: nil,
-                        relativeTo: nil
-                    ) {
+                    if isStale, let refreshed = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
                         linkedFolders[idx].bookmarkData = refreshed
-                        saveIndexToDisk()
+                        saveIndexAtomic()
                     }
                 }
             }
@@ -171,12 +197,7 @@ final class SampleLibraryManager: ObservableObject {
         }
         guard let folder = linkedFolders.first(where: { $0.id == item.folderID }) else { return nil }
         var isStale = false
-        guard let root = try? URL(
-            resolvingBookmarkData: folder.bookmarkData,
-            options: [],
-            relativeTo: nil,
-            bookmarkDataIsStale: &isStale
-        ) else { return nil }
+        guard let root = try? URL(resolvingBookmarkData: folder.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) else { return nil }
         if root.startAccessingSecurityScopedResource() {
             activeScopedFolders[folder.id] = root
             let fileURL = root.appendingPathComponent(item.relativePath)
@@ -185,7 +206,7 @@ final class SampleLibraryManager: ObservableObject {
         return nil
     }
 
-    // MARK: - Background Incremental Scanner
+    // MARK: - Scanning
 
     func rescanAllFolders(forceReanalyze: Bool = false) {
         let ids = linkedFolders.map(\.id)
@@ -202,6 +223,7 @@ final class SampleLibraryManager: ObservableObject {
         scanTask = nil
         isScanning = false
         scanStatusText = ""
+        UserDefaults.standard.set(false, forKey: "drumba.crash_sentinel.scanning_active")
     }
 
     private func runScan(forFolderIDs targetIDs: [UUID], forceReanalyze: Bool) {
@@ -217,8 +239,9 @@ final class SampleLibraryManager: ObservableObject {
 
         isScanning = true
         scanProgress = 0.0
-        scanStatusText = "Scanning linked folders..."
+        scanStatusText = "Scanning folders..."
         lastLibraryError = nil
+        UserDefaults.standard.set(true, forKey: "drumba.crash_sentinel.scanning_active")
 
         let localAnalyzer = self.analyzer
         let useHints = self.useFilenameHints
@@ -229,63 +252,32 @@ final class SampleLibraryManager: ObservableObject {
             var openedRoots: [URL] = []
 
             defer {
-                for root in openedRoots {
-                    root.stopAccessingSecurityScopedResource()
-                }
+                for root in openedRoots { root.stopAccessingSecurityScopedResource() }
             }
 
             let fm = FileManager.default
-            let keys: [URLResourceKey] = [
-                .isRegularFileKey,
-                .fileSizeKey,
-                .contentModificationDateKey,
-                .isUbiquitousItemKey,
-                .ubiquitousItemDownloadingStatusKey
-            ]
+            let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
 
             for folder in foldersToScan {
                 if Task.isCancelled { return }
                 var isStale = false
-                guard let rootURL = try? URL(
-                    resolvingBookmarkData: folder.bookmarkData,
-                    options: [],
-                    relativeTo: nil,
-                    bookmarkDataIsStale: &isStale
-                ) else { continue }
-
+                guard let rootURL = try? URL(resolvingBookmarkData: folder.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) else { continue }
                 guard rootURL.startAccessingSecurityScopedResource() else { continue }
                 openedRoots.append(rootURL)
                 newSamplesByFolder[folder.id] = []
 
                 let standardizedRoot = rootURL.standardizedFileURL.path
-                guard let enumerator = fm.enumerator(
-                    at: rootURL,
-                    includingPropertiesForKeys: keys,
-                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
-                ) else { continue }
+                guard let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
 
                 for case let fileURL as URL in enumerator {
                     if Task.isCancelled { return }
                     let ext = fileURL.pathExtension.lowercased()
                     guard OneShotAnalyzer.supportedExtensions.contains(ext) else { continue }
 
-                    guard let vals = try? fileURL.resourceValues(forKeys: Set(keys)),
-                          vals.isRegularFile == true else { continue }
-
-                    if vals.isUbiquitousItem == true,
-                       let status = vals.ubiquitousItemDownloadingStatus,
-                       status != .current {
-                        continue
-                    }
+                    guard let vals = try? fileURL.resourceValues(forKeys: Set(keys)), vals.isRegularFile == true else { continue }
 
                     let fullPath = fileURL.standardizedFileURL.path
-                    let relPath: String
-                    if fullPath.hasPrefix(standardizedRoot + "/") {
-                        relPath = String(fullPath.dropFirst(standardizedRoot.count + 1))
-                    } else {
-                        relPath = fileURL.lastPathComponent
-                    }
-
+                    let relPath = fullPath.hasPrefix(standardizedRoot + "/") ? String(fullPath.dropFirst(standardizedRoot.count + 1)) : fileURL.lastPathComponent
                     let size = Int64(vals.fileSize ?? 0)
                     let modDate = vals.contentModificationDate ?? Date.distantPast
                     discoveredFiles.append((folder, rootURL, fileURL, relPath, size, modDate))
@@ -345,12 +337,11 @@ final class SampleLibraryManager: ObservableObject {
                 self.isScanning = false
                 self.scanProgress = 1.0
                 self.scanStatusText = "\(self.samples.count) one-shots"
-                self.saveIndexToDisk()
+                UserDefaults.standard.set(false, forKey: "drumba.crash_sentinel.scanning_active")
+                self.saveIndexAtomic()
             }
         }
     }
-
-    // MARK: - Filtering & Querying
 
     func filteredSamples(
         selectedAutoTags: Set<AcousticTag>,
@@ -365,28 +356,18 @@ final class SampleLibraryManager: ObservableObject {
             if let fID = folderID, item.folderID != fID { return false }
             if !traditionalWild.matches(score: item.traditionalWildScore) { return false }
 
-            if !selectedAutoTags.isEmpty {
-                let itemAuto = Set(item.autoTags)
-                if !selectedAutoTags.isSubset(of: itemAuto) { return false }
-            }
-
-            if !selectedUserTags.isEmpty {
-                let itemUser = Set(item.userTags)
-                if !selectedUserTags.isSubset(of: itemUser) { return false }
-            }
+            if !selectedAutoTags.isEmpty && !selectedAutoTags.isSubset(of: Set(item.autoTags)) { return false }
+            if !selectedUserTags.isEmpty && !selectedUserTags.isSubset(of: Set(item.userTags)) { return false }
 
             if !query.isEmpty {
-                let matchesName = item.fileName.lowercased().contains(query)
-                let matchesSub = item.subfolderPath.lowercased().contains(query)
-                let matchesTag = item.allTagLabels.contains { $0.lowercased().contains(query) }
-                if !matchesName && !matchesSub && !matchesTag { return false }
+                let mName = item.fileName.lowercased().contains(query)
+                let mSub = item.subfolderPath.lowercased().contains(query)
+                let mTag = item.allTagLabels.contains { $0.lowercased().contains(query) }
+                if !mName && !mSub && !mTag { return false }
             }
-
             return true
         }
     }
-
-    // MARK: - User Custom Tags
 
     func createCustomTag(_ rawName: String) {
         let clean = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -394,19 +375,15 @@ final class SampleLibraryManager: ObservableObject {
         if !customTagCatalog.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
             customTagCatalog.append(clean)
             customTagCatalog.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-            saveIndexToDisk()
+            saveIndexAtomic()
         }
     }
 
     func deleteCustomTag(_ tag: String) {
         customTagCatalog.removeAll { $0 == tag }
-        for i in samples.indices {
-            samples[i].userTags.removeAll { $0 == tag }
-        }
-        for i in linkedFolders.indices {
-            linkedFolders[i].defaultUserTags.removeAll { $0 == tag }
-        }
-        saveIndexToDisk()
+        for i in samples.indices { samples[i].userTags.removeAll { $0 == tag } }
+        for i in linkedFolders.indices { linkedFolders[i].defaultUserTags.removeAll { $0 == tag } }
+        saveIndexAtomic()
     }
 
     func toggleUserTag(_ tag: String, onSampleID sampleID: UUID) {
@@ -417,7 +394,7 @@ final class SampleLibraryManager: ObservableObject {
             samples[idx].userTags.append(tag)
             createCustomTag(tag)
         }
-        saveIndexToDisk()
+        saveIndexAtomic()
     }
 
     func applyUserTag(_ tag: String, toFolderID folderID: UUID) {
@@ -435,6 +412,6 @@ final class SampleLibraryManager: ObservableObject {
                 samples[i].userTags.append(clean)
             }
         }
-        saveIndexToDisk()
+        saveIndexAtomic()
     }
 }

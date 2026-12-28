@@ -23,7 +23,6 @@ enum SampleGalaxy: String, CaseIterable, Codable, Identifiable, Sendable {
     }
 
     /// Static 3D galactic coordinates arranged around the central Sun at (0, 0, 0)
-    /// (+X right, +Y up, +Z toward camera)
     var anchor3D: (x: Float, y: Float, z: Float) {
         switch self {
         case .kicks:      return (-0.80, -0.02,  0.46)
@@ -34,7 +33,7 @@ enum SampleGalaxy: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
-    /// Toned-down solar-plasma core -> mid -> outer neon colors (crisp & non-blinding)
+    /// Toned-down NASA core -> mid -> outer glow colors (rich, deeply saturated, non-blinding)
     var coreColor: Color {
         switch self {
         case .kicks:      return Color(red: 1.00, green: 0.91, blue: 0.76)
@@ -66,7 +65,7 @@ enum SampleGalaxy: String, CaseIterable, Codable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Auto-Detected Acoustic Tags (vDSP + Optional CoreML)
+// MARK: - Auto-Detected Acoustic Tags
 
 enum AcousticTagCategory: String, CaseIterable, Codable, Identifiable, Sendable {
     case type = "TYPE / ROLE"
@@ -77,7 +76,6 @@ enum AcousticTagCategory: String, CaseIterable, Codable, Identifiable, Sendable 
 }
 
 enum AcousticTag: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
-    // Type / Role
     case kick = "Kick"
     case snare = "Snare"
     case clap = "Clap"
@@ -87,7 +85,6 @@ enum AcousticTag: String, CaseIterable, Codable, Identifiable, Hashable, Sendabl
     case percussion = "Perc"
     case fx = "FX"
 
-    // Timbre / Character
     case hiFi = "Hi-Fi"
     case loFi = "Lo-Fi"
     case warm = "Warm"
@@ -100,7 +97,6 @@ enum AcousticTag: String, CaseIterable, Codable, Identifiable, Hashable, Sendabl
     case soft = "Soft"
     case distorted = "Distorted"
 
-    // Dynamics & Space
     case dry = "Dry"
     case reverb = "Reverb"
     case short = "Short"
@@ -187,25 +183,21 @@ struct LinkedSampleFolder: Codable, Identifiable, Hashable, Sendable {
 struct SampleItem: Codable, Identifiable, Hashable, Sendable {
     let id: UUID
     let folderID: UUID
-    /// Path relative to the linked folder root (e.g. "Kicks/Punchy_Kick_04.wav")
     let relativePath: String
     let fileName: String
     let subfolderPath: String
     let fileSize: Int64
     let modifiedAt: Date
 
-    // Audio Metadata
     let sampleRate: Int
     let channelCount: Int
     let durationSec: Double
     let waveformBins: [Float]
 
-    // Acoustic & 3D Constellation Local Cluster Coordinates (-1...1 inside its galaxy)
     var galaxy: SampleGalaxy
     var normalizedX: Float
     var normalizedY: Float
     var normalizedZ: Float
-    /// 0.0 = clean/traditional cluster core, 1.0 = processed/wild outer fringe
     var traditionalWildScore: Float
     var brightness: Float
     var autoTags: [AcousticTag]
@@ -313,7 +305,7 @@ struct SampleLibraryIndex: Codable, Sendable {
     var useFilenameHints: Bool = true
 }
 
-// MARK: - Browser Load Settings Payload (RAW vs APPLY SETTINGS)
+// MARK: - Browser Load Settings Payload
 
 struct BrowserPreviewSettings: Equatable, Sendable {
     var pitchSemitones: Float = 0.0
