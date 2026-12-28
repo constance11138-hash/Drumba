@@ -64,11 +64,19 @@ struct ConstellationBrowserView: View {
     let onClose: () -> Void
 
     @State private var canvasMode: BrowserCanvasMode = .constellation
+    @State private var focusedGalaxy: SampleGalaxy? = nil
     @State private var traditionalWildMode: TraditionalWildMode = .all
     @State private var selectedAutoTags: Set<AcousticTag> = []
     @State private var selectedUserTags: Set<String> = []
+
+    // 2-Column Folder Navigator State
     @State private var selectedFolderID: UUID? = nil
+    @State private var currentSubpath: String = ""
     @State private var searchText: String = ""
+
+    // Gyroscope Tilt Parallax & Sun Flare Pulse
+    @AppStorage("drumba.constellation.gyroParallax") private var gyroParallaxEnabled: Bool = true
+    @State private var sunPulseTrigger = UUID()
 
     @State private var selectedSample: SampleItem? = nil
     @State private var activeSheet: BrowserSheet? = nil
@@ -97,9 +105,7 @@ struct ConstellationBrowserView: View {
         library.filteredSamples(
             selectedAutoTags: selectedAutoTags,
             selectedUserTags: selectedUserTags,
-            traditionalWild: traditionalWildMode,
-            folderID: canvasMode == .folderList ? selectedFolderID : nil,
-            searchText: canvasMode == .folderList ? searchText : ""
+            traditionalWild: traditionalWildMode
         )
     }
 
@@ -120,18 +126,24 @@ struct ConstellationBrowserView: View {
                         .frame(width: 184)
 
                     VStack(spacing: 8) {
-                        // Main Canvas Viewport (Constellation Starfield OR In-Place Folder List)
+                        // Main Canvas Viewport (3D Constellation OR 2-Column Folder Tree)
                         Group {
                             if canvasMode == .constellation {
                                 ConstellationStarfieldView(
                                     samples: filteredSamples,
                                     selectedSample: selectedSample,
+                                    focusedGalaxy: $focusedGalaxy,
+                                    gyroEnabled: gyroParallaxEnabled,
+                                    sunPulseTrigger: sunPulseTrigger,
                                     hasLinkedFolders: !library.linkedFolders.isEmpty,
                                     isScanning: library.isScanning,
                                     scanProgress: library.scanProgress,
                                     scanStatusText: library.scanStatusText,
                                     onAuditionSample: { item, force in
                                         selectAndAudition(item, forcePlay: force)
+                                    },
+                                    onTriggerSunRandom: {
+                                        jumpToRandomSample()
                                     },
                                     onRequestLinkFolder: {
                                         activeSheet = .folderPicker
@@ -141,9 +153,10 @@ struct ConstellationBrowserView: View {
                                 BrowserFolderListView(
                                     library: library,
                                     previewBus: previewBus,
-                                    samples: filteredSamples,
+                                    baseSamples: filteredSamples,
                                     selectedSample: selectedSample,
                                     selectedFolderID: $selectedFolderID,
+                                    currentSubpath: $currentSubpath,
                                     searchText: $searchText,
                                     onSelectSample: { item in
                                         selectAndAudition(item, forcePlay: false)
@@ -161,7 +174,7 @@ struct ConstellationBrowserView: View {
                                 .stroke(borderDark, lineWidth: 1)
                         )
 
-                        // Equal-Height Bottom Cards (Always Visible in Both Constellation & Folder Views)
+                        // Equal-Height Bottom Cards (Always Visible in Both Constellation & Files Views)
                         HStack(spacing: 10) {
                             layersCard
                             previewAndLoadCard
@@ -211,11 +224,10 @@ struct ConstellationBrowserView: View {
         }
     }
 
-    // MARK: - Top Toolbar (Swapped Order: CONSTELLATION | FILES | TAGS)
+    // MARK: - Top Toolbar (CONSTELLATION | FILES | TAGS)
 
     private var topBrowserToolbar: some View {
         HStack(spacing: 8) {
-            // Mode Pill: DRUM KITS (roadmap) | ONE-SHOTS (active)
             HStack(spacing: 2) {
                 Text("DRUM KITS")
                     .font(.system(size: 10.5, weight: .bold))
@@ -239,7 +251,6 @@ struct ConstellationBrowserView: View {
 
             Spacer(minLength: 4)
 
-            // TRAD <-> WILD + RANDOM
             HStack(spacing: 4) {
                 Button {
                     traditionalWildMode = traditionalWildMode.next
@@ -278,7 +289,7 @@ struct ConstellationBrowserView: View {
                 .disabled(filteredSamples.isEmpty)
             }
 
-            // Canvas View Toggle: CONSTELLATION | FILES (Right Beside Each Other)
+            // Canvas Toggle: CONSTELLATION | FILES
             HStack(spacing: 4) {
                 Button {
                     canvasMode = .constellation
@@ -323,7 +334,7 @@ struct ConstellationBrowserView: View {
                 .buttonStyle(.plain)
             }
 
-            // TAGS Filter Button (To the Right of Files)
+            // TAGS Filter Button
             Button {
                 activeSheet = .tagFilters
             } label: {
@@ -352,7 +363,7 @@ struct ConstellationBrowserView: View {
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundColor(.red)
                     .lineLimit(1)
-                    .frame(maxWidth: 160, alignment: .trailing)
+                    .frame(maxWidth: 150, alignment: .trailing)
             } else if !library.scanStatusText.isEmpty {
                 Text(library.scanStatusText)
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -360,7 +371,6 @@ struct ConstellationBrowserView: View {
                     .lineLimit(1)
             }
 
-            // DONE Button
             Button {
                 previewBus.stop()
                 onClose()
@@ -382,11 +392,10 @@ struct ConstellationBrowserView: View {
         .overlay(RoundedRectangle(cornerRadius: 9).stroke(borderDark, lineWidth: 1))
     }
 
-    // MARK: - Left Channel Sidebar (Native MAIN / A / B / C + BANK 1 / 2 + 8 Lanes + Link Folder)
+    // MARK: - Left Channel Sidebar (MAIN / A / B / C + BANK 1 / 2 + 8 Lanes + Link Folder & Options Wrench)
 
     private var leftChannelSidebar: some View {
         VStack(spacing: 6) {
-            // Global MAIN / A / B / C Switcher
             HStack(spacing: 4) {
                 ForEach(AuditionSlot.allCases) { slot in
                     let isSelected = audio.globalAuditionSlot == slot
@@ -414,13 +423,11 @@ struct ConstellationBrowserView: View {
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
 
-            // BANK 1 / BANK 2
             HStack(spacing: 4) {
                 browserBankButton(title: "BANK 1", bank: 0)
                 browserBankButton(title: "BANK 2", bank: 1)
             }
 
-            // 8 Channel Lanes with Live Mini VU Meters
             VStack(spacing: 4) {
                 ForEach((audio.selectedBank * 8)..<(audio.selectedBank * 8 + 8), id: \.self) { idx in
                     if idx < audio.channels.count {
@@ -430,7 +437,6 @@ struct ConstellationBrowserView: View {
             }
             .frame(maxHeight: .infinity)
 
-            // Bottom "+ Link Folder" + Folder Menu
             HStack(spacing: 5) {
                 Button {
                     activeSheet = .folderPicker
@@ -450,14 +456,42 @@ struct ConstellationBrowserView: View {
                 }
                 .buttonStyle(.plain)
 
+                // Wrench Options Menu: Gyro Parallax, Filename Hints, Rescan & Unlink
                 Menu {
+                    Section("Constellation Engine") {
+                        Button {
+                            gyroParallaxEnabled.toggle()
+                        } label: {
+                            if gyroParallaxEnabled {
+                                Label("Gyro Tilt Parallax", systemImage: "checkmark")
+                            } else {
+                                Text("Gyro Tilt Parallax")
+                            }
+                        }
+
+                        Button {
+                            library.setUseFilenameHints(!library.useFilenameHints)
+                        } label: {
+                            if library.useFilenameHints {
+                                Label("Use Filename & Folder Hints", systemImage: "checkmark")
+                            } else {
+                                Text("Use Filename & Folder Hints")
+                            }
+                        }
+                    }
+
+                    Divider()
+
                     if library.linkedFolders.isEmpty {
                         Text("No folders linked")
                     } else {
                         Section("Linked Folders") {
                             ForEach(library.linkedFolders) { folder in
                                 Button(role: .destructive) {
-                                    if selectedFolderID == folder.id { selectedFolderID = nil }
+                                    if selectedFolderID == folder.id {
+                                        selectedFolderID = nil
+                                        currentSubpath = ""
+                                    }
                                     library.unlinkFolder(id: folder.id)
                                 } label: {
                                     Label("Unlink \(folder.displayName) (\(folder.sampleCount))", systemImage: "trash")
@@ -466,9 +500,9 @@ struct ConstellationBrowserView: View {
                         }
                         Divider()
                         Button {
-                            library.rescanAllFolders()
+                            library.rescanAllFolders(forceReanalyze: true)
                         } label: {
-                            Label("Rescan All Folders", systemImage: "arrow.clockwise")
+                            Label("Re-Analyze All Folders", systemImage: "arrow.clockwise")
                         }
                     }
                 } label: {
@@ -559,7 +593,7 @@ struct ConstellationBrowserView: View {
         )
     }
 
-    // MARK: - Bottom-Left Card: Active Channel & Slot Layers (ALL Trigger + L1–L4 Tap-to-Select & Play)
+    // MARK: - Bottom-Left Card: Active Channel & Slot Layers
 
     private var layersCard: some View {
         let ch = audio.channels[chIdx]
@@ -574,7 +608,6 @@ struct ConstellationBrowserView: View {
 
                 Spacer()
 
-                // Cyan ALL Trigger Pill
                 Text("ALL")
                     .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
                     .foregroundColor(cyan)
@@ -656,7 +689,7 @@ struct ConstellationBrowserView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderDark, lineWidth: 1))
     }
 
-    // MARK: - Bottom-Right Card: PREVIEW & LOAD (Pitch / Log HPF / Log LPF / FLAT / RAW | APPLY SETTINGS / LOAD TO L#)
+    // MARK: - Bottom-Right Card: PREVIEW & LOAD
 
     private var previewAndLoadCard: some View {
         let s = previewBus.settings
@@ -664,7 +697,6 @@ struct ConstellationBrowserView: View {
         let lpfNorm = logNorm(freq: s.lpfFreqHz, minHz: 40.0, maxHz: 20_000.0)
 
         return VStack(spacing: 7) {
-            // Header + Selected File Info + FLAT Reset
             HStack(spacing: 8) {
                 Text("PREVIEW & LOAD")
                     .font(.system(size: 11.5, weight: .heavy))
@@ -697,7 +729,6 @@ struct ConstellationBrowserView: View {
                 .buttonStyle(.plain)
             }
 
-            // Compact Audition Waveform (Tap to Replay Through Preview Bus)
             Button {
                 if let sample = selectedSample {
                     selectAndAudition(sample, forcePlay: true)
@@ -721,7 +752,6 @@ struct ConstellationBrowserView: View {
             }
             .buttonStyle(.plain)
 
-            // 3 Preview Bus Sliders (PITCH, HPF, LPF)
             VStack(spacing: 4) {
                 previewSliderRow(
                     title: "PITCH",
@@ -756,7 +786,6 @@ struct ConstellationBrowserView: View {
 
             Spacer(minLength: 0)
 
-            // Bottom Action Row: RAW | APPLY SETTINGS + LOAD TO L#
             HStack(spacing: 8) {
                 HStack(spacing: 2) {
                     Button {
@@ -863,11 +892,19 @@ struct ConstellationBrowserView: View {
     }
 
     private func jumpToRandomSample() {
-        let pool = filteredSamples
+        let basePool = filteredSamples
+        let pool: [SampleItem] = {
+            if canvasMode == .constellation, let focused = focusedGalaxy {
+                let gPool = basePool.filter { $0.galaxy == focused }
+                return gPool.isEmpty ? basePool : gPool
+            }
+            return basePool
+        }()
         guard !pool.isEmpty else { return }
         let candidates = pool.count > 1 ? pool.filter { $0.id != selectedSample?.id } : pool
         if let picked = candidates.randomElement() {
             selectAndAudition(picked, forcePlay: true)
+            sunPulseTrigger = UUID()
         }
     }
 
@@ -907,7 +944,7 @@ struct ConstellationBrowserView: View {
     }
 }
 
-// MARK: - Quick Tag Filters Sheet (Expanded with Full Custom Tag Manager in Drop 3)
+// MARK: - Quick Tag Filters Sheet (Expanded with Full Custom User Tag Manager Next)
 
 private struct QuickTagFilterSheet: View {
     @Environment(\.dismiss) private var dismiss

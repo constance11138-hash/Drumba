@@ -12,45 +12,56 @@ enum SampleGalaxy: String, CaseIterable, Codable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
-    /// Anchor center in normalized 0...1 Constellation space (matches preview layout)
-    var anchorPoint: CGPoint {
+    var shortPickerLabel: String {
         switch self {
-        case .kicks:      return CGPoint(x: 0.25, y: 0.72)
-        case .percussion: return CGPoint(x: 0.27, y: 0.25)
-        case .snares:     return CGPoint(x: 0.52, y: 0.49)
-        case .hiHats:     return CGPoint(x: 0.76, y: 0.26)
-        case .fxOthers:   return CGPoint(x: 0.78, y: 0.72)
+        case .kicks:      return "KICKS"
+        case .snares:     return "SNARES"
+        case .hiHats:     return "HI-HATS"
+        case .percussion: return "PERCUSSION"
+        case .fxOthers:   return "FX"
         }
     }
 
-    /// NASA solar-plasma core -> mid -> outer neon colors
+    /// Static 3D galactic coordinates arranged around the central Sun at (0, 0, 0)
+    /// (+X right, +Y up, +Z toward camera)
+    var anchor3D: (x: Float, y: Float, z: Float) {
+        switch self {
+        case .kicks:      return (-0.80, -0.02,  0.46)
+        case .snares:     return ( 0.18, -0.02,  0.58)
+        case .fxOthers:   return ( 1.00,  0.01, -0.04)
+        case .hiHats:     return ( 0.36,  0.03, -0.62)
+        case .percussion: return (-0.56,  0.02, -0.52)
+        }
+    }
+
+    /// Toned-down solar-plasma core -> mid -> outer neon colors (crisp & non-blinding)
     var coreColor: Color {
         switch self {
-        case .kicks:      return Color(red: 1.00, green: 0.94, blue: 0.78)
-        case .snares:     return Color(red: 1.00, green: 0.97, blue: 0.80)
-        case .hiHats:     return Color(red: 0.88, green: 0.99, blue: 1.00)
-        case .percussion: return Color(red: 1.00, green: 0.86, blue: 0.98)
-        case .fxOthers:   return Color(red: 0.84, green: 1.00, blue: 0.94)
+        case .kicks:      return Color(red: 1.00, green: 0.91, blue: 0.76)
+        case .snares:     return Color(red: 1.00, green: 0.94, blue: 0.74)
+        case .hiHats:     return Color(red: 0.84, green: 0.97, blue: 1.00)
+        case .percussion: return Color(red: 0.98, green: 0.84, blue: 1.00)
+        case .fxOthers:   return Color(red: 0.80, green: 0.99, blue: 0.92)
         }
     }
 
     var midColor: Color {
         switch self {
-        case .kicks:      return Color(red: 1.00, green: 0.44, blue: 0.16)
-        case .snares:     return Color(red: 1.00, green: 0.74, blue: 0.14)
-        case .hiHats:     return Color(red: 0.16, green: 0.84, blue: 1.00)
-        case .percussion: return Color(red: 0.92, green: 0.30, blue: 0.96)
-        case .fxOthers:   return Color(red: 0.18, green: 0.92, blue: 0.72)
+        case .kicks:      return Color(red: 0.98, green: 0.44, blue: 0.20)
+        case .snares:     return Color(red: 0.98, green: 0.72, blue: 0.20)
+        case .hiHats:     return Color(red: 0.24, green: 0.80, blue: 0.98)
+        case .percussion: return Color(red: 0.84, green: 0.36, blue: 0.95)
+        case .fxOthers:   return Color(red: 0.22, green: 0.88, blue: 0.70)
         }
     }
 
     var outerColor: Color {
         switch self {
-        case .kicks:      return Color(red: 0.92, green: 0.14, blue: 0.22)
-        case .snares:     return Color(red: 0.96, green: 0.40, blue: 0.08)
-        case .hiHats:     return Color(red: 0.14, green: 0.42, blue: 0.98)
-        case .percussion: return Color(red: 0.56, green: 0.18, blue: 0.98)
-        case .fxOthers:   return Color(red: 0.12, green: 0.56, blue: 0.68)
+        case .kicks:      return Color(red: 0.86, green: 0.20, blue: 0.22)
+        case .snares:     return Color(red: 0.88, green: 0.44, blue: 0.12)
+        case .hiHats:     return Color(red: 0.20, green: 0.48, blue: 0.92)
+        case .percussion: return Color(red: 0.56, green: 0.24, blue: 0.92)
+        case .fxOthers:   return Color(red: 0.16, green: 0.58, blue: 0.66)
         }
     }
 }
@@ -189,10 +200,11 @@ struct SampleItem: Codable, Identifiable, Hashable, Sendable {
     let durationSec: Double
     let waveformBins: [Float]
 
-    // Acoustic & Constellation Data
+    // Acoustic & 3D Constellation Local Cluster Coordinates (-1...1 inside its galaxy)
     var galaxy: SampleGalaxy
     var normalizedX: Float
     var normalizedY: Float
+    var normalizedZ: Float
     /// 0.0 = clean/traditional cluster core, 1.0 = processed/wild outer fringe
     var traditionalWildScore: Float
     var brightness: Float
@@ -215,17 +227,90 @@ struct SampleItem: Codable, Identifiable, Hashable, Sendable {
     var allTagLabels: [String] {
         autoTags.map(\.rawValue) + userTags
     }
+
+    enum CodingKeys: String, CodingKey {
+        case id, folderID, relativePath, fileName, subfolderPath, fileSize, modifiedAt
+        case sampleRate, channelCount, durationSec, waveformBins
+        case galaxy, normalizedX, normalizedY, normalizedZ
+        case traditionalWildScore, brightness, autoTags, userTags
+    }
+
+    init(
+        id: UUID,
+        folderID: UUID,
+        relativePath: String,
+        fileName: String,
+        subfolderPath: String,
+        fileSize: Int64,
+        modifiedAt: Date,
+        sampleRate: Int,
+        channelCount: Int,
+        durationSec: Double,
+        waveformBins: [Float],
+        galaxy: SampleGalaxy,
+        normalizedX: Float,
+        normalizedY: Float,
+        normalizedZ: Float,
+        traditionalWildScore: Float,
+        brightness: Float,
+        autoTags: [AcousticTag],
+        userTags: [String]
+    ) {
+        self.id = id
+        self.folderID = folderID
+        self.relativePath = relativePath
+        self.fileName = fileName
+        self.subfolderPath = subfolderPath
+        self.fileSize = fileSize
+        self.modifiedAt = modifiedAt
+        self.sampleRate = sampleRate
+        self.channelCount = channelCount
+        self.durationSec = durationSec
+        self.waveformBins = waveformBins
+        self.galaxy = galaxy
+        self.normalizedX = normalizedX
+        self.normalizedY = normalizedY
+        self.normalizedZ = normalizedZ
+        self.traditionalWildScore = traditionalWildScore
+        self.brightness = brightness
+        self.autoTags = autoTags
+        self.userTags = userTags
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        folderID = try c.decode(UUID.self, forKey: .folderID)
+        relativePath = try c.decode(String.self, forKey: .relativePath)
+        fileName = try c.decode(String.self, forKey: .fileName)
+        subfolderPath = try c.decode(String.self, forKey: .subfolderPath)
+        fileSize = try c.decode(Int64.self, forKey: .fileSize)
+        modifiedAt = try c.decode(Date.self, forKey: .modifiedAt)
+        sampleRate = try c.decode(Int.self, forKey: .sampleRate)
+        channelCount = try c.decode(Int.self, forKey: .channelCount)
+        durationSec = try c.decode(Double.self, forKey: .durationSec)
+        waveformBins = try c.decode([Float].self, forKey: .waveformBins)
+        galaxy = try c.decode(SampleGalaxy.self, forKey: .galaxy)
+        normalizedX = try c.decode(Float.self, forKey: .normalizedX)
+        normalizedY = try c.decode(Float.self, forKey: .normalizedY)
+        normalizedZ = try c.decodeIfPresent(Float.self, forKey: .normalizedZ) ?? 0.0
+        traditionalWildScore = try c.decode(Float.self, forKey: .traditionalWildScore)
+        brightness = try c.decode(Float.self, forKey: .brightness)
+        autoTags = try c.decode([AcousticTag].self, forKey: .autoTags)
+        userTags = try c.decode([String].self, forKey: .userTags)
+    }
 }
 
 // MARK: - Persistent Library Cache Container
 
 struct SampleLibraryIndex: Codable, Sendable {
-    static let currentSchemaVersion = 1
+    static let currentSchemaVersion = 2
 
     var schemaVersion: Int = SampleLibraryIndex.currentSchemaVersion
     var folders: [LinkedSampleFolder] = []
     var samples: [SampleItem] = []
     var customTagCatalog: [String] = []
+    var useFilenameHints: Bool = true
 }
 
 // MARK: - Browser Load Settings Payload (RAW vs APPLY SETTINGS)

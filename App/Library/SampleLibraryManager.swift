@@ -8,6 +8,7 @@ final class SampleLibraryManager: ObservableObject {
     @Published private(set) var linkedFolders: [LinkedSampleFolder] = []
     @Published private(set) var samples: [SampleItem] = []
     @Published private(set) var customTagCatalog: [String] = []
+    @Published var useFilenameHints: Bool = true
 
     @Published private(set) var isScanning: Bool = false
     @Published private(set) var scanProgress: Double = 0.0
@@ -16,6 +17,7 @@ final class SampleLibraryManager: ObservableObject {
 
     private let analyzer = OneShotAnalyzer()
     private var scanTask: Task<Void, Never>? = nil
+    private var needsSchemaMigrationScan: Bool = false
 
     /// Active security-scoped folder URLs kept open while the browser is active
     private var activeScopedFolders: [UUID: URL] = [:]
@@ -45,8 +47,16 @@ final class SampleLibraryManager: ObservableObject {
             return
         }
         linkedFolders = decoded.folders
-        samples = decoded.samples
         customTagCatalog = decoded.customTagCatalog
+        useFilenameHints = decoded.useFilenameHints
+
+        if decoded.schemaVersion < SampleLibraryIndex.currentSchemaVersion {
+            // Keep linked folders & custom tags, but trigger automatic one-time re-analysis for 3D + fixed vDSP
+            samples = []
+            needsSchemaMigrationScan = !decoded.folders.isEmpty
+        } else {
+            samples = decoded.samples
+        }
     }
 
     private func saveIndexToDisk() {
@@ -54,13 +64,23 @@ final class SampleLibraryManager: ObservableObject {
             schemaVersion: SampleLibraryIndex.currentSchemaVersion,
             folders: linkedFolders,
             samples: samples,
-            customTagCatalog: customTagCatalog
+            customTagCatalog: customTagCatalog,
+            useFilenameHints: useFilenameHints
         )
         let destination = indexFileURL
         Task.detached(priority: .utility) {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: destination, options: .atomic)
             }
+        }
+    }
+
+    func setUseFilenameHints(_ enabled: Bool) {
+        guard useFilenameHints != enabled else { return }
+        useFilenameHints = enabled
+        saveIndexToDisk()
+        if !linkedFolders.isEmpty {
+            rescanAllFolders(forceReanalyze: true)
         }
     }
 
@@ -74,7 +94,6 @@ final class SampleLibraryManager: ObservableObject {
         }
 
         do {
-            // iPadOS uses .minimalBookmark (macOS-only .withSecurityScope does not exist on iOS)
             let bookmark = try url.bookmarkData(
                 options: .minimalBookmark,
                 includingResourceValuesForKeys: nil,
@@ -82,18 +101,17 @@ final class SampleLibraryManager: ObservableObject {
             )
             let displayName = url.lastPathComponent.isEmpty ? "Sample Folder" : url.lastPathComponent
 
-            // Avoid duplicate folder entry if user re-picks same name & path
             if let existingIdx = linkedFolders.firstIndex(where: { $0.displayName == displayName }) {
                 linkedFolders[existingIdx].bookmarkData = bookmark
                 saveIndexToDisk()
-                rescanFolder(id: linkedFolders[existingIdx].id)
+                rescanFolder(id: linkedFolders[existingIdx].id, forceReanalyze: true)
                 return
             }
 
             let folder = LinkedSampleFolder(displayName: displayName, bookmarkData: bookmark)
             linkedFolders.append(folder)
             saveIndexToDisk()
-            rescanFolder(id: folder.id)
+            rescanFolder(id: folder.id, forceReanalyze: true)
         } catch {
             lastLibraryError = "Could not link folder: \(error.localizedDescription)"
         }
@@ -108,7 +126,6 @@ final class SampleLibraryManager: ObservableObject {
         saveIndexToDisk()
     }
 
-    /// Call when opening the Sound / Constellation Browser so auditioning is instant
     func beginBrowserSession() {
         for idx in linkedFolders.indices {
             let folder = linkedFolders[idx]
@@ -133,9 +150,13 @@ final class SampleLibraryManager: ObservableObject {
                 }
             }
         }
+
+        if needsSchemaMigrationScan && !isScanning {
+            needsSchemaMigrationScan = false
+            rescanAllFolders(forceReanalyze: true)
+        }
     }
 
-    /// Call when closing the Sound / Constellation Browser to release iPadOS security scopes cleanly
     func endBrowserSession() {
         for (_, url) in activeScopedFolders {
             url.stopAccessingSecurityScopedResource()
@@ -143,7 +164,6 @@ final class SampleLibraryManager: ObservableObject {
         activeScopedFolders.removeAll()
     }
 
-    /// Resolves the live file URL for auditioning or copying into a kit on LOAD
     func resolveFileURL(for item: SampleItem) -> URL? {
         if let root = activeScopedFolders[item.folderID] {
             let fileURL = root.appendingPathComponent(item.relativePath)
@@ -167,14 +187,14 @@ final class SampleLibraryManager: ObservableObject {
 
     // MARK: - Background Incremental Scanner
 
-    func rescanAllFolders() {
+    func rescanAllFolders(forceReanalyze: Bool = false) {
         let ids = linkedFolders.map(\.id)
         guard !ids.isEmpty else { return }
-        runScan(forFolderIDs: ids)
+        runScan(forFolderIDs: ids, forceReanalyze: forceReanalyze)
     }
 
-    func rescanFolder(id: UUID) {
-        runScan(forFolderIDs: [id])
+    func rescanFolder(id: UUID, forceReanalyze: Bool = false) {
+        runScan(forFolderIDs: [id], forceReanalyze: forceReanalyze)
     }
 
     func cancelScan() {
@@ -184,13 +204,12 @@ final class SampleLibraryManager: ObservableObject {
         scanStatusText = ""
     }
 
-    private func runScan(forFolderIDs targetIDs: [UUID]) {
+    private func runScan(forFolderIDs targetIDs: [UUID], forceReanalyze: Bool) {
         scanTask?.cancel()
 
         let foldersToScan = linkedFolders.filter { targetIDs.contains($0.id) }
         guard !foldersToScan.isEmpty else { return }
 
-        // Index existing samples by (folderID + relativePath) for fast incremental skip
         var existingByKey: [String: SampleItem] = [:]
         for item in samples where targetIDs.contains(item.folderID) {
             existingByKey["\(item.folderID.uuidString)|\(item.relativePath)"] = item
@@ -202,6 +221,7 @@ final class SampleLibraryManager: ObservableObject {
         lastLibraryError = nil
 
         let localAnalyzer = self.analyzer
+        let useHints = self.useFilenameHints
 
         scanTask = Task.detached(priority: .utility) { [weak self] in
             var newSamplesByFolder: [UUID: [SampleItem]] = [:]
@@ -223,7 +243,6 @@ final class SampleLibraryManager: ObservableObject {
                 .ubiquitousItemDownloadingStatusKey
             ]
 
-            // Step 1: Enumerate audio files across target linked folders
             for folder in foldersToScan {
                 if Task.isCancelled { return }
                 var isStale = false
@@ -253,7 +272,6 @@ final class SampleLibraryManager: ObservableObject {
                     guard let vals = try? fileURL.resourceValues(forKeys: Set(keys)),
                           vals.isRegularFile == true else { continue }
 
-                    // Skip unloaded iCloud stubs gracefully so scanning never stalls
                     if vals.isUbiquitousItem == true,
                        let status = vals.ubiquitousItemDownloadingStatus,
                        status != .current {
@@ -279,12 +297,13 @@ final class SampleLibraryManager: ObservableObject {
                 self?.scanStatusText = total == 0 ? "No audio files found" : "Analyzing 0 / \(total)..."
             }
 
-            // Step 2: Analyze new/modified files (skip unchanged cached entries)
             for (index, entry) in discoveredFiles.enumerated() {
                 if Task.isCancelled { return }
 
                 let cacheKey = "\(entry.folder.id.uuidString)|\(entry.relPath)"
-                if let cached = existingByKey[cacheKey],
+                let existing = existingByKey[cacheKey]
+                if !forceReanalyze,
+                   let cached = existing,
                    cached.fileSize == entry.size,
                    abs(cached.modifiedAt.timeIntervalSince(entry.modDate)) < 1.0 {
                     newSamplesByFolder[entry.folder.id, default: []].append(cached)
@@ -294,12 +313,13 @@ final class SampleLibraryManager: ObservableObject {
                     relativePath: entry.relPath,
                     fileSize: entry.size,
                     modifiedAt: entry.modDate,
-                    inheritedUserTags: entry.folder.defaultUserTags
+                    inheritedUserTags: existing?.userTags ?? entry.folder.defaultUserTags,
+                    useFilenameHints: useHints
                 ) {
                     newSamplesByFolder[entry.folder.id, default: []].append(analyzed)
                 }
 
-                if index % 12 == 0 || index == total - 1 {
+                if index % 16 == 0 || index == total - 1 {
                     let progress = Double(index + 1) / Double(max(1, total))
                     let done = index + 1
                     await MainActor.run { [weak self] in
@@ -324,13 +344,13 @@ final class SampleLibraryManager: ObservableObject {
                 self.samples = merged.sorted { $0.fileName.localizedCaseInsensitiveCompare($1.fileName) == .orderedAscending }
                 self.isScanning = false
                 self.scanProgress = 1.0
-                self.scanStatusText = "\(self.samples.count) one-shots ready"
+                self.scanStatusText = "\(self.samples.count) one-shots"
                 self.saveIndexToDisk()
             }
         }
     }
 
-    // MARK: - Filtering & Querying (Constellation + Folder List + Tags)
+    // MARK: - Filtering & Querying
 
     func filteredSamples(
         selectedAutoTags: Set<AcousticTag>,
@@ -366,7 +386,7 @@ final class SampleLibraryManager: ObservableObject {
         }
     }
 
-    // MARK: - User Custom Tags (Per-Sample & Bulk-by-Folder)
+    // MARK: - User Custom Tags
 
     func createCustomTag(_ rawName: String) {
         let clean = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -415,15 +435,6 @@ final class SampleLibraryManager: ObservableObject {
                 samples[i].userTags.append(clean)
             }
         }
-        saveIndexToDisk()
-    }
-
-    func overrideGalaxy(_ galaxy: SampleGalaxy, forSampleID sampleID: UUID) {
-        guard let idx = samples.firstIndex(where: { $0.id == sampleID }) else { return }
-        samples[idx].galaxy = galaxy
-        let anchor = galaxy.anchorPoint
-        samples[idx].normalizedX = min(max(Float(anchor.x) + Float.random(in: -0.06...0.06), 0.05), 0.95)
-        samples[idx].normalizedY = min(max(Float(anchor.y) + Float.random(in: -0.06...0.06), 0.08), 0.92)
         saveIndexToDisk()
     }
 }

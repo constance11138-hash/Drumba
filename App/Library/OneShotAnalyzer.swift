@@ -9,7 +9,6 @@ struct OneShotMLHint: Sendable {
     var galaxy: SampleGalaxy?
     var roleTag: AcousticTag?
     var confidence: Float
-    /// Optional 2D embedding offset in -1...1 for finer intra-cluster separation
     var embeddingOffset: (Float, Float)?
 }
 
@@ -18,8 +17,6 @@ protocol OneShotMLClassifying: Sendable {
     func classify(monoSamples: [Float], sampleRate: Double) -> OneShotMLHint?
 }
 
-/// Auto-activates when PANNsMobileNetV2.mlpackage is dropped into App/ML/.
-/// When absent, returns nil cleanly so vDSP runs standalone with zero overhead.
 final class PANNsCoreMLClassifier: OneShotMLClassifying, @unchecked Sendable {
     private let model: MLModel?
     private let lock = NSLock()
@@ -39,7 +36,6 @@ final class PANNsCoreMLClassifier: OneShotMLClassifying, @unchecked Sendable {
     func classify(monoSamples: [Float], sampleRate: Double) -> OneShotMLHint? {
         guard let model = model, !monoSamples.isEmpty else { return nil }
 
-        // Resample / pad to 1.0s @ 32 kHz (32,000 samples) for PANNs MobileNetV2
         let targetSR = 32_000.0
         let targetLen = 32_000
         let resampled = Self.resampleLinear(monoSamples, from: sampleRate, to: targetSR, maxOutputCount: targetLen)
@@ -65,13 +61,11 @@ final class PANNsCoreMLClassifier: OneShotMLClassifying, @unchecked Sendable {
         }
 
         let p = probs.dataPointer.bindMemory(to: Float.self, capacity: probs.count)
-
-        // AudioSet drum class indices (PANNs 527-class ontology)
-        let kickScore = max(p[165], p[164])                         // Bass drum / Kick
-        let snareScore = max(p[162], p[163])                        // Snare / Rimshot
-        let hatScore = max(p[166], p[167])                          // Hi-hat / Cymbal
-        let clapScore = max(p[63], p[64])                           // Clapping / Applause transient
-        let percScore = max(p[161], max(p[168], max(p[169], p[171]))) // Drum / Tambourine / Cowbell / Wood block
+        let kickScore = max(p[165], p[164])
+        let snareScore = max(p[162], p[163])
+        let hatScore = max(p[166], p[167])
+        let clapScore = max(p[63], p[64])
+        let percScore = max(p[161], max(p[168], max(p[169], p[171])))
 
         let scores: [(SampleGalaxy, AcousticTag, Float)] = [
             (.kicks, .kick, kickScore),
@@ -85,7 +79,6 @@ final class PANNsCoreMLClassifier: OneShotMLClassifying, @unchecked Sendable {
             return nil
         }
 
-        // Optional 1024-D embedding projection if exported alongside clipwise_output
         var embOffset: (Float, Float)? = nil
         if let emb = output.featureValue(for: "embedding")?.multiArrayValue, emb.count >= 64 {
             let e = emb.dataPointer.bindMemory(to: Float.self, capacity: emb.count)
@@ -94,9 +87,7 @@ final class PANNsCoreMLClassifier: OneShotMLClassifying, @unchecked Sendable {
             let half = emb.count / 2
             for i in 0..<half { sumA += e[i] }
             for i in half..<emb.count { sumB += e[i] }
-            let x = tanh((sumA / Float(half)) * 2.5)
-            let y = tanh((sumB / Float(emb.count - half)) * 2.5)
-            embOffset = (x, y)
+            embOffset = (tanh((sumA / Float(half)) * 2.5), tanh((sumB / Float(emb.count - half)) * 2.5))
         }
 
         return OneShotMLHint(
@@ -124,7 +115,7 @@ final class PANNsCoreMLClassifier: OneShotMLClassifying, @unchecked Sendable {
     }
 }
 
-// MARK: - Fast vDSP Acoustic Feature & Galaxy Analyzer (0 MB Bloat, ~1-2 ms / Sample)
+// MARK: - Fast vDSP Acoustic Feature + Filename Prior + 3D Cluster Analyzer
 
 final class OneShotAnalyzer: @unchecked Sendable {
     static let supportedExtensions: Set<String> = ["wav", "aif", "aiff", "caf", "mp3", "m4a", "flac"]
@@ -144,7 +135,8 @@ final class OneShotAnalyzer: @unchecked Sendable {
         relativePath: String,
         fileSize: Int64,
         modifiedAt: Date,
-        inheritedUserTags: [String]
+        inheritedUserTags: [String],
+        useFilenameHints: Bool = true
     ) -> SampleItem? {
         guard let audioFile = try? AVAudioFile(forReading: fileURL) else { return nil }
 
@@ -154,7 +146,6 @@ final class OneShotAnalyzer: @unchecked Sendable {
         guard totalFrames > 32 else { return nil }
 
         let durationSec = Double(totalFrames) / sampleRate
-        // Cap analysis read at 3.0s so oversized files never spike RAM
         let maxAnalysisFrames = min(totalFrames, Int(sampleRate * 3.0))
         guard let buffer = AVAudioPCMBuffer(
             pcmFormat: format,
@@ -174,7 +165,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
         let leftPtr = channelData[0]
         let rightPtr = channelCount > 1 ? channelData[1] : channelData[0]
 
-        // 1. Mix to mono + compute peak, RMS, clipping density & stereo correlation
+        // 1. Mix to mono + 1-pole DC blocker (eliminates sub-25 Hz DC/mic thump from skewing Kick/Hat)
         var mono = [Float](repeating: 0, count: frameCount)
         var peakAbs: Float = 0
         var peakIndex: Int = 0
@@ -183,10 +174,18 @@ final class OneShotAnalyzer: @unchecked Sendable {
         var sumR2: Double = 0
         var sumLR: Double = 0
 
+        var prevIn: Float = 0
+        var prevOut: Float = 0
+        let dcR: Float = 0.995
+
         for i in 0..<frameCount {
             let l = leftPtr[i]
             let r = rightPtr[i]
-            let m = channelCount > 1 ? 0.5 * (l + r) : l
+            let rawM = channelCount > 1 ? 0.5 * (l + r) : l
+            let m = rawM - prevIn + dcR * prevOut
+            prevIn = rawM
+            prevOut = m
+
             mono[i] = m
             let a = abs(m)
             if a > peakAbs {
@@ -206,23 +205,22 @@ final class OneShotAnalyzer: @unchecked Sendable {
         let rms = sqrt(sumSq / Double(frameCount))
         let crestDb = Float(20.0 * log10(max(Double(peakAbs) / max(rms, 1e-6), 1.0)))
 
-        // Stereo correlation (1.0 = identical mono, <0.90 = genuine stereo width)
         let stereoCorrelation: Float = {
             if channelCount <= 1 { return 1.0 }
             let denom = sqrt(max(sumL2 * sumR2, 1e-12))
             return Float(min(max(sumLR / denom, -1.0), 1.0))
         }()
 
-        // Clipping / saturation density near peak ceiling
         let clipThreshold = peakAbs * 0.96
         var clippedCount = 0
-        for i in 0..<frameCount where abs(mono[i]) >= clipThreshold {
+        let clipWindow = max(1, min(frameCount, Int(sampleRate * 0.15)))
+        for i in 0..<clipWindow where abs(mono[i]) >= clipThreshold {
             clippedCount += 1
         }
-        let clipRatio = Float(clippedCount) / Float(max(1, min(frameCount, Int(sampleRate * 0.15))))
+        let clipRatio = Float(clippedCount) / Float(clipWindow)
 
         // 2. Effective Audible Duration (down to -36 dB from peak)
-        let silenceThresh = peakAbs * 0.01585 // -36 dB
+        let silenceThresh = peakAbs * 0.01585
         var lastAudible = peakIndex
         for i in stride(from: frameCount - 1, through: peakIndex, by: -1) {
             if abs(mono[i]) >= silenceThresh {
@@ -232,7 +230,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
         }
         let effectiveDurSec = max(0.01, Double(max(1, lastAudible - peakIndex)) / sampleRate)
 
-        // 3. Attack Rise Time (10% -> 90% of peak) & Early Transient Ratio (first 25 ms)
+        // 3. Attack Rise Time (10% -> 90%) & Early/Late Energy + Reverb Tail Decorrelation
         var idx10 = 0
         var idx90 = peakIndex
         for i in 0...peakIndex {
@@ -277,7 +275,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
             ? Float(tailSideEnergy / max(tailMidEnergy + tailSideEnergy, 1e-12))
             : 0.0
 
-        // 4. Clap Micro-Transient Detector (staggered spikes in first 45 ms)
+        // 4. Clap Micro-Transient Detector
         let clapPeaks = countMicroTransients(
             mono: mono,
             start: max(0, idx10),
@@ -286,8 +284,8 @@ final class OneShotAnalyzer: @unchecked Sendable {
             sampleRate: sampleRate
         )
 
-        // 5. Zero-Crossing Rate (first 120 ms)
-        let zcrEnd = min(frameCount, peakIndex + Int(sampleRate * 0.12))
+        // 5. Zero-Crossing Rate (first 110 ms)
+        let zcrEnd = min(frameCount, peakIndex + Int(sampleRate * 0.11))
         var zcrCrossings = 0
         if zcrEnd > peakIndex + 2 {
             for i in (peakIndex + 1)..<zcrEnd {
@@ -298,7 +296,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
         }
         let zcrHz = Float(Double(zcrCrossings) * sampleRate / Double(max(1, 2 * (zcrEnd - peakIndex))))
 
-        // 6. vDSP FFT Spectral Features (Main Attack/Body Window + Early/Late Centroid Drop)
+        // 6. Perceptual-Weighted Magnitude FFT Profile (fixes rumble-in-hats misrouting)
         let spec = computeSpectralProfile(mono: mono, startIndex: max(0, peakIndex - 64), sampleRate: sampleRate)
         let earlySpec = computeSpectralProfile(
             mono: mono,
@@ -313,15 +311,16 @@ final class OneShotAnalyzer: @unchecked Sendable {
             windowSize: 1024,
             sampleRate: sampleRate
         )
-        let hasPitchDrop = (earlySpec.centroidHz > bodySpec.centroidHz * 1.35) && (bodySpec.subRatio > 0.35)
+        let hasPitchDrop = (earlySpec.centroidHz > bodySpec.centroidHz * 1.28) && (bodySpec.subPowerRatio > 0.36)
 
         // 7. Mini Waveform (64 bins)
         let bins = buildWaveformBins(mono: mono, count: Self.waveformBinCount)
 
-        // 8. Optional CoreML Stack (PANNs MobileNetV2 if bundled)
+        // 8. Optional CoreML Stack & Optional Filename/Folder Confirmation Hint
         let mlHint = mlClassifier.classify(monoSamples: mono, sampleRate: sampleRate)
+        let nameHint = useFilenameHints ? parseFilenameHint(relativePath: relativePath) : nil
 
-        // 9. Classify Drum Galaxy & Primary Role Tag (vDSP + CoreML fusion)
+        // 9. Classify Drum Galaxy & Primary Role Tag
         let (galaxy, roleTag) = classifyFamily(
             spec: spec,
             effectiveDurSec: effectiveDurSec,
@@ -330,39 +329,36 @@ final class OneShotAnalyzer: @unchecked Sendable {
             clapPeaks: clapPeaks,
             hasPitchDrop: hasPitchDrop,
             attackMs: attackMs,
-            mlHint: mlHint
+            mlHint: mlHint,
+            nameHint: nameHint
         )
 
         // 10. Auto-Detected Acoustic Character Tags
         var tags: [AcousticTag] = [roleTag]
 
-        // Hi-Fi vs Lo-Fi (based on extended top-end bandwidth & roll-off)
-        if spec.rollOff95Hz < 8_200 || (spec.airRatio < 0.008 && spec.highRatio < 0.035 && galaxy != .kicks) {
+        if spec.rollOff95Hz < 8_200 || (spec.airMagRatio < 0.03 && spec.highMagRatio < 0.08 && galaxy != .kicks) {
             tags.append(.loFi)
-        } else if spec.rollOff95Hz >= 12_800 && (spec.airRatio >= 0.025 || spec.highRatio >= 0.10) && clipRatio < 0.04 {
+        } else if spec.rollOff95Hz >= 12_800 && (spec.airMagRatio >= 0.07 || spec.highMagRatio >= 0.18) && clipRatio < 0.04 {
             tags.append(.hiFi)
         }
 
-        // Tonal tilt: Warm vs Crisp / Airy
-        if spec.centroidHz < 1_500 && spec.highRatio < 0.08 {
+        if spec.centroidHz < 1_450 && spec.highMagRatio < 0.14 {
             tags.append(.warm)
         }
-        if spec.highRatio >= 0.14 || spec.centroidHz >= 4_200 {
+        if spec.highMagRatio >= 0.22 || spec.centroidHz >= 4_200 {
             tags.append(.crisp)
         }
-        if spec.airRatio >= 0.055 {
+        if spec.airMagRatio >= 0.11 {
             tags.append(.airy)
         }
 
-        // Low-end weight
-        if spec.subRatio >= 0.42 {
+        if spec.subPowerRatio >= 0.42 {
             tags.append(.subby)
         }
-        if spec.subRatio >= 0.30 && effectiveDurSec >= 0.24 {
+        if spec.subPowerRatio >= 0.30 && effectiveDurSec >= 0.24 {
             tags.append(.boomy)
         }
 
-        // Dynamics & Transient Shape
         if attackMs <= 5.5 && earlyRatio >= 0.32 && crestDb >= 9.5 {
             tags.append(.punchy)
         }
@@ -376,7 +372,6 @@ final class OneShotAnalyzer: @unchecked Sendable {
             tags.append(.distorted)
         }
 
-        // Dry vs Reverb / Room
         let isReverby = (tailEnergyRatio >= 0.22 && effectiveDurSec >= 0.28 && (tailSideRatio >= 0.12 || tailEnergyRatio >= 0.38))
         if isReverby {
             tags.append(.reverb)
@@ -384,7 +379,6 @@ final class OneShotAnalyzer: @unchecked Sendable {
             tags.append(.dry)
         }
 
-        // Duration & Stereo
         if effectiveDurSec < 0.14 {
             tags.append(.short)
         } else if effectiveDurSec > 0.55 {
@@ -392,26 +386,25 @@ final class OneShotAnalyzer: @unchecked Sendable {
         }
         tags.append(stereoCorrelation >= 0.96 ? .mono : .stereo)
 
-        // Deduplicate preserving order
         var seen = Set<AcousticTag>()
         let uniqueTags = tags.filter { seen.insert($0).inserted }
 
-        // 11. Traditional <-> Wild Score (0.0 = classic dry core, 1.0 = wild/processed outer fringe)
-        let wildDistortion = min(clipRatio * 10.0, 1.0) * 0.34
-        let wildReverb = min(tailEnergyRatio * 1.4, 1.0) * 0.24
-        let wildStereo = min(max(0.0, (0.96 - stereoCorrelation) * 1.6), 1.0) * 0.16
-        let wildLength = (durationSec > 1.2 || attackMs > 18.0) ? Float(0.20) : Float(0.0)
-        let wildFlatness = (galaxy == .fxOthers ? Float(0.25) : Float(0.0)) + min(spec.flatness * 0.5, 0.18)
+        // 11. Traditional <-> Wild Score (0.0 = classic dry core, 1.0 = wild/processed fringe — NO hollow FX floor)
+        let wildDistortion = min(clipRatio * 9.5, 1.0) * 0.34
+        let wildReverb = min(tailEnergyRatio * 1.35, 1.0) * 0.26
+        let wildStereo = min(max(0.0, (0.96 - stereoCorrelation) * 1.5), 1.0) * 0.18
+        let wildLength = (durationSec > 1.4 || attackMs > 18.0) ? Float(0.18) : Float(0.0)
+        let wildFlatness = min(spec.flatness * 0.45, 0.18)
         let traditionalWildScore = min(max(wildDistortion + wildReverb + wildStereo + wildLength + wildFlatness, 0.0), 1.0)
 
-        // 12. Deterministic 2D Constellation Coordinates inside Galaxy Sector
+        // 12. Filled 3D Local Cluster Coordinates (-1...1 inside its galaxy — zero donut holes)
         let brightnessNorm = min(max(Float(log10(max(spec.centroidHz, 60.0) / 60.0) / log10(14_000.0 / 60.0)), 0.0), 1.0)
         let durNorm = min(max(Float(effectiveDurSec / 1.0), 0.0), 1.0)
-        let coords = computeGalaxyCoordinates(
-            galaxy: galaxy,
+        let coords = computeLocalCluster3D(
             traditionalWildScore: traditionalWildScore,
             brightness: brightnessNorm,
             durationNorm: durNorm,
+            tailRatio: tailEnergyRatio,
             seedString: relativePath,
             mlOffset: mlHint?.embeddingOffset
         )
@@ -434,6 +427,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
             galaxy: galaxy,
             normalizedX: coords.x,
             normalizedY: coords.y,
+            normalizedZ: coords.z,
             traditionalWildScore: traditionalWildScore,
             brightness: brightnessNorm,
             autoTags: uniqueTags,
@@ -441,17 +435,107 @@ final class OneShotAnalyzer: @unchecked Sendable {
         )
     }
 
-    // MARK: - Spectral Profile via Accelerate vDSP FFT
+    // MARK: - Word-Boundary Filename & Folder Confirmation Parser
+
+    private struct FilenameHint {
+        let galaxy: SampleGalaxy
+        let roleTag: AcousticTag
+        let isLoopOrFX: Bool
+    }
+
+    private func parseFilenameHint(relativePath: String) -> FilenameHint? {
+        // Split path into clean lowercase tokens (preserving camelCase & separators)
+        let noExt = (relativePath as NSString).deletingPathExtension
+        let spaced = noExt.replacingOccurrences(
+            of: "([a-z])([A-Z])",
+            with: "$1 $2",
+            options: .regularExpression
+        )
+        let lower = spaced.lowercased()
+        let rawTokens = lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        // Also strip trailing/leading numbers so "kick04" or "01snare" matches cleanly
+        var tokens = Set<String>(rawTokens)
+        for tok in rawTokens {
+            let lettersOnly = tok.trimmingCharacters(in: .decimalDigits)
+            if lettersOnly.count >= 2 {
+                tokens.insert(lettersOnly)
+            }
+        }
+
+        // Check FX / Loops first so "kick_riser_fx" or "hat_loop_128" routes to FX / OTHERS
+        let fxTokens: Set<String> = [
+            "fx", "sfx", "riser", "risers", "sweep", "sweeps", "impact", "impacts",
+            "downlifter", "uplifter", "drone", "drones", "atmos", "atmosphere",
+            "vox", "vocal", "vocals", "chant", "scratch", "laser", "zap", "siren",
+            "transition", "texture", "textures", "noise", "loop", "loops", "top", "break", "breaks"
+        ]
+        if !tokens.isDisjoint(with: fxTokens) {
+            return FilenameHint(galaxy: .fxOthers, roleTag: .fx, isLoopOrFX: true)
+        }
+
+        let kickTokens: Set<String> = [
+            "kick", "kicks", "kck", "kik", "bd", "bassdrum", "subkick", "808", "808s", "stomp"
+        ]
+        if !tokens.isDisjoint(with: kickTokens) || lower.contains("bass drum") || lower.contains("sub kick") {
+            return FilenameHint(galaxy: .kicks, roleTag: .kick, isLoopOrFX: false)
+        }
+
+        let clapTokens: Set<String> = ["clap", "claps", "clp", "snap", "snaps", "handclap"]
+        if !tokens.isDisjoint(with: clapTokens) {
+            return FilenameHint(galaxy: .snares, roleTag: .clap, isLoopOrFX: false)
+        }
+
+        let snareTokens: Set<String> = [
+            "snare", "snares", "snr", "sd", "rimshot", "rimshots", "sidestick", "crossstick"
+        ]
+        if !tokens.isDisjoint(with: snareTokens) {
+            return FilenameHint(galaxy: .snares, roleTag: .snare, isLoopOrFX: false)
+        }
+
+        let cymbalTokens: Set<String> = ["cymbal", "cymbals", "cym", "crash", "crashes", "ride", "rides", "splash", "china"]
+        if !tokens.isDisjoint(with: cymbalTokens) {
+            return FilenameHint(galaxy: .hiHats, roleTag: .cymbal, isLoopOrFX: false)
+        }
+
+        let hatTokens: Set<String> = [
+            "hat", "hats", "hihat", "hihats", "hh", "ch", "oh", "chh", "ohh",
+            "closedhat", "openhat", "pedalhat"
+        ]
+        if !tokens.isDisjoint(with: hatTokens) || lower.contains("hi hat") || lower.contains("hi-hat") {
+            return FilenameHint(galaxy: .hiHats, roleTag: .hiHat, isLoopOrFX: false)
+        }
+
+        let tomTokens: Set<String> = ["tom", "toms", "floortom", "racktom"]
+        if !tokens.isDisjoint(with: tomTokens) {
+            return FilenameHint(galaxy: .percussion, roleTag: .tom, isLoopOrFX: false)
+        }
+
+        let percTokens: Set<String> = [
+            "perc", "percs", "percussion", "rim", "cowbell", "shaker", "shakers",
+            "tamb", "tambourine", "conga", "congas", "bongo", "bongos", "timbale",
+            "clave", "claves", "woodblock", "block", "triangle", "cabasa", "guiro",
+            "agogo", "maraca", "maracas", "bell", "bells", "chime", "foley", "djembe", "tabla"
+        ]
+        if !tokens.isDisjoint(with: percTokens) {
+            return FilenameHint(galaxy: .percussion, roleTag: .percussion, isLoopOrFX: false)
+        }
+
+        return nil
+    }
+
+    // MARK: - Perceptual-Weighted Magnitude Spectral Profile via Accelerate vDSP FFT
 
     private struct SpectralProfile {
-        var subRatio: Float        // 20 - 140 Hz
-        var lowMidRatio: Float     // 140 - 450 Hz
-        var midRatio: Float        // 450 - 2200 Hz
-        var upperMidRatio: Float   // 2200 - 6000 Hz
-        var highRatio: Float       // 6000 - 12000 Hz
-        var airRatio: Float        // 12000 - 20000 Hz
+        /// Raw power ratio in 28-140 Hz (true low-end weight for kicks/808s)
+        var subPowerRatio: Float
+        /// Perceptual magnitude ratios (prevents weak sub-rumble from overpowering hi-hats)
+        var subMagRatio: Float      // 28 - 140 Hz
+        var lowMidMagRatio: Float   // 140 - 450 Hz
+        var midMagRatio: Float      // 450 - 2200 Hz
+        var upperMidMagRatio: Float // 2200 - 6000 Hz
+        var highMagRatio: Float     // 6000 - 12000 Hz
+        var airMagRatio: Float      // 12000 - 20000 Hz
         var centroidHz: Float
-        var rollOff85Hz: Float
         var rollOff95Hz: Float
         var flatness: Float
     }
@@ -466,9 +550,9 @@ final class OneShotAnalyzer: @unchecked Sendable {
         let halfN = windowSize / 2
         guard let fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2)) else {
             return SpectralProfile(
-                subRatio: 0, lowMidRatio: 0, midRatio: 0, upperMidRatio: 0,
-                highRatio: 0, airRatio: 0, centroidHz: 1000, rollOff85Hz: 6000,
-                rollOff95Hz: 10000, flatness: 0.2
+                subPowerRatio: 0, subMagRatio: 0, lowMidMagRatio: 0, midMagRatio: 0,
+                upperMidMagRatio: 0, highMagRatio: 0, airMagRatio: 0,
+                centroidHz: 1000, rollOff95Hz: 10000, flatness: 0.2
             )
         }
         defer { vDSP_destroy_fftsetup(fftSetup) }
@@ -484,7 +568,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
 
         var realp = [Float](repeating: 0, count: halfN)
         var imagp = [Float](repeating: 0, count: halfN)
-        var mags = [Float](repeating: 0, count: halfN)
+        var powers = [Float](repeating: 0, count: halfN)
 
         realp.withUnsafeMutableBufferPointer { rBuf in
             imagp.withUnsafeMutableBufferPointer { iBuf in
@@ -494,77 +578,88 @@ final class OneShotAnalyzer: @unchecked Sendable {
                     vDSP_ctoz(complexPtr.baseAddress!, 2, &split, 1, vDSP_Length(halfN))
                 }
                 vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
-                vDSP_zvmags(&split, 1, &mags, 1, vDSP_Length(halfN))
+                vDSP_zvmags(&split, 1, &powers, 1, vDSP_Length(halfN))
             }
         }
 
         let binHz = Float(sampleRate / Double(windowSize))
-        var totalEnergy: Float = 1e-12
-        var subE: Float = 0
-        var lowMidE: Float = 0
-        var midE: Float = 0
-        var upperMidE: Float = 0
-        var highE: Float = 0
-        var airE: Float = 0
+        var totalPower: Float = 1e-12
+        var subPower: Float = 0
+
+        var totalWeightedMag: Float = 1e-12
+        var subM: Float = 0
+        var lowMidM: Float = 0
+        var midM: Float = 0
+        var upperMidM: Float = 0
+        var highM: Float = 0
+        var airM: Float = 0
         var weightedFreqSum: Float = 0
-        var logMagSum: Double = 0
+        var logPowerSum: Double = 0
         var activeBins = 0
 
         for k in 1..<halfN {
             let f = Float(k) * binHz
-            let e = mags[k]
-            totalEnergy += e
-            weightedFreqSum += f * e
+            // Ignore sub-28 Hz DC / rumble leakage completely
+            if f < 28.0 { continue }
 
-            if e > 1e-12 {
-                logMagSum += log(Double(e))
+            let p = powers[k]
+            let mag = sqrt(max(p, 0.0))
+            // Gentle perceptual brightness compensation (balances natural 1/f spectral slope)
+            let pWeight = pow(max(f, 30.0) / 1000.0, 0.28)
+            let wMag = mag * pWeight
+
+            totalPower += p
+            if f < 140.0 { subPower += p }
+
+            totalWeightedMag += wMag
+            weightedFreqSum += f * wMag
+
+            if p > 1e-12 {
+                logPowerSum += log(Double(p))
                 activeBins += 1
             }
 
-            if f < 140 { subE += e }
-            else if f < 450 { lowMidE += e }
-            else if f < 2200 { midE += e }
-            else if f < 6000 { upperMidE += e }
-            else if f < 12000 { highE += e }
-            else { airE += e }
+            if f < 140 { subM += wMag }
+            else if f < 450 { lowMidM += wMag }
+            else if f < 2200 { midM += wMag }
+            else if f < 6000 { upperMidM += wMag }
+            else if f < 12000 { highM += wMag }
+            else { airM += wMag }
         }
 
-        var cum: Float = 0
-        var roll85: Float = Float(sampleRate * 0.45)
+        // 95% perceptual roll-off frequency
+        var cumMag: Float = 0
         var roll95: Float = Float(sampleRate * 0.45)
-        var found85 = false
         for k in 1..<halfN {
-            cum += mags[k]
-            let ratio = cum / totalEnergy
-            if !found85 && ratio >= 0.85 {
-                roll85 = Float(k) * binHz
-                found85 = true
-            }
-            if ratio >= 0.95 {
-                roll95 = Float(k) * binHz
+            let f = Float(k) * binHz
+            if f < 28.0 { continue }
+            let wMag = sqrt(max(powers[k], 0.0)) * pow(max(f, 30.0) / 1000.0, 0.28)
+            cumMag += wMag
+            if cumMag / totalWeightedMag >= 0.95 {
+                roll95 = f
                 break
             }
         }
 
-        let geoMean = activeBins > 0 ? exp(logMagSum / Double(activeBins)) : 0.0
-        let arithMean = Double(totalEnergy) / Double(max(1, halfN - 1))
+        let geoMean = activeBins > 0 ? exp(logPowerSum / Double(activeBins)) : 0.0
+        let arithMean = Double(totalPower) / Double(max(1, activeBins))
         let flatness = Float(min(max(geoMean / max(arithMean, 1e-12), 0.0), 1.0))
 
         return SpectralProfile(
-            subRatio: subE / totalEnergy,
-            lowMidRatio: lowMidE / totalEnergy,
-            midRatio: midE / totalEnergy,
-            upperMidRatio: upperMidE / totalEnergy,
-            highRatio: highE / totalEnergy,
-            airRatio: airE / totalEnergy,
-            centroidHz: weightedFreqSum / totalEnergy,
-            rollOff85Hz: roll85,
+            subPowerRatio: subPower / totalPower,
+            subMagRatio: subM / totalWeightedMag,
+            lowMidMagRatio: lowMidM / totalWeightedMag,
+            midMagRatio: midM / totalWeightedMag,
+            upperMidMagRatio: upperMidM / totalWeightedMag,
+            highMagRatio: highM / totalWeightedMag,
+            airMagRatio: airM / totalWeightedMag,
+            centroidHz: weightedFreqSum / totalWeightedMag,
             rollOff95Hz: roll95,
             flatness: flatness
         )
     }
 
-    // MARK: - Drum Family Classification (vDSP + Optional CoreML Fusion)
+    // MARK: - Drum Family Classification (Duration Guard + Filename Prior + Multi-Feature Acoustic Scoring)
 
     private func classifyFamily(
         spec: SpectralProfile,
@@ -574,20 +669,34 @@ final class OneShotAnalyzer: @unchecked Sendable {
         clapPeaks: Int,
         hasPitchDrop: Bool,
         attackMs: Float,
-        mlHint: OneShotMLHint?
+        mlHint: OneShotMLHint?,
+        nameHint: FilenameHint?
     ) -> (SampleGalaxy, AcousticTag) {
-        // Long atmospheric / non-percussive swells -> FX / Others
-        if durationSec > 2.6 && attackMs > 45.0 {
+        // 1. Duration Guard: long textures, risers, interferences & full loops always route to FX / OTHERS
+        if durationSec > 4.8 {
+            return (.fxOthers, .fx)
+        }
+        if durationSec > 3.2 && attackMs > 32.0 {
             return (.fxOthers, .fx)
         }
 
-        // High-confidence CoreML override when PANNs is stacked on top of vDSP
-        if let hint = mlHint, hint.confidence >= 0.42, let mlGalaxy = hint.galaxy, let mlRole = hint.roleTag {
-            // Protect obvious sub kicks & high-frequency hats from misclassification
-            if mlGalaxy == .kicks && spec.subRatio >= 0.20 {
+        // 2. High-confidence Filename / Folder Confirmation (when enabled in wrench menu)
+        if let hint = nameHint {
+            if hint.isLoopOrFX {
+                return (.fxOthers, .fx)
+            }
+            // Sanity-check long non-percussive files even if inside a drum folder
+            if durationSec <= 3.8 || hint.galaxy == .kicks || hint.roleTag == .cymbal {
+                return (hint.galaxy, hint.roleTag)
+            }
+        }
+
+        // 3. Optional CoreML Stack (when PANNs MobileNetV2 is bundled)
+        if let hint = mlHint, hint.confidence >= 0.44, let mlGalaxy = hint.galaxy, let mlRole = hint.roleTag {
+            if mlGalaxy == .kicks && spec.subPowerRatio >= 0.28 && (spec.highMagRatio + spec.airMagRatio) < 0.30 {
                 return (.kicks, .kick)
             }
-            if mlGalaxy == .hiHats && (spec.highRatio + spec.airRatio) >= 0.14 {
+            if mlGalaxy == .hiHats && (spec.highMagRatio + spec.airMagRatio) >= 0.25 {
                 return (.hiHats, effectiveDurSec > 0.65 ? .cymbal : .hiHat)
             }
             if mlGalaxy != .kicks && mlGalaxy != .hiHats {
@@ -595,42 +704,70 @@ final class OneShotAnalyzer: @unchecked Sendable {
             }
         }
 
-        let hfTotal = spec.highRatio + spec.airRatio
-        let bodyLow = spec.subRatio + spec.lowMidRatio
+        // 4. Pure Acoustic Multi-Feature Scoring (for unnamed files like "012.wav")
+        let hfMag = spec.highMagRatio + spec.airMagRatio
+        let upperMag = spec.upperMidMagRatio + hfMag
 
-        // 1. KICKS: Dominant sub/low energy or pitch-dropping low punch
-        if (spec.subRatio >= 0.38 && spec.centroidHz < 1_600) || (hasPitchDrop && bodyLow >= 0.55) {
+        // KICKS: True low-end power dominance + low centroid + minimal top-end hiss
+        let kickScore: Float =
+            spec.subPowerRatio * 1.45
+            + spec.subMagRatio * 1.60
+            + (hasPitchDrop ? 0.55 : 0.0)
+            + (spec.centroidHz < 1_300 ? 0.35 : 0.0)
+            - (hfMag > 0.28 ? 0.90 : 0.0)
+            - (zcrHz > 2_000 ? 0.65 : 0.0)
+
+        // HI-HATS & CYMBALS: Dominant high/air magnitude + high ZCR + low sub
+        let hatScore: Float =
+            hfMag * 1.85
+            + (spec.centroidHz > 4_400 ? 0.55 : 0.0)
+            + (zcrHz > 2_600 ? 0.45 : 0.0)
+            - spec.subPowerRatio * 1.40
+
+        // SNARES & CLAPS: Balanced mid/low-mid punch + crisp upper-mid wire splash
+        let snareScore: Float =
+            (spec.lowMidMagRatio * 1.10 + spec.midMagRatio * 1.05 + spec.upperMidMagRatio * 0.95)
+            + (spec.flatness > 0.06 ? 0.28 : 0.0)
+            + (clapPeaks >= 3 ? 0.35 : 0.0)
+            - (spec.subPowerRatio > 0.58 ? 0.65 : 0.0)
+            - (hfMag > 0.58 ? 0.55 : 0.0)
+            - (effectiveDurSec > 1.1 ? 0.45 : 0.0)
+
+        // PERCUSSION & TOMS: Tonal mid/low-mid resonance or short dry non-noisy hits
+        let percScore: Float =
+            (spec.lowMidMagRatio + spec.midMagRatio) * 1.15
+            + (spec.flatness < 0.09 ? 0.45 : 0.0)
+            + (effectiveDurSec < 0.75 && attackMs < 18.0 ? 0.20 : 0.0)
+            - (spec.subPowerRatio > 0.55 ? 0.55 : 0.0)
+            - (hfMag > 0.50 ? 0.45 : 0.0)
+
+        // FX / OTHERS: Long swells, slow attacks, or atypical spectral profiles
+        let fxScore: Float =
+            (durationSec > 1.8 ? 0.65 : 0.0)
+            + (attackMs > 25.0 ? 0.65 : 0.0)
+            + (effectiveDurSec > 1.5 ? 0.45 : 0.0)
+
+        let bestScore = max(kickScore, max(hatScore, max(snareScore, max(percScore, fxScore))))
+
+        if bestScore == fxScore && fxScore >= 0.75 {
+            return (.fxOthers, .fx)
+        }
+        if bestScore == kickScore && kickScore >= 0.65 {
             return (.kicks, .kick)
         }
-
-        // 2. HI-HATS & CYMBALS: Strong high-frequency energy + high ZCR
-        if (hfTotal >= 0.30 && spec.subRatio < 0.12) || (spec.centroidHz >= 4_600 && zcrHz >= 2_800) {
-            if effectiveDurSec >= 0.72 {
-                return (.hiHats, .cymbal)
+        if bestScore == hatScore && hatScore >= 0.65 {
+            return (.hiHats, effectiveDurSec >= 0.68 ? .cymbal : .hiHat)
+        }
+        if bestScore == snareScore && snareScore >= 0.58 {
+            if clapPeaks >= 3 && spec.subPowerRatio < 0.14 && spec.lowMidMagRatio < 0.16 && upperMag >= 0.35 {
+                return (.snares, .clap)
             }
-            return (.hiHats, .hiHat)
-        }
-
-        // 3. CLAPS: Multi-peak staggered micro-transients with mid/upper-mid splash
-        if clapPeaks >= 3 && spec.subRatio < 0.16 && (spec.midRatio + spec.upperMidRatio) >= 0.40 {
-            return (.snares, .clap)
-        }
-
-        // 4. SNARES: Low-mid body + upper-mid/high wire noise
-        if (spec.lowMidRatio >= 0.14 || spec.midRatio >= 0.25)
-            && (spec.upperMidRatio + hfTotal) >= 0.20
-            && spec.flatness >= 0.08
-            && effectiveDurSec < 0.95 {
             return (.snares, .snare)
         }
-
-        // 5. TOMS: Tonal low-mid resonance with low noise flatness
-        if spec.lowMidRatio >= 0.34 && spec.flatness < 0.12 && spec.centroidHz < 1_100 {
-            return (.percussion, .tom)
-        }
-
-        // 6. PERCUSSION: Short-to-mid tonal/wood/rim/shaker hits
-        if effectiveDurSec < 0.85 && attackMs < 22.0 {
+        if bestScore == percScore && percScore >= 0.50 {
+            if spec.lowMidMagRatio >= 0.28 && spec.centroidHz < 1_100 && spec.flatness < 0.10 {
+                return (.percussion, .tom)
+            }
             return (.percussion, .percussion)
         }
 
@@ -647,7 +784,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
         sampleRate: Double
     ) -> Int {
         guard end > start + 8 else { return 0 }
-        let hop = max(1, Int(sampleRate * 0.0025)) // 2.5 ms envelope hops
+        let hop = max(1, Int(sampleRate * 0.0025))
         let thresh = peakAbs * 0.38
         var prevEnv: Float = 0
         var rising = false
@@ -696,40 +833,47 @@ final class OneShotAnalyzer: @unchecked Sendable {
         return bins
     }
 
-    private func computeGalaxyCoordinates(
-        galaxy: SampleGalaxy,
+    /// Computes filled 3D local coordinates in [-1, 1] inside the sample's galaxy
+    /// (zero hollow rings: sqrt radial distribution keeps cores naturally populated & outer stars well-spaced)
+    private func computeLocalCluster3D(
         traditionalWildScore: Float,
         brightness: Float,
         durationNorm: Float,
+        tailRatio: Float,
         seedString: String,
         mlOffset: (Float, Float)?
-    ) -> (x: Float, y: Float) {
-        let anchor = galaxy.anchorPoint
-        // Stable hash jitter so identical acoustic stats never stack onto the exact same pixel
+    ) -> (x: Float, y: Float, z: Float) {
         var hash: UInt64 = 14695981039346656037
         for byte in seedString.utf8 {
             hash ^= UInt64(byte)
             hash &*= 1099511628211
         }
-        let jitterAngle = Float(hash & 0xFFFF) / 65535.0 * 0.45
-        let jitterRadius = (Float((hash >> 16) & 0xFFFF) / 65535.0 - 0.5) * 0.032
+        let u1 = Float(hash & 0xFFFF) / 65535.0
+        let u2 = Float((hash >> 16) & 0xFFFF) / 65535.0
+        let u3 = Float((hash >> 32) & 0xFFFF) / 65535.0
 
-        // Angle maps sonic brightness + duration cleanly around the galaxy
-        let baseAngle = (brightness * 1.65 + durationNorm * 0.75) * Float.pi * 2.0 + jitterAngle
-        // Radius maps Traditional (0.0 -> tight bright core) to Wild (1.0 -> wider outer fringe)
-        let baseRadius: Float = 0.018 + pow(traditionalWildScore, 0.85) * 0.135 + jitterRadius
+        // Angle maps brightness + duration cleanly around the galaxy
+        let angle = (brightness * 1.45 + durationNorm * 0.55 + u1 * 0.42) * Float.pi * 2.0
+        // Even filled disk radius: Traditional sits nearer core, Wild expands toward outer rim
+        let radialSeed = min(max(traditionalWildScore * 0.72 + u2 * 0.28, 0.0), 1.0)
+        let radius = 0.05 + sqrt(radialSeed) * 0.92
 
-        var x = Float(anchor.x) + cos(baseAngle) * baseRadius * 1.12
-        var y = Float(anchor.y) + sin(baseAngle) * baseRadius * 0.92
+        var x = cos(angle) * radius
+        var z = sin(angle) * radius
+
+        // Vertical Y axis encodes decay/reverb depth with natural organic cloud scatter
+        let rawY = ((durationNorm * 0.45 + min(tailRatio * 1.2, 1.0) * 0.35 + u3 * 0.20) * 2.0 - 1.0)
+        let y = rawY * (1.0 - radius * 0.35)
 
         if let offset = mlOffset {
-            x += offset.0 * 0.038
-            y += offset.1 * 0.032
+            x = min(max(x + offset.0 * 0.18, -1.0), 1.0)
+            z = min(max(z + offset.1 * 0.18, -1.0), 1.0)
         }
 
         return (
-            x: min(max(x, 0.05), 0.95),
-            y: min(max(y, 0.08), 0.92)
+            x: min(max(x, -1.0), 1.0),
+            y: min(max(y, -1.0), 1.0),
+            z: min(max(z, -1.0), 1.0)
         )
     }
 }
