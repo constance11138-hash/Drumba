@@ -1,11 +1,60 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
+
+// MARK: - Native iPadOS Folder Picker (Avoids Nested SwiftUI .fileImporter Collision)
+
+private struct FolderDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+    let onDismiss: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onDismiss: onDismiss)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        let onDismiss: () -> Void
+
+        init(onPick: @escaping (URL) -> Void, onDismiss: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onDismiss = onDismiss
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first {
+                onPick(url)
+            }
+            onDismiss()
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onDismiss()
+        }
+    }
+}
 
 // MARK: - Full-Screen Sound & Constellation Browser Overlay
 
 private enum BrowserCanvasMode {
     case constellation
     case folderList
+}
+
+private enum BrowserSheet: String, Identifiable {
+    case folderPicker
+    case tagFilters
+
+    var id: String { rawValue }
 }
 
 struct ConstellationBrowserView: View {
@@ -22,8 +71,7 @@ struct ConstellationBrowserView: View {
     @State private var searchText: String = ""
 
     @State private var selectedSample: SampleItem? = nil
-    @State private var showFolderImporter: Bool = false
-    @State private var showTagFilterSheet: Bool = false
+    @State private var activeSheet: BrowserSheet? = nil
 
     private var theme: DrumbaThemePalette { DrumbaTheme.current }
     private var panelDark: Color { theme.panelFill }
@@ -86,7 +134,7 @@ struct ConstellationBrowserView: View {
                                         selectAndAudition(item, forcePlay: force)
                                     },
                                     onRequestLinkFolder: {
-                                        showFolderImporter = true
+                                        activeSheet = .folderPicker
                                     }
                                 )
                             } else {
@@ -101,7 +149,7 @@ struct ConstellationBrowserView: View {
                                         selectAndAudition(item, forcePlay: false)
                                     },
                                     onRequestLinkFolder: {
-                                        showFolderImporter = true
+                                        activeSheet = .folderPicker
                                     }
                                 )
                             }
@@ -134,28 +182,36 @@ struct ConstellationBrowserView: View {
             previewBus.stop()
             library.endBrowserSession()
         }
-        .fileImporter(
-            isPresented: $showFolderImporter,
-            allowedContentTypes: [.folder]
-        ) { result in
-            switch result {
-            case .success(let folderURL):
-                library.linkFolder(at: folderURL)
-            case .failure(let error):
-                audio.reportError("Folder link error: \(error.localizedDescription)")
+        .onChange(of: library.samples.count) { _, _ in
+            if selectedSample == nil, let first = filteredSamples.first {
+                selectedSample = first
             }
         }
-        .sheet(isPresented: $showTagFilterSheet) {
-            QuickTagFilterSheet(
-                library: library,
-                selectedAutoTags: $selectedAutoTags,
-                selectedUserTags: $selectedUserTags,
-                traditionalWild: traditionalWildMode
-            )
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .folderPicker:
+                FolderDocumentPicker(
+                    onPick: { folderURL in
+                        library.linkFolder(at: folderURL)
+                    },
+                    onDismiss: {
+                        activeSheet = nil
+                    }
+                )
+                .ignoresSafeArea()
+
+            case .tagFilters:
+                QuickTagFilterSheet(
+                    library: library,
+                    selectedAutoTags: $selectedAutoTags,
+                    selectedUserTags: $selectedUserTags,
+                    traditionalWild: traditionalWildMode
+                )
+            }
         }
     }
 
-    // MARK: - Top Toolbar (Swapped Order: CONSTELLATION | FOLDER | TAGS)
+    // MARK: - Top Toolbar (Swapped Order: CONSTELLATION | FILES | TAGS)
 
     private var topBrowserToolbar: some View {
         HStack(spacing: 8) {
@@ -222,7 +278,7 @@ struct ConstellationBrowserView: View {
                 .disabled(filteredSamples.isEmpty)
             }
 
-            // Canvas View Toggle: CONSTELLATION | FOLDER (Right Beside Each Other)
+            // Canvas View Toggle: CONSTELLATION | FILES (Right Beside Each Other)
             HStack(spacing: 4) {
                 Button {
                     canvasMode = .constellation
@@ -267,9 +323,9 @@ struct ConstellationBrowserView: View {
                 .buttonStyle(.plain)
             }
 
-            // TAGS Filter Button (To the Right of Folder)
+            // TAGS Filter Button (To the Right of Files)
             Button {
-                showTagFilterSheet = true
+                activeSheet = .tagFilters
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "tag.fill")
@@ -290,6 +346,19 @@ struct ConstellationBrowserView: View {
             .buttonStyle(.plain)
 
             Spacer(minLength: 4)
+
+            if let libErr = library.lastLibraryError {
+                Text(libErr)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(.red)
+                    .lineLimit(1)
+                    .frame(maxWidth: 160, alignment: .trailing)
+            } else if !library.scanStatusText.isEmpty {
+                Text(library.scanStatusText)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(library.isScanning ? amber : .gray)
+                    .lineLimit(1)
+            }
 
             // DONE Button
             Button {
@@ -364,7 +433,7 @@ struct ConstellationBrowserView: View {
             // Bottom "+ Link Folder" + Folder Menu
             HStack(spacing: 5) {
                 Button {
-                    showFolderImporter = true
+                    activeSheet = .folderPicker
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "plus")
