@@ -2,7 +2,7 @@ import Foundation
 import AVFoundation
 import Accelerate
 
-// MARK: - Fast vDSP Acoustic Feature + Corrected Filename Priority + 3D Cluster Analyzer
+// MARK: - Fast vDSP Acoustic Feature + Filename-First / Folder-Fallback + 3D Cluster Analyzer
 
 final class OneShotAnalyzer: @unchecked Sendable {
     static let supportedExtensions: Set<String> = ["wav", "aif", "aiff", "caf", "mp3", "m4a", "flac"]
@@ -15,6 +15,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
         fileSize: Int64,
         modifiedAt: Date,
         inheritedUserTags: [String],
+        manualGalaxyOverride: SampleGalaxy? = nil,
         useFilenameHints: Bool = true
     ) -> SampleItem? {
         guard let audioFile = try? AVAudioFile(forReading: fileURL) else { return nil }
@@ -44,7 +45,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
         let leftPtr = channelData[0]
         let rightPtr = channelCount > 1 ? channelData[1] : channelData[0]
 
-        // 1. Mono Mix + 1-pole DC blocker (prevents sub-rumble DC leakage from skewing Kicks/Hats)
+        // 1. Mono Mix + 1-pole DC Blocker
         var mono = [Float](repeating: 0, count: frameCount)
         var peakAbs: Float = 0
         var peakIndex: Int = 0
@@ -109,7 +110,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
         }
         let effectiveDurSec = max(0.01, Double(max(1, lastAudible - peakIndex)) / sampleRate)
 
-        // 3. Attack Rise Time (10% -> 90%) & Reverb Energy
+        // 3. Attack Rise Time (10% -> 90%) & Tail Energy
         var idx10 = 0
         var idx90 = peakIndex
         for i in 0...peakIndex {
@@ -173,7 +174,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
         }
         let zcrHz = Float(Double(zcrCrossings) * sampleRate / Double(max(1, 2 * (zcrEnd - peakIndex))))
 
-        // 4. Perceptual-Weighted Spectral Profile via Accelerate FFT
+        // 4. Perceptual-Weighted Spectral Profile via Accelerate vDSP FFT
         let spec = computeSpectralProfile(mono: mono, startIndex: max(0, peakIndex - 64), sampleRate: sampleRate)
         let earlySpec = computeSpectralProfile(mono: mono, startIndex: max(0, peakIndex - 32), windowSize: 1024, sampleRate: sampleRate)
         let bodyStart = min(max(0, frameCount - 1024), peakIndex + Int(sampleRate * 0.025))
@@ -182,20 +183,25 @@ final class OneShotAnalyzer: @unchecked Sendable {
 
         let bins = buildWaveformBins(mono: mono, count: Self.waveformBinCount)
 
-        // 5. Corrected Naming Priority (Filename parsed first, specific roles checked before "808")
-        let nameHint = useFilenameHints ? parseFilenameHint(relativePath: relativePath) : nil
+        // 5. Filename-First -> Parent-Folder Fallback (Specific Drum Roles Checked BEFORE "808")
+        let nameHint = useFilenameHints ? parsePathHint(relativePath: relativePath) : nil
 
-        // 6. Classify Drum Family
-        let (galaxy, roleTag) = classifyFamily(
-            spec: spec,
-            effectiveDurSec: effectiveDurSec,
-            durationSec: durationSec,
-            zcrHz: zcrHz,
-            clapPeaks: clapPeaks,
-            hasPitchDrop: hasPitchDrop,
-            attackMs: attackMs,
-            nameHint: nameHint
-        )
+        // 6. Classify Drum Family (Respecting Locked Manual Override If Present)
+        let (galaxy, roleTag): (SampleGalaxy, AcousticTag) = {
+            if let locked = manualGalaxyOverride {
+                return (locked, locked.defaultRoleTag)
+            }
+            return classifyFamily(
+                spec: spec,
+                effectiveDurSec: effectiveDurSec,
+                durationSec: durationSec,
+                zcrHz: zcrHz,
+                clapPeaks: clapPeaks,
+                hasPitchDrop: hasPitchDrop,
+                attackMs: attackMs,
+                nameHint: nameHint
+            )
+        }()
 
         var tags: [AcousticTag] = [roleTag]
 
@@ -205,35 +211,16 @@ final class OneShotAnalyzer: @unchecked Sendable {
             tags.append(.hiFi)
         }
 
-        if spec.centroidHz < 1_450 && spec.highMagRatio < 0.14 {
-            tags.append(.warm)
-        }
-        if spec.highMagRatio >= 0.22 || spec.centroidHz >= 4_200 {
-            tags.append(.crisp)
-        }
-        if spec.airMagRatio >= 0.11 {
-            tags.append(.airy)
-        }
+        if spec.centroidHz < 1_450 && spec.highMagRatio < 0.14 { tags.append(.warm) }
+        if spec.highMagRatio >= 0.22 || spec.centroidHz >= 4_200 { tags.append(.crisp) }
+        if spec.airMagRatio >= 0.11 { tags.append(.airy) }
+        if spec.subPowerRatio >= 0.42 { tags.append(.subby) }
+        if spec.subPowerRatio >= 0.30 && effectiveDurSec >= 0.24 { tags.append(.boomy) }
 
-        if spec.subPowerRatio >= 0.42 {
-            tags.append(.subby)
-        }
-        if spec.subPowerRatio >= 0.30 && effectiveDurSec >= 0.24 {
-            tags.append(.boomy)
-        }
-
-        if attackMs <= 5.5 && earlyRatio >= 0.32 && crestDb >= 9.5 {
-            tags.append(.punchy)
-        }
-        if effectiveDurSec <= 0.16 && tailEnergyRatio < 0.18 {
-            tags.append(.tight)
-        }
-        if attackMs >= 14.0 || (crestDb < 8.5 && clipRatio < 0.02) {
-            tags.append(.soft)
-        }
-        if clipRatio >= 0.035 || (crestDb < 7.8 && spec.flatness > 0.28) {
-            tags.append(.distorted)
-        }
+        if attackMs <= 5.5 && earlyRatio >= 0.32 && crestDb >= 9.5 { tags.append(.punchy) }
+        if effectiveDurSec <= 0.16 && tailEnergyRatio < 0.18 { tags.append(.tight) }
+        if attackMs >= 14.0 || (crestDb < 8.5 && clipRatio < 0.02) { tags.append(.soft) }
+        if clipRatio >= 0.035 || (crestDb < 7.8 && spec.flatness > 0.28) { tags.append(.distorted) }
 
         let isReverby = (tailEnergyRatio >= 0.22 && effectiveDurSec >= 0.28 && (tailSideRatio >= 0.12 || tailEnergyRatio >= 0.38))
         if isReverby {
@@ -242,17 +229,13 @@ final class OneShotAnalyzer: @unchecked Sendable {
             tags.append(.dry)
         }
 
-        if effectiveDurSec < 0.14 {
-            tags.append(.short)
-        } else if effectiveDurSec > 0.55 {
-            tags.append(.long)
-        }
+        if effectiveDurSec < 0.14 { tags.append(.short) }
+        else if effectiveDurSec > 0.55 { tags.append(.long) }
         tags.append(stereoCorrelation >= 0.96 ? .mono : .stereo)
 
         var seen = Set<AcousticTag>()
         let uniqueTags = tags.filter { seen.insert($0).inserted }
 
-        // 7. Traditional vs Wild Score
         let wildDistortion = min(clipRatio * 9.5, 1.0) * 0.34
         let wildReverb = min(tailEnergyRatio * 1.35, 1.0) * 0.26
         let wildStereo = min(max(0.0, (0.96 - stereoCorrelation) * 1.5), 1.0) * 0.18
@@ -260,7 +243,6 @@ final class OneShotAnalyzer: @unchecked Sendable {
         let wildFlatness = min(spec.flatness * 0.45, 0.18)
         let traditionalWildScore = min(max(wildDistortion + wildReverb + wildStereo + wildLength + wildFlatness, 0.0), 1.0)
 
-        // 8. Filled 3D Cluster Coordinates (Zero hollow rings)
         let brightnessNorm = min(max(Float(log10(max(spec.centroidHz, 60.0) / 60.0) / log10(14_000.0 / 60.0)), 0.0), 1.0)
         let durNorm = min(max(Float(effectiveDurSec / 1.0), 0.0), 1.0)
         let coords = computeLocalCluster3D(
@@ -287,6 +269,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
             durationSec: durationSec,
             waveformBins: bins,
             galaxy: galaxy,
+            manualGalaxyOverride: manualGalaxyOverride,
             normalizedX: coords.x,
             normalizedY: coords.y,
             normalizedZ: coords.z,
@@ -297,17 +280,37 @@ final class OneShotAnalyzer: @unchecked Sendable {
         )
     }
 
-    // MARK: - 808 Naming Priority Fix: Specific Roles Checked BEFORE "808"
+    // MARK: - Filename-First + Folder-Fallback Parser (808 Prefix Protected)
 
     private struct FilenameHint {
         let galaxy: SampleGalaxy
         let roleTag: AcousticTag
         let isLoopOrFX: Bool
+        let requiresSubSanityCheck: Bool
     }
 
-    private func parseFilenameHint(relativePath: String) -> FilenameHint? {
-        let fileName = (relativePath as NSString).lastPathComponent.lowercased()
-        let spaced = fileName.replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression)
+    private func parsePathHint(relativePath: String) -> FilenameHint? {
+        let fileNameNoExt = ((relativePath as NSString).lastPathComponent as NSString).deletingPathExtension
+        // 1. Filename always wins over parent folder names (e.g. "808 Kit/Closed_Hat_02.wav" -> HI-HATS)
+        if let fileHint = matchTokens(in: fileNameNoExt, allowBare808: true) {
+            return fileHint
+        }
+        // 2. Parent subfolder fallback for unnamed files (e.g. "My Samples/Hi-Hats/012.wav" -> HI-HATS)
+        let subfolder = (relativePath as NSString).deletingLastPathComponent
+        if !subfolder.isEmpty && subfolder != "." && subfolder != "/" {
+            // Check nearest parent folders first, ignoring bare "808" kit folder names so "808 Kit/012.wav" uses audio
+            let components = subfolder.split(separator: "/").reversed()
+            for comp in components {
+                if let folderHint = matchTokens(in: String(comp), allowBare808: false) {
+                    return folderHint
+                }
+            }
+        }
+        return nil
+    }
+
+    private func matchTokens(in text: String, allowBare808: Bool) -> FilenameHint? {
+        let spaced = text.replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression)
         let lower = spaced.lowercased()
 
         let rawTokens = lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
@@ -319,7 +322,7 @@ final class OneShotAnalyzer: @unchecked Sendable {
             }
         }
 
-        // 1. Check loops / FX first
+        // 1. Loops / FX first
         let fxTokens: Set<String> = [
             "fx", "sfx", "riser", "risers", "sweep", "sweeps", "impact", "impacts",
             "downlifter", "uplifter", "drone", "drones", "atmos", "atmosphere",
@@ -327,56 +330,61 @@ final class OneShotAnalyzer: @unchecked Sendable {
             "transition", "texture", "textures", "noise", "loop", "loops", "top", "break", "breaks"
         ]
         if !tokens.isDisjoint(with: fxTokens) {
-            return FilenameHint(galaxy: .fxOthers, roleTag: .fx, isLoopOrFX: true)
+            return FilenameHint(galaxy: .fxOthers, roleTag: .fx, isLoopOrFX: true, requiresSubSanityCheck: false)
         }
 
-        // 2. Specific drum role keywords take precedence over "808"
+        // 2. Specific drum roles checked BEFORE "808" / Kick
         let hatTokens: Set<String> = [
             "hat", "hats", "hihat", "hihats", "hh", "ch", "oh", "chh", "ohh",
-            "closedhat", "openhat", "pedalhat"
+            "closedhat", "openhat", "pedalhat", "openhh", "closedhh"
         ]
-        if !tokens.isDisjoint(with: hatTokens) || lower.contains("hi hat") || lower.contains("hi-hat") {
-            return FilenameHint(galaxy: .hiHats, roleTag: .hiHat, isLoopOrFX: false)
+        if !tokens.isDisjoint(with: hatTokens) || lower.contains("hi hat") || lower.contains("hi-hat") || lower.contains("open hat") || lower.contains("closed hat") {
+            return FilenameHint(galaxy: .hiHats, roleTag: .hiHat, isLoopOrFX: false, requiresSubSanityCheck: false)
         }
 
         let cymbalTokens: Set<String> = ["cymbal", "cymbals", "cym", "crash", "crashes", "ride", "rides", "splash", "china"]
         if !tokens.isDisjoint(with: cymbalTokens) {
-            return FilenameHint(galaxy: .hiHats, roleTag: .cymbal, isLoopOrFX: false)
+            return FilenameHint(galaxy: .hiHats, roleTag: .cymbal, isLoopOrFX: false, requiresSubSanityCheck: false)
         }
 
         let clapTokens: Set<String> = ["clap", "claps", "clp", "snap", "snaps", "handclap"]
         if !tokens.isDisjoint(with: clapTokens) {
-            return FilenameHint(galaxy: .snares, roleTag: .clap, isLoopOrFX: false)
+            return FilenameHint(galaxy: .snares, roleTag: .clap, isLoopOrFX: false, requiresSubSanityCheck: false)
         }
 
         let snareTokens: Set<String> = [
             "snare", "snares", "snr", "sd", "rimshot", "rimshots", "sidestick", "crossstick"
         ]
         if !tokens.isDisjoint(with: snareTokens) {
-            return FilenameHint(galaxy: .snares, roleTag: .snare, isLoopOrFX: false)
+            return FilenameHint(galaxy: .snares, roleTag: .snare, isLoopOrFX: false, requiresSubSanityCheck: false)
         }
 
         let tomTokens: Set<String> = ["tom", "toms", "floortom", "racktom"]
         if !tokens.isDisjoint(with: tomTokens) {
-            return FilenameHint(galaxy: .percussion, roleTag: .tom, isLoopOrFX: false)
+            return FilenameHint(galaxy: .percussion, roleTag: .tom, isLoopOrFX: false, requiresSubSanityCheck: false)
         }
 
         let percTokens: Set<String> = [
-            "perc", "percs", "percussion", "rim", "cowbell", "shaker", "shakers",
+            "perc", "percs", "percussion", "rim", "cowbell", "cb", "shaker", "shakers",
             "tamb", "tambourine", "conga", "congas", "bongo", "bongos", "timbale",
             "clave", "claves", "woodblock", "block", "triangle", "cabasa", "guiro",
             "agogo", "maraca", "maracas", "bell", "bells", "chime", "foley", "djembe", "tabla"
         ]
         if !tokens.isDisjoint(with: percTokens) {
-            return FilenameHint(galaxy: .percussion, roleTag: .percussion, isLoopOrFX: false)
+            return FilenameHint(galaxy: .percussion, roleTag: .percussion, isLoopOrFX: false, requiresSubSanityCheck: false)
         }
 
-        // 3. Check "808" or kick ONLY if no other specific drum role matched
-        let kickTokens: Set<String> = [
-            "kick", "kicks", "kck", "kik", "bd", "bassdrum", "subkick", "808", "808s", "stomp"
+        // 3. Explicit Kick keywords
+        let explicitKickTokens: Set<String> = [
+            "kick", "kicks", "kck", "kik", "bd", "bassdrum", "subkick", "stomp"
         ]
-        if !tokens.isDisjoint(with: kickTokens) || lower.contains("bass drum") || lower.contains("sub kick") {
-            return FilenameHint(galaxy: .kicks, roleTag: .kick, isLoopOrFX: false)
+        if !tokens.isDisjoint(with: explicitKickTokens) || lower.contains("bass drum") || lower.contains("sub kick") {
+            return FilenameHint(galaxy: .kicks, roleTag: .kick, isLoopOrFX: false, requiresSubSanityCheck: false)
+        }
+
+        // 4. Bare "808" ONLY when no other drum role matched, with acoustic sub-bass sanity check
+        if allowBare808 && !tokens.isDisjoint(with: ["808", "808s"]) {
+            return FilenameHint(galaxy: .kicks, roleTag: .kick, isLoopOrFX: false, requiresSubSanityCheck: true)
         }
 
         return nil
@@ -565,7 +573,12 @@ final class OneShotAnalyzer: @unchecked Sendable {
             if hint.isLoopOrFX {
                 return (.fxOthers, .fx)
             }
-            if durationSec <= 3.8 || hint.galaxy == .kicks || hint.roleTag == .cymbal {
+            if hint.requiresSubSanityCheck {
+                // Only route bare "808" names to Kicks if they genuinely carry low-end weight
+                if spec.subPowerRatio >= 0.24 && (spec.highMagRatio + spec.airMagRatio) < 0.35 {
+                    return (.kicks, .kick)
+                }
+            } else if durationSec <= 3.8 || hint.galaxy == .kicks || hint.roleTag == .cymbal {
                 return (hint.galaxy, hint.roleTag)
             }
         }
@@ -609,15 +622,9 @@ final class OneShotAnalyzer: @unchecked Sendable {
 
         let bestScore = max(kickScore, max(hatScore, max(snareScore, max(percScore, fxScore))))
 
-        if bestScore == fxScore && fxScore >= 0.75 {
-            return (.fxOthers, .fx)
-        }
-        if bestScore == kickScore && kickScore >= 0.65 {
-            return (.kicks, .kick)
-        }
-        if bestScore == hatScore && hatScore >= 0.65 {
-            return (.hiHats, effectiveDurSec >= 0.68 ? .cymbal : .hiHat)
-        }
+        if bestScore == fxScore && fxScore >= 0.75 { return (.fxOthers, .fx) }
+        if bestScore == kickScore && kickScore >= 0.65 { return (.kicks, .kick) }
+        if bestScore == hatScore && hatScore >= 0.65 { return (.hiHats, effectiveDurSec >= 0.68 ? .cymbal : .hiHat) }
         if bestScore == snareScore && snareScore >= 0.58 {
             if clapPeaks >= 3 && spec.subPowerRatio < 0.14 && spec.lowMidMagRatio < 0.16 && upperMag >= 0.35 {
                 return (.snares, .clap)

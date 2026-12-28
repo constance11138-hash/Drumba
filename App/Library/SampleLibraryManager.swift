@@ -1,13 +1,14 @@
 import Foundation
 import SwiftUI
 
-// MARK: - iPadOS Linked-Folder Sample Library Manager + Atomic Rolling Safe State
+// MARK: - iPadOS Linked-Folder Sample Library Manager + Atomic Rolling Safe State + Manual Galaxy Moves
 
 @MainActor
 final class SampleLibraryManager: ObservableObject {
     @Published private(set) var linkedFolders: [LinkedSampleFolder] = []
     @Published private(set) var samples: [SampleItem] = []
     @Published private(set) var customTagCatalog: [String] = []
+    @Published private(set) var libraryRevision: Int = 0
     @Published var useFilenameHints: Bool = true
 
     @Published private(set) var isScanning: Bool = false
@@ -45,10 +46,9 @@ final class SampleLibraryManager: ObservableObject {
         let defaults = UserDefaults.standard
         if defaults.bool(forKey: "drumba.crash_sentinel.scanning_active") {
             defaults.set(false, forKey: "drumba.crash_sentinel.scanning_active")
-            lastLibraryError = "Failsafe triggered: Recovered from a crash during previous scan."
+            lastLibraryError = "Failsafe triggered: Recovered from an interrupted scan."
         }
 
-        // Try reading index; fallback to rolling backups on corruption
         let urls = [indexFileURL, backupFileURL(index: 1), backupFileURL(index: 2), backupFileURL(index: 3)]
         var loadedData: Data? = nil
         for url in urls {
@@ -66,12 +66,12 @@ final class SampleLibraryManager: ObservableObject {
         linkedFolders = decoded.folders
         customTagCatalog = decoded.customTagCatalog
         useFilenameHints = decoded.useFilenameHints
+        // Preserve existing items (user tags + manual galaxy moves) even when schema migration triggers a re-analysis
+        samples = decoded.samples
+        libraryRevision &+= 1
 
         if decoded.schemaVersion < SampleLibraryIndex.currentSchemaVersion {
-            samples = []
             needsSchemaMigrationScan = !decoded.folders.isEmpty
-        } else {
-            samples = decoded.samples
         }
     }
 
@@ -91,7 +91,6 @@ final class SampleLibraryManager: ObservableObject {
         Task.detached(priority: .utility) {
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
 
-            // 3-deep rolling rotation
             if FileManager.default.fileExists(atPath: b2.path) {
                 try? FileManager.default.removeItem(at: b3)
                 try? FileManager.default.moveItem(at: b2, to: b3)
@@ -123,6 +122,25 @@ final class SampleLibraryManager: ObservableObject {
         if !linkedFolders.isEmpty {
             rescanAllFolders(forceReanalyze: true)
         }
+    }
+
+    // MARK: - Manual Move to Galaxy (Locked Across Rescans)
+
+    @discardableResult
+    func moveSample(id: UUID, to targetGalaxy: SampleGalaxy) -> SampleItem? {
+        guard let idx = samples.firstIndex(where: { $0.id == id }) else { return nil }
+        samples[idx].galaxy = targetGalaxy
+        samples[idx].manualGalaxyOverride = targetGalaxy
+
+        // Keep TYPE / ROLE tag aligned with the chosen galaxy
+        var updatedTags = samples[idx].autoTags.filter { $0.category != .type }
+        updatedTags.insert(targetGalaxy.defaultRoleTag, at: 0)
+        samples[idx].autoTags = updatedTags
+
+        libraryRevision &+= 1
+        scanStatusText = "Moved to \(targetGalaxy.shortPickerLabel)"
+        saveIndexAtomic()
+        return samples[idx]
     }
 
     // MARK: - Linked Folders
@@ -158,6 +176,7 @@ final class SampleLibraryManager: ObservableObject {
         }
         linkedFolders.removeAll { $0.id == id }
         samples.removeAll { $0.folderID == id }
+        libraryRevision &+= 1
         saveIndexAtomic()
     }
 
@@ -306,6 +325,7 @@ final class SampleLibraryManager: ObservableObject {
                     fileSize: entry.size,
                     modifiedAt: entry.modDate,
                     inheritedUserTags: existing?.userTags ?? entry.folder.defaultUserTags,
+                    manualGalaxyOverride: existing?.manualGalaxyOverride,
                     useFilenameHints: useHints
                 ) {
                     newSamplesByFolder[entry.folder.id, default: []].append(analyzed)
@@ -334,6 +354,7 @@ final class SampleLibraryManager: ObservableObject {
                     }
                 }
                 self.samples = merged.sorted { $0.fileName.localizedCaseInsensitiveCompare($1.fileName) == .orderedAscending }
+                self.libraryRevision &+= 1
                 self.isScanning = false
                 self.scanProgress = 1.0
                 self.scanStatusText = "\(self.samples.count) one-shots"
@@ -383,6 +404,7 @@ final class SampleLibraryManager: ObservableObject {
         customTagCatalog.removeAll { $0 == tag }
         for i in samples.indices { samples[i].userTags.removeAll { $0 == tag } }
         for i in linkedFolders.indices { linkedFolders[i].defaultUserTags.removeAll { $0 == tag } }
+        libraryRevision &+= 1
         saveIndexAtomic()
     }
 
@@ -394,6 +416,7 @@ final class SampleLibraryManager: ObservableObject {
             samples[idx].userTags.append(tag)
             createCustomTag(tag)
         }
+        libraryRevision &+= 1
         saveIndexAtomic()
     }
 
@@ -412,6 +435,7 @@ final class SampleLibraryManager: ObservableObject {
                 samples[i].userTags.append(clean)
             }
         }
+        libraryRevision &+= 1
         saveIndexAtomic()
     }
 }

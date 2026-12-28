@@ -22,6 +22,16 @@ enum SampleGalaxy: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
+    var defaultRoleTag: AcousticTag {
+        switch self {
+        case .kicks:      return .kick
+        case .snares:     return .snare
+        case .hiHats:     return .hiHat
+        case .percussion: return .percussion
+        case .fxOthers:   return .fx
+        }
+    }
+
     /// Static 3D galactic coordinates arranged around the central Sun at (0, 0, 0)
     var anchor3D: (x: Float, y: Float, z: Float) {
         switch self {
@@ -33,35 +43,50 @@ enum SampleGalaxy: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
-    /// Toned-down NASA core -> mid -> outer glow colors (rich, deeply saturated, non-blinding)
-    var coreColor: Color {
+    /// Fast linear RGB tuples for Metal GPU vertex buffers (zero Color conversion overhead)
+    var coreRGB: (Float, Float, Float) {
         switch self {
-        case .kicks:      return Color(red: 1.00, green: 0.91, blue: 0.76)
-        case .snares:     return Color(red: 1.00, green: 0.94, blue: 0.74)
-        case .hiHats:     return Color(red: 0.84, green: 0.97, blue: 1.00)
-        case .percussion: return Color(red: 0.98, green: 0.84, blue: 1.00)
-        case .fxOthers:   return Color(red: 0.80, green: 0.99, blue: 0.92)
+        case .kicks:      return (1.00, 0.91, 0.76)
+        case .snares:     return (1.00, 0.94, 0.74)
+        case .hiHats:     return (0.84, 0.97, 1.00)
+        case .percussion: return (0.98, 0.84, 1.00)
+        case .fxOthers:   return (0.80, 0.99, 0.92)
         }
+    }
+
+    var midRGB: (Float, Float, Float) {
+        switch self {
+        case .kicks:      return (0.98, 0.44, 0.20)
+        case .snares:     return (0.98, 0.72, 0.20)
+        case .hiHats:     return (0.24, 0.80, 0.98)
+        case .percussion: return (0.84, 0.36, 0.95)
+        case .fxOthers:   return (0.22, 0.88, 0.70)
+        }
+    }
+
+    var outerRGB: (Float, Float, Float) {
+        switch self {
+        case .kicks:      return (0.86, 0.20, 0.22)
+        case .snares:     return (0.88, 0.44, 0.12)
+        case .hiHats:     return (0.20, 0.48, 0.92)
+        case .percussion: return (0.56, 0.24, 0.92)
+        case .fxOthers:   return (0.16, 0.58, 0.66)
+        }
+    }
+
+    var coreColor: Color {
+        let c = coreRGB
+        return Color(red: Double(c.0), green: Double(c.1), blue: Double(c.2))
     }
 
     var midColor: Color {
-        switch self {
-        case .kicks:      return Color(red: 0.98, green: 0.44, blue: 0.20)
-        case .snares:     return Color(red: 0.98, green: 0.72, blue: 0.20)
-        case .hiHats:     return Color(red: 0.24, green: 0.80, blue: 0.98)
-        case .percussion: return Color(red: 0.84, green: 0.36, blue: 0.95)
-        case .fxOthers:   return Color(red: 0.22, green: 0.88, blue: 0.70)
-        }
+        let c = midRGB
+        return Color(red: Double(c.0), green: Double(c.1), blue: Double(c.2))
     }
 
     var outerColor: Color {
-        switch self {
-        case .kicks:      return Color(red: 0.86, green: 0.20, blue: 0.22)
-        case .snares:     return Color(red: 0.88, green: 0.44, blue: 0.12)
-        case .hiHats:     return Color(red: 0.20, green: 0.48, blue: 0.92)
-        case .percussion: return Color(red: 0.56, green: 0.24, blue: 0.92)
-        case .fxOthers:   return Color(red: 0.16, green: 0.58, blue: 0.66)
-        }
+        let c = outerRGB
+        return Color(red: Double(c.0), green: Double(c.1), blue: Double(c.2))
     }
 }
 
@@ -195,6 +220,7 @@ struct SampleItem: Codable, Identifiable, Hashable, Sendable {
     let waveformBins: [Float]
 
     var galaxy: SampleGalaxy
+    var manualGalaxyOverride: SampleGalaxy?
     var normalizedX: Float
     var normalizedY: Float
     var normalizedZ: Float
@@ -223,7 +249,7 @@ struct SampleItem: Codable, Identifiable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, folderID, relativePath, fileName, subfolderPath, fileSize, modifiedAt
         case sampleRate, channelCount, durationSec, waveformBins
-        case galaxy, normalizedX, normalizedY, normalizedZ
+        case galaxy, manualGalaxyOverride, normalizedX, normalizedY, normalizedZ
         case traditionalWildScore, brightness, autoTags, userTags
     }
 
@@ -240,6 +266,7 @@ struct SampleItem: Codable, Identifiable, Hashable, Sendable {
         durationSec: Double,
         waveformBins: [Float],
         galaxy: SampleGalaxy,
+        manualGalaxyOverride: SampleGalaxy? = nil,
         normalizedX: Float,
         normalizedY: Float,
         normalizedZ: Float,
@@ -260,6 +287,7 @@ struct SampleItem: Codable, Identifiable, Hashable, Sendable {
         self.durationSec = durationSec
         self.waveformBins = waveformBins
         self.galaxy = galaxy
+        self.manualGalaxyOverride = manualGalaxyOverride
         self.normalizedX = normalizedX
         self.normalizedY = normalizedY
         self.normalizedZ = normalizedZ
@@ -283,6 +311,7 @@ struct SampleItem: Codable, Identifiable, Hashable, Sendable {
         durationSec = try c.decode(Double.self, forKey: .durationSec)
         waveformBins = try c.decode([Float].self, forKey: .waveformBins)
         galaxy = try c.decode(SampleGalaxy.self, forKey: .galaxy)
+        manualGalaxyOverride = try c.decodeIfPresent(SampleGalaxy.self, forKey: .manualGalaxyOverride)
         normalizedX = try c.decode(Float.self, forKey: .normalizedX)
         normalizedY = try c.decode(Float.self, forKey: .normalizedY)
         normalizedZ = try c.decodeIfPresent(Float.self, forKey: .normalizedZ) ?? 0.0
@@ -293,10 +322,10 @@ struct SampleItem: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
-// MARK: - Persistent Library Cache Container
+// MARK: - Persistent Library Cache Container (Schema v3 Triggers One-Time 808/Folder Fix Re-Index)
 
 struct SampleLibraryIndex: Codable, Sendable {
-    static let currentSchemaVersion = 2
+    static let currentSchemaVersion = 3
 
     var schemaVersion: Int = SampleLibraryIndex.currentSchemaVersion
     var folders: [LinkedSampleFolder] = []

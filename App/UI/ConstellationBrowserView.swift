@@ -65,8 +65,12 @@ struct ConstellationBrowserView: View {
 
     @AppStorage("drumba.constellation.gyroParallax") private var gyroParallaxEnabled: Bool = true
     @AppStorage("drumba.constellation.graphicsTier") private var graphicsTierRaw: String = HardwareGraphicsTier.auto.rawValue
-    @State private var sunPulseTrigger = UUID()
 
+    // Temporary MTKView & Retro Pixel preview switches (removable in next update)
+    @State private var useMetalPreview: Bool = false
+    @State private var previewRetroPixel: Bool = false
+
+    @State private var sunPulseTrigger = UUID()
     @State private var selectedSample: SampleItem? = nil
     @State private var activeSheet: BrowserSheet? = nil
 
@@ -109,11 +113,14 @@ struct ConstellationBrowserView: View {
                             if canvasMode == .constellation {
                                 ConstellationStarfieldView(
                                     samples: filteredSamples,
+                                    libraryRevision: library.libraryRevision,
                                     selectedSample: selectedSample,
                                     focusedGalaxy: $focusedGalaxy,
                                     gyroEnabled: gyroParallaxEnabled,
                                     sunPulseTrigger: sunPulseTrigger,
                                     selectedTier: graphicsTier,
+                                    useMetalPreview: $useMetalPreview,
+                                    previewRetroPixel: $previewRetroPixel,
                                     hasLinkedFolders: !library.linkedFolders.isEmpty,
                                     isScanning: library.isScanning,
                                     scanProgress: library.scanProgress,
@@ -132,6 +139,7 @@ struct ConstellationBrowserView: View {
                                     currentSubpath: $currentSubpath,
                                     searchText: $searchText,
                                     onSelectSample: { item in selectAndAudition(item, forcePlay: false) },
+                                    onMoveSample: { item, target in moveSample(item, to: target) },
                                     onRequestLinkFolder: { activeSheet = .folderPicker }
                                 )
                             }
@@ -157,6 +165,14 @@ struct ConstellationBrowserView: View {
         .onDisappear {
             previewBus.stop()
             library.endBrowserSession()
+        }
+        .onChange(of: library.libraryRevision) { _, _ in
+            if let current = selectedSample,
+               let refreshed = library.samples.first(where: { $0.id == current.id }) {
+                selectedSample = refreshed
+            } else if selectedSample == nil, let first = filteredSamples.first {
+                selectedSample = first
+            }
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -401,10 +417,52 @@ struct ConstellationBrowserView: View {
         let lpfNorm = logNorm(freq: s.lpfFreqHz, minHz: 40.0, maxHz: 20_000.0)
 
         return VStack(spacing: 7) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text("PREVIEW & LOAD").font(.system(size: 11.5, weight: .heavy)).foregroundColor(.white)
-                if let sample = selectedSample { Text(sample.displayTitle).font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundColor(amber.opacity(0.9)).lineLimit(1) }
-                Spacer()
+                if let sample = selectedSample {
+                    Text(sample.displayTitle)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(amber.opacity(0.9))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+
+                // Inline 2-Tap "Move to Galaxy" Picker (Persistent Across Rescans)
+                if let sample = selectedSample {
+                    Menu {
+                        Section("Move \"\(sample.displayTitle)\" to Galaxy") {
+                            ForEach(SampleGalaxy.allCases) { target in
+                                Button {
+                                    moveSample(sample, to: target)
+                                } label: {
+                                    if sample.galaxy == target {
+                                        Label(target.rawValue, systemImage: "checkmark")
+                                    } else {
+                                        Text(target.rawValue)
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text(sample.galaxy.shortPickerLabel)
+                                .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 7.5, weight: .bold))
+                        }
+                        .foregroundColor(sample.galaxy.midColor)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(sample.galaxy.midColor.opacity(0.14))
+                        .cornerRadius(5)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(sample.galaxy.midColor.opacity(0.65), lineWidth: 1)
+                        )
+                    }
+                }
 
                 Button { previewBus.resetFlat() } label: {
                     Text("FLAT").font(.system(size: 9.5, weight: .bold, design: .monospaced)).foregroundColor(s.hasAnyActiveSetting ? amber : .gray).padding(.horizontal, 10).frame(height: 24).background(s.hasAnyActiveSetting ? amber.opacity(0.16) : panelDark).cornerRadius(5).overlay(RoundedRectangle(cornerRadius: 5).stroke(s.hasAnyActiveSetting ? amber.opacity(0.75) : borderDark, lineWidth: 1))
@@ -460,6 +518,15 @@ struct ConstellationBrowserView: View {
         selectedSample = sample
         guard let url = library.resolveFileURL(for: sample) else { return }
         previewBus.audition(sample: sample, fileURL: url, forcePlay: forcePlay)
+    }
+
+    private func moveSample(_ sample: SampleItem, to target: SampleGalaxy) {
+        guard sample.galaxy != target else { return }
+        if let updated = library.moveSample(id: sample.id, to: target) {
+            if selectedSample?.id == updated.id {
+                selectedSample = updated
+            }
+        }
     }
 
     private func jumpToRandomSample() {

@@ -19,6 +19,7 @@ struct BrowserFolderListView: View {
     @Binding var searchText: String
 
     let onSelectSample: (SampleItem) -> Void
+    let onMoveSample: (SampleItem, SampleGalaxy) -> Void
     let onRequestLinkFolder: () -> Void
 
     @State private var isScrubbing: Bool = false
@@ -294,6 +295,21 @@ struct BrowserFolderListView: View {
             .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(isSelected ? theme.layerAccent.opacity(0.85) : Color.white.opacity(0.05), lineWidth: isSelected ? 1.2 : 1))
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Menu("Move to Galaxy") {
+                ForEach(SampleGalaxy.allCases) { target in
+                    Button {
+                        onMoveSample(item, target)
+                    } label: {
+                        if item.galaxy == target {
+                            Label(target.rawValue, systemImage: "checkmark")
+                        } else {
+                            Text(target.rawValue)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func sidePreviewAndScrubRail(files: [SampleItem], proxy: ScrollViewProxy) -> some View {

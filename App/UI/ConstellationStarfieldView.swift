@@ -1,8 +1,12 @@
 import SwiftUI
+import UIKit
+import Metal
+import MetalKit
+import simd
 import CoreMotion
 import os
 
-// MARK: - Auto Hardware Graphics Tiering
+// MARK: - Auto Hardware Graphics Tiering (Cached Once — Zero Per-Frame Allocations)
 
 enum HardwareGraphicsTier: String, CaseIterable, Identifiable, Sendable {
     case auto = "Auto (Detected)"
@@ -12,25 +16,29 @@ enum HardwareGraphicsTier: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
-    static func detectCurrent() -> HardwareGraphicsTier {
-        let manager = CMMotionManager() // proxy for hardware capabilities
-        let thermal = ProcessInfo.processInfo.thermalState
-        if thermal == .serious || thermal == .critical {
-            return .retroPixel
-        }
-
+    /// Computed once at launch (never creates CMMotionManager or polls hardware per star)
+    private static let cachedBaseTier: HardwareGraphicsTier = {
         #if targetEnvironment(simulator)
         return .high
         #else
         let mem = ProcessInfo.processInfo.physicalMemory
-        if mem >= 7_500_000_000 { return .high } // M-series iPad (8GB+)
-        if mem >= 3_800_000_000 { return .medium } // iPad Air / Mini 6
-        return .retroPixel // older A-series iPads / low RAM
+        if mem >= 7_500_000_000 { return .high }   // M-series iPad (8 GB+)
+        if mem >= 3_800_000_000 { return .medium } // iPad Air / Mini
+        return .retroPixel                         // Older / lower-RAM iPads
         #endif
+    }()
+
+    static func resolveEffective(selected: HardwareGraphicsTier) -> HardwareGraphicsTier {
+        if selected != .auto { return selected }
+        let thermal = ProcessInfo.processInfo.thermalState
+        if thermal == .serious || thermal == .critical {
+            return .retroPixel
+        }
+        return cachedBaseTier
     }
 }
 
-// MARK: - Core Motion Gyro Parallax Sensor
+// MARK: - Core Motion Gyro Parallax Sensor (20 Hz Lock-Free)
 
 private final class GyroParallaxSensor: @unchecked Sendable {
     private let manager = CMMotionManager()
@@ -98,7 +106,15 @@ private final class GyroParallaxSensor: @unchecked Sendable {
     }
 }
 
-// MARK: - 3D Camera Rig & Projected Points Cache
+// MARK: - 3D Camera Rig & Shared Projected Star Cache
+
+private struct BackgroundDustStar {
+    let x: Double
+    let y: Double
+    let z: Double
+    let radius: CGFloat
+    let alpha: Double
+}
 
 private struct ProjectedStar {
     let sampleIndex: Int
@@ -134,7 +150,33 @@ private final class StarfieldCameraRig {
     var lastEdgeAuditionTime: TimeInterval = 0
 
     var lastProjectedStars: [ProjectedStar] = []
-    var lastSunScreenPt: CGPoint? = nil
+    var lastSunProj: (pt: CGPoint, depth: Double, scale: Double)? = nil
+    var lastEffYaw: Double = 0
+    var lastEffPitch: Double = 0.56
+
+    var lastSunScreenPt: CGPoint? { lastSunProj?.pt }
+
+    let dustStars: [BackgroundDustStar] = {
+        var list: [BackgroundDustStar] = []
+        var seed: UInt64 = 0x9E3779B97F4A7C15
+        func nextUnit() -> Double {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Double((seed >> 11) & 0x1FFFFF) / Double(0x1FFFFF)
+        }
+        for _ in 0..<110 {
+            let theta = nextUnit() * Double.pi * 2.0
+            let phi = (nextUnit() - 0.5) * Double.pi * 0.85
+            let r = 2.6 + nextUnit() * 1.9
+            list.append(BackgroundDustStar(
+                x: cos(theta) * cos(phi) * r,
+                y: sin(phi) * r * 0.72,
+                z: sin(theta) * cos(phi) * r,
+                radius: CGFloat(0.75 + nextUnit() * 1.1),
+                alpha: 0.14 + nextUnit() * 0.28
+            ))
+        }
+        return list
+    }()
 
     func configureGoal(for galaxy: SampleGalaxy?, resetAngles: Bool = true) {
         if let g = galaxy {
@@ -266,17 +308,500 @@ private final class StarfieldCameraRig {
         let sy = Double(size.height) * 0.5 - y2 * s + Double(panOffset.height)
         return (CGPoint(x: sx, y: sy), depth, s)
     }
+
+    func projectAll(
+        samples: [SampleItem],
+        focusedGalaxy: SampleGalaxy?,
+        effYaw: Double,
+        effPitch: Double,
+        zoomNorm: Double,
+        size: CGSize
+    ) {
+        lastEffYaw = effYaw
+        lastEffPitch = effPitch
+        let (focal, effDist) = effectiveFocalAndDist(zoomNorm: zoomNorm, size: size)
+
+        var projected: [ProjectedStar] = []
+        projected.reserveCapacity(samples.count)
+
+        for idx in 0..<samples.count {
+            let item = samples[idx]
+            let w = worldPosition(for: item, focusedGalaxy: focusedGalaxy)
+            guard let p = project(wx: w.x, wy: w.y, wz: w.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size) else { continue }
+            if p.pt.x < -36 || p.pt.x > size.width + 36 || p.pt.y < -36 || p.pt.y > size.height + 36 { continue }
+            let isInteractive = (focusedGalaxy == nil) || (focusedGalaxy == item.galaxy)
+            projected.append(ProjectedStar(sampleIndex: idx, screenPt: p.pt, depth: p.depth, scale: p.scale, isInteractive: isInteractive))
+        }
+
+        projected.sort { $0.depth > $1.depth }
+        lastProjectedStars = projected
+        lastSunProj = project(wx: 0, wy: 0, wz: 0, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size)
+    }
 }
 
-// MARK: - Constellation View with Radial Perspective Vector Rays & Interstellar Nebulae
+// MARK: - Metal GPU Starfield Renderer (MTKView + Runtime MSL Shader + True Retro Pixel Downscaling)
+
+private struct MetalPointVertex {
+    var positionNDC: SIMD2<Float>
+    var pointSizePx: Float
+    var styleKind: Float   // 0 = star/dust, 1 = nebula cloud, 2 = central sun
+    var color: SIMD4<Float>
+    var extra: SIMD4<Float> // x = coreWhiteMix, y = haloStrength, z = glintStrength, w = 0
+}
+
+private let drumbaMetalShaderSource = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct PointVertex {
+    float2 positionNDC;
+    float pointSizePx;
+    float styleKind;
+    float4 color;
+    float4 extra;
+};
+
+struct VertexOut {
+    float4 position [[position]];
+    float pointSize [[point_size]];
+    float styleKind;
+    float4 color;
+    float4 extra;
+};
+
+vertex VertexOut drumbaStarVertex(
+    const device PointVertex* verts [[buffer(0)]],
+    uint vid [[vertex_id]]
+) {
+    PointVertex v = verts[vid];
+    VertexOut out;
+    out.position = float4(v.positionNDC.x, v.positionNDC.y, 0.0, 1.0);
+    out.pointSize = v.pointSizePx;
+    out.styleKind = v.styleKind;
+    out.color = v.color;
+    out.extra = v.extra;
+    return out;
+}
+
+fragment float4 drumbaStarFragment(
+    VertexOut in [[stage_in]],
+    float2 pc [[point_coord]]
+) {
+    float2 d = (pc - float2(0.5)) * 2.0;
+    float r = length(d);
+    if (r > 1.0) { discard_fragment(); }
+
+    if (in.styleKind > 1.5 && in.styleKind < 2.5) {
+        float core = smoothstep(0.42, 0.15, r);
+        float corona = exp(-r * r * 4.0) * 0.68;
+        float3 col = mix(in.color.rgb, float3(1.0, 0.99, 0.93), core);
+        float a = clamp(core + corona, 0.0, 1.0) * in.color.a;
+        return float4(col * a, a);
+    }
+
+    if (in.styleKind > 0.5 && in.styleKind < 1.5) {
+        float cloud = exp(-r * r * 3.8);
+        float a = cloud * in.color.a;
+        return float4(in.color.rgb * a, a);
+    }
+
+    float halo = exp(-r * r * 6.8) * in.extra.y;
+    float body = smoothstep(0.36, 0.16, r);
+    float innerWhite = smoothstep(0.20, 0.04, r) * in.extra.x;
+
+    float glint = 0.0;
+    if (in.extra.z > 0.01) {
+        float ax = exp(-abs(d.y) * 16.0) * smoothstep(1.0, 0.05, abs(d.x));
+        float ay = exp(-abs(d.x) * 16.0) * smoothstep(1.0, 0.05, abs(d.y));
+        glint = max(ax, ay) * in.extra.z;
+    }
+
+    float3 col = mix(in.color.rgb, float3(1.0, 1.0, 1.0), clamp(innerWhite + glint, 0.0, 1.0));
+    float a = clamp(max(body, halo) + glint * 0.85, 0.0, 1.0) * in.color.a;
+    return float4(col * a, a);
+}
+"""
+
+private struct ConstellationMetalCanvas: UIViewRepresentable {
+    let camera: StarfieldCameraRig
+    let gyro: GyroParallaxSensor
+    let samples: [SampleItem]
+    let selectedSampleID: UUID?
+    let focusedGalaxy: SampleGalaxy?
+    let effectiveTier: HardwareGraphicsTier
+    let zoomNorm: Double
+    let isDraggingReticle: Bool
+    let reticleNorm: CGPoint
+    let onAuditionSample: (SampleItem, Bool) -> Void
+    let onMetalFailed: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(camera: camera, gyro: gyro, onAuditionSample: onAuditionSample, onMetalFailed: onMetalFailed)
+    }
+
+    func makeUIView(context: Context) -> MTKView {
+        let view = MTKView()
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.layer.isOpaque = false
+        view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        view.colorPixelFormat = .bgra8Unorm
+        view.autoResizeDrawable = false
+        view.enableSetNeedsDisplay = false
+        view.isPaused = false
+        view.preferredFramesPerSecond = 60
+
+        UserDefaults.standard.set(true, forKey: "drumba.crash_sentinel.metal_init_active")
+
+        if let device = MTLCreateSystemDefaultDevice() {
+            view.device = device
+            context.coordinator.setupMetal(device: device, pixelFormat: view.colorPixelFormat)
+        } else {
+            DispatchQueue.main.async { onMetalFailed() }
+        }
+        view.delegate = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ uiView: MTKView, context: Context) {
+        let c = context.coordinator
+        c.samples = samples
+        c.selectedSampleID = selectedSampleID
+        c.focusedGalaxy = focusedGalaxy
+        c.effectiveTier = effectiveTier
+        c.zoomNorm = zoomNorm
+        c.isDraggingReticle = isDraggingReticle
+        c.reticleNorm = reticleNorm
+        c.onAuditionSample = onAuditionSample
+
+        let scale: CGFloat
+        switch effectiveTier {
+        case .retroPixel:
+            scale = 0.42
+            uiView.layer.magnificationFilter = .nearest
+            uiView.layer.minificationFilter = .nearest
+        case .medium:
+            scale = max(1.0, UIScreen.main.scale * 0.62)
+            uiView.layer.magnificationFilter = .linear
+            uiView.layer.minificationFilter = .linear
+        case .high, .auto:
+            scale = UIScreen.main.scale
+            uiView.layer.magnificationFilter = .linear
+            uiView.layer.minificationFilter = .linear
+        }
+
+        let bounds = uiView.bounds.size
+        if bounds.width > 1 && bounds.height > 1 {
+            let targetW = max(64, floor(bounds.width * scale))
+            let targetH = max(64, floor(bounds.height * scale))
+            if abs(uiView.drawableSize.width - targetW) > 0.5 || abs(uiView.drawableSize.height - targetH) > 0.5 {
+                uiView.drawableSize = CGSize(width: targetW, height: targetH)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, MTKViewDelegate {
+        let camera: StarfieldCameraRig
+        let gyro: GyroParallaxSensor
+        var samples: [SampleItem] = []
+        var selectedSampleID: UUID? = nil
+        var focusedGalaxy: SampleGalaxy? = nil
+        var effectiveTier: HardwareGraphicsTier = .high
+        var zoomNorm: Double = 0
+        var isDraggingReticle: Bool = false
+        var reticleNorm: CGPoint = CGPoint(x: 0.34, y: 0.58)
+        var onAuditionSample: (SampleItem, Bool) -> Void
+        let onMetalFailed: () -> Void
+
+        private var device: MTLDevice?
+        private var commandQueue: MTLCommandQueue?
+        private var pipelineState: MTLRenderPipelineState?
+        private var vertexBuffer: MTLBuffer?
+        private var vertexCapacity: Int = 0
+        private var vertices: [MetalPointVertex] = []
+        private var cleanFrameCount: Int = 0
+
+        init(
+            camera: StarfieldCameraRig,
+            gyro: GyroParallaxSensor,
+            onAuditionSample: @escaping (SampleItem, Bool) -> Void,
+            onMetalFailed: @escaping () -> Void
+        ) {
+            self.camera = camera
+            self.gyro = gyro
+            self.onAuditionSample = onAuditionSample
+            self.onMetalFailed = onMetalFailed
+            super.init()
+        }
+
+        func setupMetal(device: MTLDevice, pixelFormat: MTLPixelFormat) {
+            self.device = device
+            self.commandQueue = device.makeCommandQueue()
+
+            do {
+                let library = try device.makeLibrary(source: drumbaMetalShaderSource, options: nil)
+                guard let vFunc = library.makeFunction(name: "drumbaStarVertex"),
+                      let fFunc = library.makeFunction(name: "drumbaStarFragment") else {
+                    DispatchQueue.main.async { self.onMetalFailed() }
+                    return
+                }
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vFunc
+                desc.fragmentFunction = fFunc
+                desc.colorAttachments[0].pixelFormat = pixelFormat
+                desc.colorAttachments[0].isBlendingEnabled = true
+                desc.colorAttachments[0].rgbBlendOperation = .add
+                desc.colorAttachments[0].alphaBlendOperation = .add
+                desc.colorAttachments[0].sourceRGBBlendFactor = .one
+                desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+                desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+                desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+
+                self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
+            } catch {
+                DispatchQueue.main.async { self.onMetalFailed() }
+            }
+        }
+
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+        func draw(in view: MTKView) {
+            guard let device = device,
+                  let queue = commandQueue,
+                  let pipeline = pipelineState,
+                  let drawable = view.currentDrawable,
+                  let passDesc = view.currentRenderPassDescriptor else { return }
+
+            let viewSize = view.bounds.size
+            guard viewSize.width > 1, viewSize.height > 1 else { return }
+
+            let drawableW = Float(view.drawableSize.width)
+            let drawableScale = Float(view.drawableSize.width / max(viewSize.width, 1))
+            let now = Date().timeIntervalSinceReferenceDate
+
+            let didEdgePan = camera.step(
+                now: now,
+                zoomNorm: zoomNorm,
+                isDraggingReticle: isDraggingReticle,
+                reticleNorm: reticleNorm,
+                canvasSize: viewSize
+            )
+            let gyroOff = gyro.readOffset()
+            let effYaw = camera.yaw + gyroOff.yaw
+            let effPitch = camera.pitch + gyroOff.pitch
+
+            camera.projectAll(
+                samples: samples,
+                focusedGalaxy: focusedGalaxy,
+                effYaw: effYaw,
+                effPitch: effPitch,
+                zoomNorm: zoomNorm,
+                size: viewSize
+            )
+
+            if didEdgePan && isDraggingReticle && (now - camera.lastEdgeAuditionTime >= 0.075) {
+                let probe = CGPoint(x: reticleNorm.x * viewSize.width, y: reticleNorm.y * viewSize.height)
+                var bestIdx: Int? = nil
+                var bestDistSq: CGFloat = 38 * 38
+                for p in camera.lastProjectedStars where p.isInteractive {
+                    let dx = p.screenPt.x - probe.x
+                    let dy = p.screenPt.y - probe.y
+                    let dSq = dx * dx + dy * dy
+                    if dSq < bestDistSq {
+                        bestDistSq = dSq
+                        bestIdx = p.sampleIndex
+                    }
+                }
+                if let idx = bestIdx, idx < samples.count, samples[idx].id != selectedSampleID {
+                    camera.lastEdgeAuditionTime = now
+                    let candidate = samples[idx]
+                    DispatchQueue.main.async { self.onAuditionSample(candidate, false) }
+                }
+            }
+
+            let invW = Float(2.0 / viewSize.width)
+            let invH = Float(2.0 / viewSize.height)
+            @inline(__always)
+            func toNDC(_ pt: CGPoint) -> SIMD2<Float> {
+                SIMD2<Float>(Float(pt.x) * invW - 1.0, 1.0 - Float(pt.y) * invH)
+            }
+
+            vertices.removeAll(keepingCapacity: true)
+            let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: viewSize)
+            let isShipView = (focusedGalaxy != nil)
+            let isRetro = (effectiveTier == .retroPixel)
+
+            // 1. Deep-space dust stars
+            for dust in camera.dustStars {
+                if let dp = camera.project(
+                    wx: dust.x, wy: dust.y, wz: dust.z,
+                    effYaw: effYaw, effPitch: effPitch,
+                    focal: focal * 0.72, effDist: effDist + 1.2,
+                    size: viewSize
+                ) {
+                    if dp.pt.x < -10 || dp.pt.x > viewSize.width + 10 || dp.pt.y < -10 || dp.pt.y > viewSize.height + 10 { continue }
+                    let px = max(isRetro ? 1.5 : 2.0, Float(dust.radius * 3.0) * drawableScale)
+                    vertices.append(MetalPointVertex(
+                        positionNDC: toNDC(dp.pt),
+                        pointSizePx: px,
+                        styleKind: 0,
+                        color: SIMD4<Float>(1, 1, 1, Float(dust.alpha)),
+                        extra: SIMD4<Float>(0.9, 0.0, 0.0, 0)
+                    ))
+                }
+            }
+
+            // 2. Layered NASA Nebula Gas Clouds
+            for galaxy in SampleGalaxy.allCases {
+                let a = galaxy.anchor3D
+                guard let gp = camera.project(
+                    wx: Double(a.x), wy: Double(a.y), wz: Double(a.z),
+                    effYaw: effYaw, effPitch: effPitch,
+                    focal: focal, effDist: effDist,
+                    size: viewSize
+                ) else { continue }
+
+                let isDimmed = isShipView && (focusedGalaxy != galaxy)
+                let nebR = min(max(Float(gp.scale * 0.36), 54), 220)
+                let outer = galaxy.outerRGB
+                let mid = galaxy.midRGB
+
+                vertices.append(MetalPointVertex(
+                    positionNDC: toNDC(gp.pt),
+                    pointSizePx: min(nebR * 2.0 * drawableScale, 420.0),
+                    styleKind: 1,
+                    color: SIMD4<Float>(outer.0, outer.1, outer.2, isDimmed ? 0.025 : 0.13),
+                    extra: .zero
+                ))
+
+                if !isRetro {
+                    let offPt = CGPoint(x: gp.pt.x + gp.scale * 0.05, y: gp.pt.y - gp.scale * 0.025)
+                    vertices.append(MetalPointVertex(
+                        positionNDC: toNDC(offPt),
+                        pointSizePx: min(nebR * 1.35 * drawableScale, 360.0),
+                        styleKind: 1,
+                        color: SIMD4<Float>(mid.0, mid.1, mid.2, isDimmed ? 0.02 : 0.15),
+                        extra: .zero
+                    ))
+                }
+            }
+
+            // 3. Back-to-front 3D Stars interleaved with Central Sun
+            let sunProj = camera.lastSunProj
+            let sunDepth = sunProj?.depth ?? -999.0
+            var sunDrawn = false
+            let densityScale: Float = samples.count > 1200 ? 0.76 : (samples.count > 500 ? 0.88 : 1.0)
+            let refDepth = isShipView ? 0.72 : 2.20
+
+            func appendSun(_ sp: (pt: CGPoint, depth: Double, scale: Double)) {
+                let pulse = Float(1.0 + 0.045 * sin(now * 1.9))
+                let coreR = min(max(Float(sp.scale * 0.068) * pulse, isShipView ? 9.0 : 14.0), 24.0)
+                let spritePx = min(coreR * 5.2 * drawableScale, 220.0)
+                vertices.append(MetalPointVertex(
+                    positionNDC: toNDC(sp.pt),
+                    pointSizePx: max(spritePx, 6.0),
+                    styleKind: 2,
+                    color: SIMD4<Float>(1.0, 0.78, 0.34, 1.0),
+                    extra: .zero
+                ))
+            }
+
+            for p in camera.lastProjectedStars {
+                if !sunDrawn, let sp = sunProj, p.depth < sunDepth {
+                    appendSun(sp)
+                    sunDrawn = true
+                }
+
+                let item = samples[p.sampleIndex]
+                let isSelected = (item.id == selectedSampleID)
+                let isDimmed = !p.isInteractive
+
+                let depthRatio = Float(min(max(refDepth / p.depth, 0.45), 1.85))
+                let depthAlpha = Float(min(max(0.34 + 0.66 * (refDepth / p.depth), 0.28), 1.0)) * (isDimmed ? 0.28 : 1.0)
+
+                let baseDot: Float = isSelected
+                    ? 4.4
+                    : ((isShipView ? 2.2 : 1.7) * depthRatio * densityScale)
+                let dotR = min(max(baseDot, 1.0), isSelected ? 4.8 : 4.2)
+
+                let w = item.traditionalWildScore
+                let rgb = w < 0.35 ? item.galaxy.coreRGB : (w < 0.70 ? item.galaxy.midRGB : item.galaxy.outerRGB)
+
+                let glintWave = sin(now * 2.5 + Double(p.sampleIndex) * 2.17)
+                let glintStrength: Float = {
+                    if isSelected { return 0.95 }
+                    if !isDimmed && !isRetro && p.sampleIndex % 17 == 0 && glintWave > 0.78 {
+                        return Float((glintWave - 0.78) / 0.22) * 0.82
+                    }
+                    return 0.0
+                }()
+
+                let spriteRadiusPts = isSelected ? 15.0 : (glintStrength > 0.01 ? max(dotR * 3.2, 8.5) : dotR * 2.6)
+                let spritePx = min(max(spriteRadiusPts * 2.0 * drawableScale, isRetro ? 2.0 : 3.0), min(drawableW * 0.25, 160.0))
+                let whiteMix: Float = isSelected ? 0.95 : (dotR >= 2.2 && !isDimmed ? 0.65 : 0.15)
+                let haloAmt: Float = isSelected ? 0.62 : (isRetro ? 0.15 : 0.28)
+
+                vertices.append(MetalPointVertex(
+                    positionNDC: toNDC(p.screenPt),
+                    pointSizePx: spritePx,
+                    styleKind: 0,
+                    color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, depthAlpha),
+                    extra: SIMD4<Float>(whiteMix, haloAmt, glintStrength, 0)
+                ))
+            }
+
+            if !sunDrawn, let sp = sunProj {
+                appendSun(sp)
+            }
+
+            guard let cmdBuf = queue.makeCommandBuffer(),
+                  let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else { return }
+
+            if !vertices.isEmpty {
+                let needed = vertices.count
+                if vertexBuffer == nil || vertexCapacity < needed {
+                    let allocCount = max(needed, 2048)
+                    vertexBuffer = device.makeBuffer(length: allocCount * MemoryLayout<MetalPointVertex>.stride, options: .storageModeShared)
+                    vertexCapacity = allocCount
+                }
+                if let vb = vertexBuffer {
+                    vertices.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            memcpy(vb.contents(), base, raw.count)
+                        }
+                    }
+                    encoder.setRenderPipelineState(pipeline)
+                    encoder.setVertexBuffer(vb, offset: 0, index: 0)
+                    encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: vertices.count)
+                }
+            }
+
+            encoder.endEncoding()
+            cmdBuf.present(drawable)
+            cmdBuf.commit()
+
+            if cleanFrameCount < 25 {
+                cleanFrameCount += 1
+                if cleanFrameCount == 25 {
+                    UserDefaults.standard.set(false, forKey: "drumba.crash_sentinel.metal_init_active")
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Two-View 3D Constellation Starfield (Optimized Canvas + Temporary MTKView Preview Toggle)
 
 struct ConstellationStarfieldView: View {
     let samples: [SampleItem]
+    let libraryRevision: Int
     let selectedSample: SampleItem?
     @Binding var focusedGalaxy: SampleGalaxy?
     let gyroEnabled: Bool
     let sunPulseTrigger: UUID
     let selectedTier: HardwareGraphicsTier
+    @Binding var useMetalPreview: Bool
+    @Binding var previewRetroPixel: Bool
 
     let hasLinkedFolders: Bool
     let isScanning: Bool
@@ -289,6 +814,7 @@ struct ConstellationStarfieldView: View {
 
     @State private var camera = StarfieldCameraRig()
     @State private var gyro = GyroParallaxSensor()
+    @State private var galaxyCounts: [SampleGalaxy: Int] = [:]
 
     @State private var zoomNorm: Double = 0.0
     @State private var pinchBaseNorm: Double = 0.0
@@ -301,14 +827,14 @@ struct ConstellationStarfieldView: View {
     @State private var isOrbitingCamera: Bool = false
     @State private var orbitStartYaw: Double = 0
     @State private var orbitStartPitch: Double = 0
-    @State private var liveCompassYawDeg: Double = 0
 
     private let maxZoomFactor: Double = 6.0
     private let handleOffset = CGSize(width: 28, height: 28)
     private var theme: DrumbaThemePalette { DrumbaTheme.current }
 
-    private var activeTier: HardwareGraphicsTier {
-        selectedTier == .auto ? HardwareGraphicsTier.detectCurrent() : selectedTier
+    private var effectiveTier: HardwareGraphicsTier {
+        if useMetalPreview && previewRetroPixel { return .retroPixel }
+        return HardwareGraphicsTier.resolveEffective(selected: selectedTier)
     }
 
     private var displayedZoomFactor: Double {
@@ -331,17 +857,62 @@ struct ConstellationStarfieldView: View {
                     endPoint: .bottomTrailing
                 )
 
-                TimelineView(.periodic(from: .now, by: 1.0 / 24.0)) { timeline in
-                    let now = timeline.date.timeIntervalSinceReferenceDate
-                    let didEdgePan = camera.step(now: now, zoomNorm: zoomNorm, isDraggingReticle: isDraggingReticle, reticleNorm: reticleNorm, canvasSize: size)
-                    let gyroOff = gyro.readOffset()
-                    let effYaw = camera.yaw + gyroOff.yaw
-                    let effPitch = camera.pitch + gyroOff.pitch
+                if useMetalPreview {
+                    // Real Metal GPU 60 FPS Renderer (MTKView)
+                    ConstellationMetalCanvas(
+                        camera: camera,
+                        gyro: gyro,
+                        samples: samples,
+                        selectedSampleID: selectedSample?.id,
+                        focusedGalaxy: focusedGalaxy,
+                        effectiveTier: effectiveTier,
+                        zoomNorm: zoomNorm,
+                        isDraggingReticle: isDraggingReticle,
+                        reticleNorm: reticleNorm,
+                        onAuditionSample: onAuditionSample,
+                        onMetalFailed: { useMetalPreview = false }
+                    )
+                    .allowsHitTesting(false)
 
-                    starfield3DCanvas(size: size, time: now, effYaw: effYaw, effPitch: effPitch, didEdgePan: didEdgePan)
+                    // Lightweight 20 FPS HUD Layer (Labels + Sun Flare + Compass + Floating Card)
+                    TimelineView(.periodic(from: .now, by: 1.0 / 20.0)) { timeline in
+                        let now = timeline.date.timeIntervalSinceReferenceDate
+                        ZStack {
+                            metalHudCanvas(size: size, time: now)
+                            floatingSampleOverlay(size: size)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                } else {
+                    // Option A: Heavily Optimized SwiftUI Canvas (Zero Per-Star Gradients, Zero Drag @State Churn)
+                    TimelineView(.periodic(from: .now, by: 1.0 / 24.0)) { timeline in
+                        let now = timeline.date.timeIntervalSinceReferenceDate
+                        let didEdgePan = camera.step(
+                            now: now,
+                            zoomNorm: zoomNorm,
+                            isDraggingReticle: isDraggingReticle,
+                            reticleNorm: reticleNorm,
+                            canvasSize: size
+                        )
+                        let gyroOff = gyro.readOffset()
+                        let effYaw = camera.yaw + gyroOff.yaw
+                        let effPitch = camera.pitch + gyroOff.pitch
+                        let tier = effectiveTier
+
+                        ZStack {
+                            optimizedStarfieldCanvas(
+                                size: size,
+                                time: now,
+                                effYaw: effYaw,
+                                effPitch: effPitch,
+                                tier: tier,
+                                didEdgePan: didEdgePan
+                            )
+                            floatingSampleOverlay(size: size)
+                        }
+                    }
+                    .allowsHitTesting(false)
                 }
-                .scaleEffect(activeTier == .retroPixel ? 1.0 / 0.35 : 1.0)
-                .allowsHitTesting(false)
 
                 if !hasLinkedFolders && !isScanning {
                     emptyLibraryOverlay
@@ -349,18 +920,22 @@ struct ConstellationStarfieldView: View {
                     noMatchesOverlay
                 }
 
-                if let active = selectedSample,
-                   let match = camera.lastProjectedStars.first(where: { $0.sampleIndex < samples.count && samples[$0.sampleIndex].id == active.id }) {
-                    floatingSampleCard(sample: active, anchor: match.screenPt, canvasSize: size)
-                }
-
                 if !samples.isEmpty {
                     panHandleReticle(at: reticlePt, size: size)
                 }
 
+                // Top Bar: Centered Galaxy Picker + Top-Right Temporary MTKView Preview Switch
                 VStack {
-                    galaxyPickerBar
-                        .padding(.top, 9)
+                    ZStack {
+                        galaxyPickerBar
+                        HStack {
+                            Spacer()
+                            tempRendererToggleBar
+                                .padding(.trailing, 10)
+                        }
+                    }
+                    .padding(.top, 9)
+
                     if isScanning {
                         scanBanner
                             .padding(.top, 4)
@@ -368,16 +943,21 @@ struct ConstellationStarfieldView: View {
                     Spacer()
                 }
 
+                // Left-Edge Vertical Relative Logarithmic Zoom Rail
                 HStack {
                     zoomSliderRail
                         .padding(.leading, 10)
                     Spacer()
                 }
 
+                // Transparent Tap Zone Over Bottom Compass Arc to Re-Center 0°
                 VStack {
                     Spacer()
-                    compassArcStrip
-                        .padding(.bottom, 5)
+                    Color.clear
+                        .frame(width: 260, height: 34)
+                        .contentShape(Rectangle())
+                        .onTapGesture { resetCameraOrientation() }
+                        .padding(.bottom, 2)
                 }
             }
             .contentShape(Rectangle())
@@ -422,11 +1002,11 @@ struct ConstellationStarfieldView: View {
                         let maxP: Double = focusedGalaxy == nil ? 1.15 : 0.85
                         let clampedPitch = min(max(orbitStartPitch + pitchDelta, minP), maxP)
 
+                        // Mutate camera rig directly — ZERO @State updates during drag!
                         camera.yaw = clampedYaw
                         camera.pitch = clampedPitch
                         camera.goalYaw = clampedYaw
                         camera.goalPitch = clampedPitch
-                        liveCompassYawDeg = clampedYaw * 180.0 / Double.pi
                     }
                     .onEnded { _ in isOrbitingCamera = false }
             )
@@ -443,7 +1023,6 @@ struct ConstellationStarfieldView: View {
             .onChange(of: focusedGalaxy) { _, newGalaxy in
                 zoomNorm = 0.0
                 pinchBaseNorm = 0.0
-                liveCompassYawDeg = 0
                 camera.configureGoal(for: newGalaxy, resetAngles: true)
             }
             .onChange(of: sunPulseTrigger) { _, _ in
@@ -474,35 +1053,46 @@ struct ConstellationStarfieldView: View {
         }
         .clipped()
         .onAppear {
+            if UserDefaults.standard.bool(forKey: "drumba.crash_sentinel.metal_init_active") {
+                UserDefaults.standard.set(false, forKey: "drumba.crash_sentinel.metal_init_active")
+                useMetalPreview = false
+            }
+            rebuildGalaxyCounts()
             camera.configureGoal(for: focusedGalaxy, resetAngles: true)
             gyro.setEnabled(gyroEnabled)
         }
         .onDisappear { gyro.stop() }
         .onChange(of: gyroEnabled) { _, enabled in gyro.setEnabled(enabled) }
+        .onChange(of: libraryRevision) { _, _ in rebuildGalaxyCounts() }
+        .onChange(of: samples.count) { _, _ in rebuildGalaxyCounts() }
     }
 
-    private func starfield3DCanvas(size: CGSize, time: TimeInterval, effYaw: Double, effPitch: Double, didEdgePan: Bool) -> some View {
-        let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: size)
-
-        var projected: [ProjectedStar] = []
-        projected.reserveCapacity(samples.count)
-
-        for idx in 0..<samples.count {
-            let item = samples[idx]
-            let w = camera.worldPosition(for: item, focusedGalaxy: focusedGalaxy)
-            guard let p = camera.project(wx: w.x, wy: w.y, wz: w.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size) else { continue }
-
-            if p.pt.x < -36 || p.pt.x > size.width + 36 || p.pt.y < -36 || p.pt.y > size.height + 36 { continue }
-
-            let isInteractive = (focusedGalaxy == nil) || (focusedGalaxy == item.galaxy)
-            projected.append(ProjectedStar(sampleIndex: idx, screenPt: p.pt, depth: p.depth, scale: p.scale, isInteractive: isInteractive))
+    private func rebuildGalaxyCounts() {
+        var counts: [SampleGalaxy: Int] = [:]
+        for item in samples {
+            counts[item.galaxy, default: 0] += 1
         }
+        galaxyCounts = counts
+    }
 
-        projected.sort { $0.depth > $1.depth }
-        camera.lastProjectedStars = projected
+    // MARK: - Option A: Optimized SwiftUI Canvas (No Vector Lines, No Per-Star Gradients, Cached Counts)
 
-        let sunProj = camera.project(wx: 0, wy: 0, wz: 0, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size)
-        camera.lastSunScreenPt = sunProj?.pt
+    private func optimizedStarfieldCanvas(
+        size: CGSize,
+        time: TimeInterval,
+        effYaw: Double,
+        effPitch: Double,
+        tier: HardwareGraphicsTier,
+        didEdgePan: Bool
+    ) -> some View {
+        camera.projectAll(
+            samples: samples,
+            focusedGalaxy: focusedGalaxy,
+            effYaw: effYaw,
+            effPitch: effPitch,
+            zoomNorm: zoomNorm,
+            size: size
+        )
 
         if didEdgePan && isDraggingReticle && (time - camera.lastEdgeAuditionTime >= 0.075) {
             let probe = CGPoint(x: reticleNorm.x * size.width, y: reticleNorm.y * size.height)
@@ -515,88 +1105,48 @@ struct ConstellationStarfieldView: View {
             }
         }
 
-        let densityScale: CGFloat = samples.count > 1200 ? 0.72 : (samples.count > 500 ? 0.85 : 1.0)
+        let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: size)
+        let projected = camera.lastProjectedStars
+        let sunProj = camera.lastSunProj
+        let densityScale: CGFloat = samples.count > 1200 ? 0.74 : (samples.count > 500 ? 0.86 : 1.0)
         let selectedID = selectedSample?.id
         let isShipView = (focusedGalaxy != nil)
+        let showNebulae = (tier != .retroPixel)
+        let showGlints = (tier == .high)
 
         return Canvas { ctx, canvasSize in
-            // 1. RADIAL PERSPECTIVE VECTOR RAYS & CONCENTRIC ORBITAL PLANE GRID (Sexy Flat Plane Depth)
-            if focusedGalaxy == nil, let sp = sunProj {
-                let numRays = 24
-                let maxR = 1.35
-                let rStep = maxR / Double(numRays)
-
-                for rIdx in 0..<numRays {
-                    let angle = (Double(rIdx) / Double(numRays)) * Double.pi * 2.0
-                    let rStart = 0.07
-                    let rEnd = maxR
-                    var ray = Path()
-
-                    if let pStart = camera.project(wx: cos(angle) * rStart, wy: 0, wz: sin(angle) * rStart, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: canvasSize),
-                       let pEnd = camera.project(wx: cos(angle) * rEnd, wy: 0, wz: sin(angle) * rEnd, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: canvasSize) {
-                        ray.move(to: pStart.pt)
-                        ray.addLine(to: pEnd.pt)
-                        ctx.stroke(
-                            ray,
-                            with: .radialGradient(
-                                Gradient(colors: [
-                                    Color(red: 1.0, green: 0.72, blue: 0.28).opacity(0.42),
-                                    Color(red: 0.88, green: 0.44, blue: 0.12).opacity(0.18),
-                                    Color.clear
-                                ]),
-                                center: sp.pt,
-                                startRadius: CGFloat(sp.scale * 0.08),
-                                endRadius: CGFloat(sp.scale * 1.3)
-                            ),
-                            lineWidth: 0.6
-                        )
-                    }
-                }
-
-                // Concentric perspective ring landmarks
-                let ringRadii = [0.24, 0.48, 0.78, 1.10]
-                for r in ringRadii {
-                    var ringPath = Path()
-                    let pts = 48
-                    var valid = false
-                    for i in 0...pts {
-                        let a = (Double(i) / Double(pts)) * Double.pi * 2.0
-                        if let p = camera.project(wx: cos(a) * r, wy: 0, wz: sin(a) * r, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: canvasSize) {
-                            if i == 0 {
-                                ringPath.move(to: p.pt)
-                                valid = true
-                            } else {
-                                ringPath.addLine(to: p.pt)
-                            }
-                        }
-                    }
-                    if valid {
-                        ctx.stroke(ringPath, with: .color(Color(red: 1.0, green: 0.8, blue: 0.5).opacity(0.06 / (r * r))), lineWidth: 0.5)
-                    }
+            // 1. Deep-space static dust (fast rects — zero Bézier overhead)
+            for dust in camera.dustStars {
+                if let dp = camera.project(
+                    wx: dust.x, wy: dust.y, wz: dust.z,
+                    effYaw: effYaw, effPitch: effPitch,
+                    focal: focal * 0.72, effDist: effDist + 1.2,
+                    size: canvasSize
+                ) {
+                    if dp.pt.x < -8 || dp.pt.x > canvasSize.width + 8 || dp.pt.y < -8 || dp.pt.y > canvasSize.height + 8 { continue }
+                    let d = dust.radius * 2.0
+                    ctx.fill(Path(CGRect(x: dp.pt.x - dust.radius, y: dp.pt.y - dust.radius, width: d, height: d)), with: .color(Color.white.opacity(dust.alpha)))
                 }
             }
 
-            // 2. NASA INTERSTELLAR GAS CLOUDS & NEBULA FILAMENTS (Layered Volumetric Interstellar Medium)
-            if activeTier != .retroPixel {
+            // 2. Layered NASA Nebula Gas Clouds (only 5–10 radial gradients total)
+            if showNebulae {
                 for galaxy in SampleGalaxy.allCases {
                     let a = galaxy.anchor3D
                     guard let gp = camera.project(wx: Double(a.x), wy: Double(a.y), wz: Double(a.z), effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: canvasSize) else { continue }
-
                     let isDimmed = isShipView && (focusedGalaxy != galaxy)
-                    let nebBaseR = min(max(CGFloat(gp.scale * 0.35), 56), 240)
+                    let nebBaseR = min(max(CGFloat(gp.scale * 0.35), 54), 220)
 
-                    // Layer 1: Broad soft ambient glow
                     ctx.fill(
                         Path(ellipseIn: CGRect(x: gp.pt.x - nebBaseR, y: gp.pt.y - nebBaseR, width: nebBaseR * 2, height: nebBaseR * 2)),
                         with: .radialGradient(
-                            Gradient(colors: [galaxy.outerColor.opacity(isDimmed ? 0.015 : 0.09), Color.clear]),
+                            Gradient(colors: [galaxy.outerColor.opacity(isDimmed ? 0.015 : 0.095), Color.clear]),
                             center: gp.pt,
                             startRadius: 0,
                             endRadius: nebBaseR
                         )
                     )
 
-                    // Layer 2: Offset NASA cloud core
                     let offsetCore = CGPoint(x: gp.pt.x + gp.scale * 0.05, y: gp.pt.y - gp.scale * 0.02)
                     let coreR = nebBaseR * 0.65
                     ctx.fill(
@@ -611,9 +1161,10 @@ struct ConstellationStarfieldView: View {
                 }
             }
 
-            // 3. Back-to-Front 3D Stars + Central Sun
+            // 3. Back-to-Front 3D Stars + Central Sun (NO per-star RadialGradients!)
             let sunDepth = sunProj?.depth ?? -999.0
             var sunDrawn = false
+            let refDepth = isShipView ? 0.72 : 2.20
 
             for p in projected {
                 if !sunDrawn, let sp = sunProj, p.depth < sunDepth {
@@ -625,9 +1176,8 @@ struct ConstellationStarfieldView: View {
                 let isSelected = (item.id == selectedID)
                 let isDimmed = !p.isInteractive
 
-                let refDepth = isShipView ? 0.72 : 2.20
                 let depthRatio = min(max(refDepth / p.depth, 0.45), 1.85)
-                let depthAlpha = min(max(0.32 + 0.68 * (refDepth / p.depth), 0.25), 1.0) * (isDimmed ? 0.30 : 1.0)
+                let depthAlpha = min(max(0.34 + 0.66 * (refDepth / p.depth), 0.26), 1.0) * (isDimmed ? 0.28 : 1.0)
 
                 let baseDot: CGFloat = isSelected
                     ? 4.2
@@ -637,30 +1187,49 @@ struct ConstellationStarfieldView: View {
                 let w = item.traditionalWildScore
                 let starTint = w < 0.35 ? item.galaxy.coreColor : (w < 0.70 ? item.galaxy.midColor : item.galaxy.outerColor)
 
-                if isSelected || (!isDimmed && activeTier != .retroPixel && (samples.count <= 600 || p.sampleIndex % 2 == 0)) {
-                    let haloR: CGFloat = isSelected ? 18.0 : (dotR * 2.5)
-                    let haloAlpha = isSelected ? 0.58 : (0.20 * depthAlpha)
+                if isSelected {
+                    // Single focused RadialGradient halo ONLY on the selected star
+                    let haloR: CGFloat = 18.0
                     ctx.fill(
                         Path(ellipseIn: CGRect(x: p.screenPt.x - haloR, y: p.screenPt.y - haloR, width: haloR * 2, height: haloR * 2)),
                         with: .radialGradient(
-                            Gradient(colors: [item.galaxy.coreColor.opacity(haloAlpha), starTint.opacity(haloAlpha * 0.45), Color.clear]),
+                            Gradient(colors: [item.galaxy.coreColor.opacity(0.60), starTint.opacity(0.24), Color.clear]),
                             center: p.screenPt,
                             startRadius: 0,
                             endRadius: haloR
                         )
                     )
+                } else if !isDimmed && dotR >= 2.0 {
+                    // Ultra-cheap single translucent halo circle (no gradient shader per star!)
+                    let haloR = dotR * 2.05
+                    ctx.fill(
+                        Path(ellipseIn: CGRect(x: p.screenPt.x - haloR, y: p.screenPt.y - haloR, width: haloR * 2, height: haloR * 2)),
+                        with: .color(starTint.opacity(0.14 * depthAlpha))
+                    )
                 }
 
-                ctx.fill(Path(ellipseIn: CGRect(x: p.screenPt.x - dotR, y: p.screenPt.y - dotR, width: dotR * 2, height: dotR * 2)), with: .color(starTint.opacity(depthAlpha)))
-
-                if isSelected || (!isDimmed && dotR >= 1.7) {
-                    let innerR = dotR * (isSelected ? 0.62 : 0.45)
-                    ctx.fill(Path(ellipseIn: CGRect(x: p.screenPt.x - innerR, y: p.screenPt.y - innerR, width: innerR * 2, height: innerR * 2)), with: .color(Color.white.opacity(isSelected ? 1.0 : 0.78 * depthAlpha)))
+                // Crisp star dot (tiny distant stars use fast rects; foreground stars use circles)
+                let diam = dotR * 2.0
+                let starRect = CGRect(x: p.screenPt.x - dotR, y: p.screenPt.y - dotR, width: diam, height: diam)
+                if dotR < 1.65 && !isSelected {
+                    ctx.fill(Path(starRect), with: .color(starTint.opacity(depthAlpha)))
+                } else {
+                    ctx.fill(Path(ellipseIn: starRect), with: .color(starTint.opacity(depthAlpha)))
                 }
 
+                // Bright white inner pinpoint strictly on foreground / selected stars (richer color contrast!)
+                if isSelected || (!isDimmed && dotR >= 2.25) {
+                    let innerR = dotR * (isSelected ? 0.60 : 0.42)
+                    ctx.fill(
+                        Path(ellipseIn: CGRect(x: p.screenPt.x - innerR, y: p.screenPt.y - innerR, width: innerR * 2, height: innerR * 2)),
+                        with: .color(Color.white.opacity(isSelected ? 1.0 : 0.76 * depthAlpha))
+                    )
+                }
+
+                // Crisp 4-point white sparkle glints
                 let glintWave = sin(time * 2.5 + Double(p.sampleIndex) * 2.17)
-                if isSelected || (!isDimmed && activeTier == .high && p.sampleIndex % 17 == 0 && glintWave > 0.78) {
-                    let strength: CGFloat = isSelected ? 1.0 : CGFloat((glintWave - 0.78) / 0.22)
+                if isSelected || (!isDimmed && showGlints && p.sampleIndex % 19 == 0 && glintWave > 0.80) {
+                    let strength: CGFloat = isSelected ? 1.0 : CGFloat((glintWave - 0.80) / 0.20)
                     let arm: CGFloat = isSelected ? 11.0 : (4.0 + strength * 4.5)
                     drawFourPointGlint(in: &ctx, center: p.screenPt, armLength: arm, opacity: Double(0.50 + strength * 0.48))
                 }
@@ -670,48 +1239,121 @@ struct ConstellationStarfieldView: View {
                 drawCentralSun(in: &ctx, center: sp.pt, scale: sp.scale, time: time, isShipView: isShipView)
             }
 
-            // 4. Sun Randomizer Flare Pulse Beam
-            let flareAge = time - camera.flareStartTime
-            if flareAge >= 0 && flareAge < 0.58,
-               let sp = sunProj,
-               let targetID = camera.flareTargetSampleID,
-               let targetStar = projected.first(where: { samples[$0.sampleIndex].id == targetID }) {
-                let t = flareAge / 0.58
-                let fade = 1.0 - t
-                var beam = Path()
-                beam.move(to: sp.pt)
-                beam.addLine(to: targetStar.screenPt)
-                ctx.stroke(
-                    beam,
-                    with: .color(Color(red: 1.0, green: 0.90, blue: 0.55).opacity(fade * 0.65)),
-                    style: StrokeStyle(lineWidth: CGFloat(2.4 * fade + 0.6), lineCap: .round)
-                )
-
-                let ringR = CGFloat(8.0 + t * 32.0)
-                ctx.stroke(
-                    Path(ellipseIn: CGRect(x: targetStar.screenPt.x - ringR, y: targetStar.screenPt.y - ringR, width: ringR * 2, height: ringR * 2)),
-                    with: .color(Color.white.opacity(fade * 0.85)),
-                    lineWidth: 1.5
-                )
-            }
-
-            // 5. Galaxy Labels
-            for galaxy in SampleGalaxy.allCases {
-                let a = galaxy.anchor3D
-                let count = samples.filter { $0.galaxy == galaxy }.count
-                let labelYOffset: Double = (focusedGalaxy == galaxy) ? 0.30 : 0.24
-                guard let lp = camera.project(wx: Double(a.x), wy: Double(a.y) + labelYOffset, wz: Double(a.z), effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: canvasSize) else { continue }
-
-                if lp.pt.x < 40 || lp.pt.x > canvasSize.width - 40 || lp.pt.y < 46 || lp.pt.y > canvasSize.height - 28 { continue }
-                if focusedGalaxy == galaxy { continue }
-
-                let isDimmed = isShipView
-                let labelText = Text("\(galaxy.rawValue)\(count > 0 && !isDimmed ? " · \(count)" : "")")
-                    .font(.system(size: isDimmed ? 8.5 : 10.5, weight: .heavy, design: .rounded))
-                    .foregroundColor(galaxy.midColor.opacity(isDimmed ? 0.42 : (count > 0 ? 0.92 : 0.35)))
-                ctx.draw(ctx.resolve(labelText), at: lp.pt, anchor: .center)
-            }
+            // 4. Shared HUD elements (Flare Beam, Cached Labels, Compass Arc)
+            drawSharedHudElements(in: &ctx, canvasSize: canvasSize, time: time, focal: focal, effDist: effDist, effYaw: effYaw, effPitch: effPitch)
         }
+    }
+
+    // MARK: - Lightweight HUD Overlay for MTKView Mode
+
+    private func metalHudCanvas(size: CGSize, time: TimeInterval) -> some View {
+        let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: size)
+        return Canvas { ctx, canvasSize in
+            drawSharedHudElements(
+                in: &ctx,
+                canvasSize: canvasSize,
+                time: time,
+                focal: focal,
+                effDist: effDist,
+                effYaw: camera.lastEffYaw,
+                effPitch: camera.lastEffPitch
+            )
+        }
+    }
+
+    private func drawSharedHudElements(
+        in ctx: inout GraphicsContext,
+        canvasSize: CGSize,
+        time: TimeInterval,
+        focal: Double,
+        effDist: Double,
+        effYaw: Double,
+        effPitch: Double
+    ) {
+        let isShipView = (focusedGalaxy != nil)
+
+        // 1. Sun Randomizer Flare Pulse Beam
+        let flareAge = time - camera.flareStartTime
+        if flareAge >= 0 && flareAge < 0.58,
+           let sp = camera.lastSunProj,
+           let targetID = camera.flareTargetSampleID,
+           let targetStar = camera.lastProjectedStars.first(where: { $0.sampleIndex < samples.count && samples[$0.sampleIndex].id == targetID }) {
+            let t = flareAge / 0.58
+            let fade = 1.0 - t
+            var beam = Path()
+            beam.move(to: sp.pt)
+            beam.addLine(to: targetStar.screenPt)
+            ctx.stroke(
+                beam,
+                with: .color(Color(red: 1.0, green: 0.90, blue: 0.55).opacity(fade * 0.65)),
+                style: StrokeStyle(lineWidth: CGFloat(2.4 * fade + 0.6), lineCap: .round)
+            )
+            let ringR = CGFloat(8.0 + t * 32.0)
+            ctx.stroke(
+                Path(ellipseIn: CGRect(x: targetStar.screenPt.x - ringR, y: targetStar.screenPt.y - ringR, width: ringR * 2, height: ringR * 2)),
+                with: .color(Color.white.opacity(fade * 0.85)),
+                lineWidth: 1.5
+            )
+        }
+
+        // 2. Galaxy Labels (O(1) cached dictionary lookup — zero per-frame filtering!)
+        for galaxy in SampleGalaxy.allCases {
+            if focusedGalaxy == galaxy { continue }
+            let a = galaxy.anchor3D
+            let count = galaxyCounts[galaxy] ?? 0
+            guard let lp = camera.project(
+                wx: Double(a.x), wy: Double(a.y) + 0.24, wz: Double(a.z),
+                effYaw: effYaw, effPitch: effPitch,
+                focal: focal, effDist: effDist,
+                size: canvasSize
+            ) else { continue }
+            if lp.pt.x < 40 || lp.pt.x > canvasSize.width - 40 || lp.pt.y < 46 || lp.pt.y > canvasSize.height - 32 { continue }
+
+            let labelText = Text("\(galaxy.rawValue)\(count > 0 && !isShipView ? " · \(count)" : "")")
+                .font(.system(size: isShipView ? 8.5 : 10.5, weight: .heavy, design: .rounded))
+                .foregroundColor(galaxy.midColor.opacity(isShipView ? 0.42 : (count > 0 ? 0.92 : 0.35)))
+            ctx.draw(ctx.resolve(labelText), at: lp.pt, anchor: .center)
+        }
+
+        // 3. Bottom Subtle 180° Compass Horizon Arc (Drawn Directly — Zero @State Churn!)
+        let arcW: CGFloat = 300
+        let arcH: CGFloat = 22
+        let ox = (canvasSize.width - arcW) * 0.5
+        let oy = canvasSize.height - arcH - 12
+
+        var arc = Path()
+        arc.move(to: CGPoint(x: ox + 10, y: oy + arcH - 4))
+        arc.addQuadCurve(to: CGPoint(x: ox + arcW - 10, y: oy + arcH - 4), control: CGPoint(x: ox + arcW * 0.5, y: oy - 6))
+        ctx.stroke(arc, with: .color(Color.white.opacity(0.18)), lineWidth: 1.0)
+
+        for step in -6...6 {
+            let t = Double(step + 6) / 12.0
+            let x = Double(ox + 10) + t * Double(arcW - 20)
+            let lift = 4.0 * t * (1.0 - t) * Double(arcH * 0.55)
+            let baseY = Double(oy + arcH - 4) - lift
+            let tickH: Double = (step % 3 == 0) ? 6.0 : 3.2
+            var tick = Path()
+            tick.move(to: CGPoint(x: x, y: baseY))
+            tick.addLine(to: CGPoint(x: x, y: baseY + tickH))
+            ctx.stroke(tick, with: .color(Color.white.opacity(step == 0 ? 0.55 : 0.22)), lineWidth: 1.0)
+        }
+
+        let yawDeg = camera.yaw * 180.0 / Double.pi
+        let normYaw = min(max((yawDeg + 90.0) / 180.0, 0.0), 1.0)
+        let pipX = Double(ox + 10) + normYaw * Double(arcW - 20)
+        let pipLift = 4.0 * normYaw * (1.0 - normYaw) * Double(arcH * 0.55)
+        let pipY = Double(oy + arcH - 4) - pipLift
+        ctx.fill(Path(ellipseIn: CGRect(x: pipX - 3.2, y: pipY - 3.2, width: 6.4, height: 6.4)), with: .color(theme.layerAccent))
+
+        let labelY = oy + arcH + 4
+        let leftLbl = Text("-90°").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.38))
+        let midText = abs(yawDeg) < 2.0 ? "0°" : String(format: "%+.0f°", yawDeg)
+        let midLbl = Text(midText).font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(abs(yawDeg) < 2.0 ? .white.opacity(0.52) : theme.layerAccent)
+        let rightLbl = Text("+90°").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.38))
+
+        ctx.draw(ctx.resolve(leftLbl), at: CGPoint(x: ox + 36, y: labelY), anchor: .center)
+        ctx.draw(ctx.resolve(midLbl), at: CGPoint(x: ox + arcW * 0.5, y: labelY), anchor: .center)
+        ctx.draw(ctx.resolve(rightLbl), at: CGPoint(x: ox + arcW - 36, y: labelY), anchor: .center)
     }
 
     private func drawCentralSun(in ctx: inout GraphicsContext, center: CGPoint, scale: Double, time: TimeInterval, isShipView: Bool) {
@@ -754,6 +1396,51 @@ struct ConstellationStarfieldView: View {
         context.stroke(cross, with: .color(Color.white.opacity(opacity)), lineWidth: 1.0)
     }
 
+    // MARK: - Temporary MTKView & Retro Pixel Preview Pill (For Testing This Build)
+
+    private var tempRendererToggleBar: some View {
+        HStack(spacing: 4) {
+            Button {
+                useMetalPreview.toggle()
+            } label: {
+                Text(useMetalPreview ? "MTK ON" : "CANVAS")
+                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                    .foregroundColor(useMetalPreview ? .black : .white.opacity(0.75))
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(useMetalPreview ? theme.allAccent : Color(red: 0.12, green: 0.13, blue: 0.16))
+                    .cornerRadius(5)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5)
+                            .stroke(useMetalPreview ? theme.allAccent : Color.white.opacity(0.18), lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+
+            if useMetalPreview {
+                Button {
+                    previewRetroPixel.toggle()
+                } label: {
+                    Text("PIXEL")
+                        .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                        .foregroundColor(previewRetroPixel ? .black : .white.opacity(0.75))
+                        .padding(.horizontal, 7)
+                        .frame(height: 24)
+                        .background(previewRetroPixel ? theme.layerAccent : Color(red: 0.12, green: 0.13, blue: 0.16))
+                        .cornerRadius(5)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(previewRetroPixel ? theme.layerAccent : Color.white.opacity(0.18), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Color.black.opacity(0.55))
+        .cornerRadius(7)
+    }
+
     private var galaxyPickerBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
@@ -786,54 +1473,12 @@ struct ConstellationStarfieldView: View {
         .buttonStyle(.plain)
     }
 
-    private var compassArcStrip: some View {
-        Button { resetCameraOrientation() } label: {
-            ZStack {
-                Canvas { ctx, sz in
-                    let w = sz.width
-                    let h = sz.height
-                    let midX = w * 0.5
-
-                    var arc = Path()
-                    arc.move(to: CGPoint(x: 10, y: h - 4))
-                    arc.addQuadCurve(to: CGPoint(x: w - 10, y: h - 4), control: CGPoint(x: midX, y: -6))
-                    ctx.stroke(arc, with: .color(Color.white.opacity(0.18)), lineWidth: 1.0)
-
-                    for step in -6...6 {
-                        let t = Double(step + 6) / 12.0
-                        let x = 10.0 + t * Double(w - 20)
-                        let curveLift = 4.0 * t * (1.0 - t) * Double(h * 0.55)
-                        let baseY = Double(h - 4) - curveLift
-                        let tickH: Double = (step % 3 == 0) ? 6.0 : 3.2
-                        var tick = Path()
-                        tick.move(to: CGPoint(x: x, y: baseY))
-                        tick.addLine(to: CGPoint(x: x, y: baseY + tickH))
-                        ctx.stroke(tick, with: .color(Color.white.opacity(step == 0 ? 0.55 : 0.22)), lineWidth: 1.0)
-                    }
-
-                    let normYaw = min(max((liveCompassYawDeg + 90.0) / 180.0, 0.0), 1.0)
-                    let pipX = 10.0 + normYaw * Double(w - 20)
-                    let pipLift = 4.0 * normYaw * (1.0 - normYaw) * Double(h * 0.55)
-                    let pipY = Double(h - 4) - pipLift
-                    ctx.fill(Path(ellipseIn: CGRect(x: pipX - 3.2, y: pipY - 3.2, width: 6.4, height: 6.4)), with: .color(theme.layerAccent))
-                }
-                .frame(width: 310, height: 22)
-
-                HStack {
-                    Text("-90°")
-                    Spacer()
-                    Text(abs(liveCompassYawDeg) < 2.0 ? "0°" : String(format: "%+.0f°", liveCompassYawDeg))
-                        .foregroundColor(abs(liveCompassYawDeg) < 2.0 ? .white.opacity(0.52) : theme.layerAccent)
-                    Spacer()
-                    Text("+90°")
-                }
-                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                .foregroundColor(.white.opacity(0.38))
-                .frame(width: 240)
-                .offset(y: 7)
-            }
+    @ViewBuilder
+    private func floatingSampleOverlay(size: CGSize) -> some View {
+        if let active = selectedSample,
+           let match = camera.lastProjectedStars.first(where: { $0.sampleIndex < samples.count && samples[$0.sampleIndex].id == active.id }) {
+            floatingSampleCard(sample: active, anchor: match.screenPt, canvasSize: size)
         }
-        .buttonStyle(.plain)
     }
 
     private func findNearestProjectedSample(to pt: CGPoint, maxDist: CGFloat) -> ProjectedStar? {
@@ -853,7 +1498,6 @@ struct ConstellationStarfieldView: View {
     }
 
     private func resetCameraOrientation() {
-        liveCompassYawDeg = 0
         camera.configureGoal(for: focusedGalaxy, resetAngles: true)
     }
 
@@ -940,7 +1584,7 @@ struct ConstellationStarfieldView: View {
         let placeAbove = anchor.y > canvasSize.height * 0.66
 
         let targetX = placeLeft ? max(cardW * 0.5 + 54, anchor.x - cardW * 0.5 - 30) : min(canvasSize.width - cardW * 0.5 - 12, anchor.x + cardW * 0.5 + 46)
-        let targetY = placeAbove ? max(cardH * 0.5 + 48, anchor.y - cardH * 0.5 - 24) : min(canvasSize.height - cardH * 0.5 - 28, anchor.y + cardH * 0.5 + 32)
+        let targetY = placeAbove ? max(cardH * 0.5 + 48, anchor.y - cardH * 0.5 - 24) : min(canvasSize.height - cardH * 0.5 - 32, anchor.y + cardH * 0.5 + 32)
 
         return HStack(spacing: 8) {
             MiniWaveformSpark(bins: sample.waveformBins, color: sample.galaxy.midColor)
@@ -963,7 +1607,6 @@ struct ConstellationStarfieldView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(sample.galaxy.midColor.opacity(0.6), lineWidth: 1.1))
         .shadow(color: Color.black.opacity(0.55), radius: 8)
         .position(x: targetX, y: targetY)
-        .allowsHitTesting(false)
     }
 
     private var zoomSliderRail: some View {
