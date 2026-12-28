@@ -7,10 +7,13 @@ struct InstrumentView: View {
     @ObservedObject var audio: AudioEngine
     @Binding var showSaveKitSheet: Bool
 
+    @StateObject private var sampleLibrary = SampleLibraryManager()
+
     @State private var showFileImporter = false
     @State private var importTarget: ImportTarget? = nil
     @State private var showVelocityZonesSheet = false
     @State private var showAuditionManager = false
+    @State private var showSoundBrowser = false
 
     // Multi-touch hold modifiers
     @State private var isChannelSoloHeld = false
@@ -68,7 +71,7 @@ struct InstrumentView: View {
                 .padding(.horizontal, 10)
                 .padding(.top, 8)
                 .padding(.bottom, 10)
-                .blur(radius: showAuditionManager ? 2 : 0)
+                .blur(radius: (showAuditionManager || showSoundBrowser) ? 2 : 0)
             }
 
             if showAuditionManager {
@@ -85,6 +88,20 @@ struct InstrumentView: View {
                     onClose: {
                         audio.syncAllGraphsToGlobalSlot()
                         showAuditionManager = false
+                    }
+                )
+                .transition(.opacity)
+            }
+
+            if showSoundBrowser {
+                ConstellationBrowserView(
+                    audio: audio,
+                    library: sampleLibrary,
+                    previewBus: audio.previewBus,
+                    onClose: {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            showSoundBrowser = false
+                        }
                     }
                 )
                 .transition(.opacity)
@@ -354,8 +371,9 @@ struct InstrumentView: View {
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     actionButton("Sounds") {
-                        importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                        showFileImporter = true
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            showSoundBrowser = true
+                        }
                     }
                     copyPasteMenuButton
                     actionButton("Save") {
@@ -864,7 +882,6 @@ struct InstrumentView: View {
         let bannerTextColor: Color = isLayerMuteHeld ? .white : .black
 
         return HStack(alignment: .center, spacing: 10) {
-            // Equal-Width 7-Button Cluster: ALL | 1 | 2 | 3 | 4 | M | S
             VStack(spacing: 4) {
                 HStack(spacing: 4) {
                     layerButton(label: "ALL", index: -1)

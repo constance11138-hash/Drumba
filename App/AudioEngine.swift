@@ -76,6 +76,7 @@ final class AudioEngine: ObservableObject {
     private var smoothedBars: [Float]
 
     let meters = MeterStore()
+    let previewBus: ConstellationPreviewBus
 
     @Published private(set) var isReady = false
     @Published private(set) var lastError: String?
@@ -106,6 +107,7 @@ final class AudioEngine: ObservableObject {
     init(storage: KitStorage = KitStorage(), attachHardwareOutput: Bool = true) {
         self.storage = storage
         self.attachHardwareOutput = attachHardwareOutput
+        self.previewBus = MainActor.assumeIsolated { ConstellationPreviewBus() }
         guard let created = drumba_dsp_create() else {
             fatalError("Failed to initialize DrumbaDSP")
         }
@@ -191,6 +193,7 @@ final class AudioEngine: ObservableObject {
 
     func suspendAudio() {
         stopAll()
+        MainActor.assumeIsolated { self.previewBus.stop() }
         if attachHardwareOutput { engine.pause() }
     }
 
@@ -262,6 +265,10 @@ final class AudioEngine: ObservableObject {
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: renderFormat)
         sourceNode = node
+
+        MainActor.assumeIsolated {
+            self.previewBus.attach(to: self.engine, format: renderFormat)
+        }
 
         applyMixStates()
         startEngineIfNeeded()
@@ -596,7 +603,7 @@ final class AudioEngine: ObservableObject {
         setChannelAllDecay(DrumChannel.fullAllDecaySentinelMs, channelIndex: channelIndex)
     }
 
-    // MARK: - Independent ALL 3-Band Pre-EQ (5th EQ per Channel)
+    // MARK: - Independent ALL 3-Band Pre-EQ (5th EQ per Channel — Full-Spectrum 20 Hz - 20 kHz)
 
     func setChannelAllEQEnabled(_ enabled: Bool, channelIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
@@ -607,7 +614,7 @@ final class AudioEngine: ObservableObject {
 
     func setChannelAllLowEQ(freq: Float, gain: Float, q: Float? = nil, channelIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
-        channels[channelIndex].allLowShelfFreq = min(max(freq, 20.0), 600.0)
+        channels[channelIndex].allLowShelfFreq = min(max(freq, 20.0), 18000.0)
         channels[channelIndex].allLowShelfGain = min(max(gain, -24.0), 12.0)
         if let q = q {
             channels[channelIndex].allLowShelfQ = min(max(q, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
@@ -621,7 +628,7 @@ final class AudioEngine: ObservableObject {
 
     func setChannelAllPeakEQ(freq: Float? = nil, gain: Float? = nil, q: Float? = nil, channelIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
-        if let freq = freq { channels[channelIndex].allPeakFreq = min(max(freq, 120.0), 12000.0) }
+        if let freq = freq { channels[channelIndex].allPeakFreq = min(max(freq, 20.0), 18000.0) }
         if let gain = gain { channels[channelIndex].allPeakGain = min(max(gain, -24.0), 12.0) }
         if let q = q { channels[channelIndex].allPeakQ = min(max(q, 0.3), 4.0) }
         channels[channelIndex].allLastTouchedEQBand = .peak
@@ -632,7 +639,7 @@ final class AudioEngine: ObservableObject {
 
     func setChannelAllHighEQ(freq: Float, gain: Float, q: Float? = nil, channelIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
-        channels[channelIndex].allHighShelfFreq = min(max(freq, 2000.0), 18000.0)
+        channels[channelIndex].allHighShelfFreq = min(max(freq, 40.0), 20000.0)
         channels[channelIndex].allHighShelfGain = min(max(gain, -24.0), 12.0)
         if let q = q {
             channels[channelIndex].allHighShelfQ = min(max(q, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
@@ -902,7 +909,7 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let sIdx = slot.rawValue
-        let clampedFreq = min(max(freq, 20.0), 600.0)
+        let clampedFreq = min(max(freq, 20.0), 18000.0)
         let clampedGain = min(max(gain, -24.0), 12.0)
         channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfFreq = clampedFreq
         channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfGain = clampedGain
@@ -923,7 +930,7 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let sIdx = slot.rawValue
-        if let freq = freq { channels[channelIndex].slots[sIdx].layers[layerIndex].peakFreq = min(max(freq, 120.0), 12000.0) }
+        if let freq = freq { channels[channelIndex].slots[sIdx].layers[layerIndex].peakFreq = min(max(freq, 20.0), 18000.0) }
         if let gain = gain { channels[channelIndex].slots[sIdx].layers[layerIndex].peakGain = min(max(gain, -24.0), 12.0) }
         if let q = q { channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ = min(max(q, 0.3), 4.0) }
         channels[channelIndex].slots[sIdx].layers[layerIndex].lastTouchedEQBand = .peak
@@ -938,7 +945,7 @@ final class AudioEngine: ObservableObject {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let sIdx = slot.rawValue
-        let clampedFreq = min(max(freq, 2000.0), 18000.0)
+        let clampedFreq = min(max(freq, 40.0), 20000.0)
         let clampedGain = min(max(gain, -24.0), 12.0)
         channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfFreq = clampedFreq
         channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfGain = clampedGain
@@ -1352,14 +1359,14 @@ final class AudioEngine: ObservableObject {
             }
 
             rebuilt[chIdx].allEqEnabled = savedCh.allEqEnabled
-            rebuilt[chIdx].allLowShelfFreq = min(max(savedCh.allLowShelfFreq, 20.0), 600.0)
+            rebuilt[chIdx].allLowShelfFreq = min(max(savedCh.allLowShelfFreq, 20.0), 18000.0)
             rebuilt[chIdx].allLowShelfGain = min(max(savedCh.allLowShelfGain, -24.0), 12.0)
             rebuilt[chIdx].allLowShelfQ = min(max(savedCh.allLowShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
             rebuilt[chIdx].allLowShelfHardCut = savedCh.allLowShelfHardCut
-            rebuilt[chIdx].allPeakFreq = min(max(savedCh.allPeakFreq, 120.0), 12000.0)
+            rebuilt[chIdx].allPeakFreq = min(max(savedCh.allPeakFreq, 20.0), 18000.0)
             rebuilt[chIdx].allPeakGain = min(max(savedCh.allPeakGain, -24.0), 12.0)
             rebuilt[chIdx].allPeakQ = min(max(savedCh.allPeakQ, 0.3), 4.0)
-            rebuilt[chIdx].allHighShelfFreq = min(max(savedCh.allHighShelfFreq, 2000.0), 18000.0)
+            rebuilt[chIdx].allHighShelfFreq = min(max(savedCh.allHighShelfFreq, 40.0), 20000.0)
             rebuilt[chIdx].allHighShelfGain = min(max(savedCh.allHighShelfGain, -24.0), 12.0)
             rebuilt[chIdx].allHighShelfQ = min(max(savedCh.allHighShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
             rebuilt[chIdx].allHighShelfHardCut = savedCh.allHighShelfHardCut
@@ -1406,14 +1413,14 @@ final class AudioEngine: ObservableObject {
                     layer.offsetMs = min(max(s.offsetMs, 0.0), DrumbaConstants.maxOffsetMs)
                     layer.velocityMin = min(max(s.velocityMin, 1), 127)
                     layer.velocityMax = min(max(s.velocityMax, layer.velocityMin), 127)
-                    layer.lowShelfFreq = min(max(s.lowShelfFreq, 20.0), 600.0)
+                    layer.lowShelfFreq = min(max(s.lowShelfFreq, 20.0), 18000.0)
                     layer.lowShelfGain = min(max(s.lowShelfGain, -24.0), 12.0)
                     layer.lowShelfQ = min(max(s.lowShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
                     layer.lowShelfHardCut = s.lowShelfHardCut
-                    layer.peakFreq = min(max(s.peakFreq, 120.0), 12000.0)
+                    layer.peakFreq = min(max(s.peakFreq, 20.0), 18000.0)
                     layer.peakGain = min(max(s.peakGain, -24.0), 12.0)
                     layer.peakQ = min(max(s.peakQ, 0.3), 4.0)
-                    layer.highShelfFreq = min(max(s.highShelfFreq, 2000.0), 18000.0)
+                    layer.highShelfFreq = min(max(s.highShelfFreq, 40.0), 20000.0)
                     layer.highShelfGain = min(max(s.highShelfGain, -24.0), 12.0)
                     layer.highShelfQ = min(max(s.highShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
                     layer.highShelfHardCut = s.highShelfHardCut
@@ -1864,6 +1871,45 @@ final class AudioEngine: ObservableObject {
         }
     }
 
+    /// Fires a single specific layer directly (used by the Constellation Browser's L1–L4 layer rows)
+    func triggerSpecificLayer(_ layerIndex: Int, channelIndex: Int, slot: AuditionSlot) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        if attachHardwareOutput && !engine.isRunning { startEngineIfNeeded() }
+        let layer = channels[channelIndex].slots[slot.rawValue].layers[layerIndex]
+        guard layer.hasAudio else { return }
+        drumba_dsp_trigger_layers(
+            dsp,
+            Int32(channelIndex),
+            Int32(slot.rawValue),
+            (1 << UInt32(layerIndex)),
+            1.0,
+            0,
+            false,
+            false
+        )
+    }
+
+    /// Fires all enabled layers in a slot simultaneously (used by the Constellation Browser's ALL trigger)
+    func triggerAllLayersInSlot(channelIndex: Int, slot: AuditionSlot) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        if attachHardwareOutput && !engine.isRunning { startEngineIfNeeded() }
+        let active = activeLayerIndices(for: channelIndex, slot: slot)
+        guard !active.isEmpty else { return }
+        var mask: UInt32 = 0
+        for lIdx in active { mask |= (1 << UInt32(lIdx)) }
+        drumba_dsp_trigger_layers(
+            dsp,
+            Int32(channelIndex),
+            Int32(slot.rawValue),
+            mask,
+            1.0,
+            0,
+            false,
+            channels[channelIndex].slots[slot.rawValue].monoRetrigger
+        )
+    }
+
     /// Shared release path for touchscreen pad lift and AUv3 MIDI Note-Off (~3 ms anti-click fade on Gate/Loop layers)
     func releaseChannel(_ channelIndex: Int, sampleOffset: Int32 = 0) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
@@ -2017,6 +2063,81 @@ final class AudioEngine: ObservableObject {
 
         lastError = nil
         showStatus("Loaded \(url.lastPathComponent) → [\(slot.label)] L\(lIdx + 1)")
+        scheduleAutosave()
+    }
+
+    /// Loads a sample from the Sound / Constellation Browser with either RAW defaults or active Preview Bus settings
+    func loadSampleFromBrowser(
+        fileURL: URL,
+        toChannel channelIndex: Int,
+        slot: AuditionSlot,
+        layerIndex: Int,
+        applyPreviewSettings: Bool,
+        previewSettings: BrowserPreviewSettings
+    ) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+
+        loadWavFile(at: fileURL, toChannel: channelIndex, slot: slot, layer: layerIndex)
+        guard lastError == nil else { return }
+
+        let sIdx = slot.rawValue
+
+        if applyPreviewSettings {
+            if previewSettings.isPitchActive {
+                channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones =
+                    min(max(previewSettings.pitchSemitones, -12.0), 12.0)
+                channels[channelIndex].slots[sIdx].layers[layerIndex].pitchEnabled = true
+            } else {
+                channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones = 0.0
+                channels[channelIndex].slots[sIdx].layers[layerIndex].pitchEnabled = false
+            }
+
+            let useEQ = previewSettings.isHpfActive || previewSettings.isLpfActive
+            channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = useEQ
+
+            if previewSettings.isHpfActive {
+                channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfFreq =
+                    min(max(previewSettings.hpfFreqHz, 20.0), 18000.0)
+                channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfGain = -24.0
+                channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfHardCut = true
+            } else {
+                channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfFreq = 80.0
+                channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfGain = 0.0
+                channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfHardCut = false
+            }
+
+            channels[channelIndex].slots[sIdx].layers[layerIndex].peakFreq = 1200.0
+            channels[channelIndex].slots[sIdx].layers[layerIndex].peakGain = 0.0
+            channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ = 1.2
+
+            if previewSettings.isLpfActive {
+                channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfFreq =
+                    min(max(previewSettings.lpfFreqHz, 40.0), 20000.0)
+                channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfGain = -24.0
+                channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfHardCut = true
+            } else {
+                channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfFreq = 8500.0
+                channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfGain = 0.0
+                channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfHardCut = false
+            }
+        } else {
+            // RAW load: reset Pitch & Pre-EQ to flat defaults
+            channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones = 0.0
+            channels[channelIndex].slots[sIdx].layers[layerIndex].pitchEnabled = false
+            channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = false
+            channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfFreq = 80.0
+            channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfGain = 0.0
+            channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfHardCut = false
+            channels[channelIndex].slots[sIdx].layers[layerIndex].peakFreq = 1200.0
+            channels[channelIndex].slots[sIdx].layers[layerIndex].peakGain = 0.0
+            channels[channelIndex].slots[sIdx].layers[layerIndex].peakQ = 1.2
+            channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfFreq = 8500.0
+            channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfGain = 0.0
+            channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfHardCut = false
+        }
+
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
 

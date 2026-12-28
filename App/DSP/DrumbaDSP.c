@@ -264,7 +264,7 @@ static void compute_peak_band(BiquadCoeffs *out, double sr, float freq, float ga
         out->active = false;
         return;
     }
-    double f = (double)clampf_val(freq, 40.0f, (float)(sr * 0.45));
+    double f = (double)clampf_val(freq, 20.0f, (float)(sr * 0.45));
     double q = (double)clampf_val(qVal, 0.3f, 4.0f);
     double A = pow(10.0, (double)gainDb / 40.0);
     double w0 = 2.0 * M_PI * f / sr;
@@ -288,7 +288,7 @@ static void compute_peak_band(BiquadCoeffs *out, double sr, float freq, float ga
 }
 
 static void compute_high_band(BiquadCoeffs *out, double sr, float freq, float gainDb, float qVal, bool hardCut) {
-    double f = (double)clampf_val(freq, 200.0f, (float)(sr * 0.45));
+    double f = (double)clampf_val(freq, 40.0f, (float)(sr * 0.45));
     double w0 = 2.0 * M_PI * f / sr;
     double cosw = cos(w0);
     double sinw = sin(w0);

@@ -93,7 +93,7 @@ private struct EQBiquadPreview {
 
     static func peakBand(sr: Double, freq: Double, gainDb: Double, qVal: Double) -> EQBiquadPreview {
         if abs(gainDb) < 0.05 { return EQBiquadPreview() }
-        let f = min(max(freq, 40.0), sr * 0.45)
+        let f = min(max(freq, 20.0), sr * 0.45)
         let q = min(max(qVal, 0.3), 4.0)
         let A = pow(10.0, gainDb / 40.0)
         let w0 = 2.0 * Double.pi * f / sr
@@ -111,7 +111,7 @@ private struct EQBiquadPreview {
     }
 
     static func highBand(sr: Double, freq: Double, gainDb: Double, qVal: Double, hardCut: Bool) -> EQBiquadPreview {
-        let f = min(max(freq, 200.0), sr * 0.45)
+        let f = min(max(freq, 40.0), sr * 0.45)
         let w0 = 2.0 * Double.pi * f / sr
         let cosw = cos(w0)
         let sinw = sin(w0)
