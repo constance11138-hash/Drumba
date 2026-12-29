@@ -63,7 +63,7 @@ struct ConstellationBrowserView: View {
     @State private var storeToastMessage: String? = nil
     @State private var storeToastTask: Task<Void, Never>? = nil
 
-    // Tag manager state (used in 11B)
+    // Tag manager state (used in Part 2)
     @State private var newTagDraft: String = ""
     @State private var renamingTagTarget: String? = nil
     @State private var renameTagDraft: String = ""
@@ -170,7 +170,6 @@ struct ConstellationBrowserView: View {
             library.beginBrowserSession()
             audio.refreshSavedKitList()
             previewBus.applySettingsOnLoad = true
-            // Clean startup: do not pre-select or pop up any floating pillbox until user interacts
             selectedSample = nil
             selectedKit = nil
             inspectedKit = nil
@@ -236,7 +235,6 @@ struct ConstellationBrowserView: View {
 
     private var topBrowserToolbar: some View {
         HStack(spacing: 10) {
-            // Left 174pt column: matches the exact width of leftChannelSidebar
             HStack(spacing: 3) {
                 ForEach(BrowserLibraryTab.allCases) { tab in
                     let isOn = (activeTab == tab)
@@ -263,7 +261,6 @@ struct ConstellationBrowserView: View {
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
 
-            // Right main pane toolbar: ZStack guarantees center pill group sits dead-center over cluster bar
             ZStack {
                 HStack(spacing: 8) {
                     Button {
@@ -314,7 +311,6 @@ struct ConstellationBrowserView: View {
                     .buttonStyle(.plain)
                 }
 
-                // Dead-center navigation bar aligned 1:1 over ALL | KICKS | SNARES / CLAPS | HI-HATS | PERCUSSION | FX
                 HStack(spacing: 4) {
                     Button {
                         triggerRandomSelection()
@@ -334,16 +330,8 @@ struct ConstellationBrowserView: View {
                     }
                     .buttonStyle(.plain)
 
-                    modeTabButton(
-                        mode: .constellation,
-                        icon: "sparkles",
-                        label: "CONSTELLATION"
-                    )
-                    modeTabButton(
-                        mode: .files,
-                        icon: "folder",
-                        label: "FILES"
-                    )
+                    modeTabButton(mode: .constellation, icon: "sparkles", label: "CONSTELLATION")
+                    modeTabButton(mode: .files, icon: "folder", label: "FILES")
                     modeTabButton(
                         mode: .tags,
                         icon: "tag",
@@ -717,7 +705,6 @@ struct ConstellationBrowserView: View {
 
         return ZStack(alignment: .trailing) {
             VStack(alignment: .leading, spacing: 6) {
-                // Header: Title · +TAG · Galaxy Move Menu · Wider Persistent FLAT
                 HStack(spacing: 6) {
                     Text("PREVIEW & LOAD")
                         .font(.system(size: 10, weight: .heavy, design: .monospaced))
@@ -777,7 +764,6 @@ struct ConstellationBrowserView: View {
                         }
                     }
 
-                    // Wider Persistent FLAT Button (Resets Pitch + HPF + LPF + AHD)
                     Button {
                         previewBus.resetFlat()
                         if selectedSample != nil {
@@ -798,7 +784,6 @@ struct ConstellationBrowserView: View {
                     .buttonStyle(.plain)
                 }
 
-                // Interactive Waveform Preview Bar (tap to re-audition)
                 Button {
                     if let sample = selectedSample {
                         auditionOneShot(sample, forcePlay: true)
@@ -822,7 +807,6 @@ struct ConstellationBrowserView: View {
                 }
                 .buttonStyle(.plain)
 
-                // In-Place Swappable 3-Slider Bank: (PITCH / HPF / LPF) <-> (ATTACK / HOLD / DECAY)
                 VStack(spacing: 5) {
                     if previewSliderPage == .pitchFilter {
                         previewSliderRow(
@@ -905,7 +889,6 @@ struct ConstellationBrowserView: View {
                     }
                 }
 
-                // Bottom Action Bar: [AHD] [FX] [LOAD L1]
                 HStack(spacing: 6) {
                     Button {
                         withAnimation(.easeOut(duration: 0.14)) {
@@ -975,7 +958,6 @@ struct ConstellationBrowserView: View {
             }
             .padding(10)
 
-            // Slide-Over FX Preview Drawer
             if showFXDrawer {
                 previewFXSlideOverDrawer
                     .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -1308,7 +1290,7 @@ extension ConstellationBrowserView {
                             .font(.system(size: 14, weight: .heavy))
                             .foregroundColor(.white)
                             .lineLimit(1)
-                        Text("\(kit.activeChannelCount) Active Channels · \(Int(round(kit.bpm))) BPM")
+                        Text("\(kit.activeChannelCount) Active Channels")
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundColor(MilkyWayPalette.color(for: kit.colorIndex))
                         if !kit.userTags.isEmpty {
@@ -1370,7 +1352,6 @@ extension ConstellationBrowserView {
     var oneShotFilesBrowserView: some View {
         let items = filteredOneShots
         return HStack(spacing: 0) {
-            // Left Linked Folders Rail
             VStack(alignment: .leading, spacing: 6) {
                 Text("FOLDERS")
                     .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
@@ -1404,7 +1385,6 @@ extension ConstellationBrowserView {
 
             Rectangle().fill(borderDark).frame(width: 1)
 
-            // Right Search + Sample List
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
@@ -1553,7 +1533,7 @@ extension ConstellationBrowserView {
                                     Text(kit.name)
                                         .font(.system(size: 12, weight: .bold))
                                         .foregroundColor(.white)
-                                    Text("\(kit.activeChannelCount) CH · \(Int(round(kit.bpm))) BPM\(kit.userTags.isEmpty ? "" : " · \(kit.userTags.joined(separator: ", "))")")
+                                    Text("\(kit.activeChannelCount) CH\(kit.userTags.isEmpty ? "" : " · \(kit.userTags.joined(separator: ", "))")")
                                         .font(.system(size: 9.5, design: .monospaced))
                                         .foregroundColor(.gray)
                                         .lineLimit(1)
