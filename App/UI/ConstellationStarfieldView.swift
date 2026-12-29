@@ -6,36 +6,13 @@ import simd
 import CoreMotion
 import os
 
-// MARK: - Auto Hardware Graphics Tiering (Cached Once — Zero Per-Frame Allocations)
+// MARK: - User-Facing Constellation View Style (PIXEL Main Default | HD Secondary — Both 60 FPS Metal)
 
-enum HardwareGraphicsTier: String, CaseIterable, Identifiable, Sendable {
-    case auto = "Auto (Detected)"
-    case high = "High (Retina)"
-    case medium = "Medium (Balanced)"
-    case retroPixel = "Retro Pixel (60 FPS)"
+enum ConstellationViewStyle: String, CaseIterable, Identifiable, Sendable {
+    case pixel = "PIXEL"
+    case hd = "HD"
 
     var id: String { rawValue }
-
-    /// Computed once at launch (never creates CMMotionManager or polls hardware per star)
-    private static let cachedBaseTier: HardwareGraphicsTier = {
-        #if targetEnvironment(simulator)
-        return .high
-        #else
-        let mem = ProcessInfo.processInfo.physicalMemory
-        if mem >= 7_500_000_000 { return .high }   // M-series iPad (8 GB+)
-        if mem >= 3_800_000_000 { return .medium } // iPad Air / Mini
-        return .retroPixel                         // Older / lower-RAM iPads
-        #endif
-    }()
-
-    static func resolveEffective(selected: HardwareGraphicsTier) -> HardwareGraphicsTier {
-        if selected != .auto { return selected }
-        let thermal = ProcessInfo.processInfo.thermalState
-        if thermal == .serious || thermal == .critical {
-            return .retroPixel
-        }
-        return cachedBaseTier
-    }
 }
 
 // MARK: - Core Motion Gyro Parallax Sensor (20 Hz Lock-Free)
@@ -206,7 +183,7 @@ private final class StarfieldCameraRig {
     }
 
     func step(now: TimeInterval, zoomNorm: Double, isDraggingReticle: Bool, reticleNorm: CGPoint, canvasSize: CGSize) -> Bool {
-        let dt = lastTickTime > 0 ? min(max(now - lastTickTime, 0.001), 0.1) : 0.041
+        let dt = lastTickTime > 0 ? min(max(now - lastTickTime, 0.001), 0.1) : 0.016
         lastTickTime = now
 
         if isAnimatingCamera {
@@ -339,12 +316,12 @@ private final class StarfieldCameraRig {
     }
 }
 
-// MARK: - Metal GPU Starfield Renderer (MTKView + Runtime MSL Shader + True Retro Pixel Downscaling)
+// MARK: - Primary 60 FPS Metal GPU Starfield Renderer (PIXEL Default + HD Mode + Thermal Guard)
 
 private struct MetalPointVertex {
     var positionNDC: SIMD2<Float>
     var pointSizePx: Float
-    var styleKind: Float   // 0 = star/dust, 1 = nebula cloud, 2 = central sun
+    var styleKind: Float    // 0 = star/dust, 1 = nebula cloud, 2 = central sun
     var color: SIMD4<Float>
     var extra: SIMD4<Float> // x = coreWhiteMix, y = haloStrength, z = glintStrength, w = 0
 }
@@ -428,7 +405,7 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
     let samples: [SampleItem]
     let selectedSampleID: UUID?
     let focusedGalaxy: SampleGalaxy?
-    let effectiveTier: HardwareGraphicsTier
+    let viewStyle: ConstellationViewStyle
     let zoomNorm: Double
     let isDraggingReticle: Bool
     let reticleNorm: CGPoint
@@ -468,24 +445,23 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
         c.samples = samples
         c.selectedSampleID = selectedSampleID
         c.focusedGalaxy = focusedGalaxy
-        c.effectiveTier = effectiveTier
+        c.viewStyle = viewStyle
         c.zoomNorm = zoomNorm
         c.isDraggingReticle = isDraggingReticle
         c.reticleNorm = reticleNorm
         c.onAuditionSample = onAuditionSample
 
+        let thermal = ProcessInfo.processInfo.thermalState
+        let isHot = (thermal == .serious || thermal == .critical)
+
         let scale: CGFloat
-        switch effectiveTier {
-        case .retroPixel:
+        if viewStyle == .pixel || isHot {
             scale = 0.42
             uiView.layer.magnificationFilter = .nearest
             uiView.layer.minificationFilter = .nearest
-        case .medium:
-            scale = max(1.0, UIScreen.main.scale * 0.62)
-            uiView.layer.magnificationFilter = .linear
-            uiView.layer.minificationFilter = .linear
-        case .high, .auto:
-            scale = UIScreen.main.scale
+        } else {
+            let mem = ProcessInfo.processInfo.physicalMemory
+            scale = mem >= 7_500_000_000 ? UIScreen.main.scale : max(1.0, UIScreen.main.scale * 0.72)
             uiView.layer.magnificationFilter = .linear
             uiView.layer.minificationFilter = .linear
         }
@@ -506,7 +482,7 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
         var samples: [SampleItem] = []
         var selectedSampleID: UUID? = nil
         var focusedGalaxy: SampleGalaxy? = nil
-        var effectiveTier: HardwareGraphicsTier = .high
+        var viewStyle: ConstellationViewStyle = .pixel
         var zoomNorm: Double = 0
         var isDraggingReticle: Bool = false
         var reticleNorm: CGPoint = CGPoint(x: 0.34, y: 0.58)
@@ -629,7 +605,7 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
             vertices.removeAll(keepingCapacity: true)
             let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: viewSize)
             let isShipView = (focusedGalaxy != nil)
-            let isRetro = (effectiveTier == .retroPixel)
+            let isPixel = (viewStyle == .pixel)
 
             // 1. Deep-space dust stars
             for dust in camera.dustStars {
@@ -640,7 +616,7 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
                     size: viewSize
                 ) {
                     if dp.pt.x < -10 || dp.pt.x > viewSize.width + 10 || dp.pt.y < -10 || dp.pt.y > viewSize.height + 10 { continue }
-                    let px = max(isRetro ? 1.5 : 2.0, Float(dust.radius * 3.0) * drawableScale)
+                    let px = max(isPixel ? 1.5 : 2.0, Float(dust.radius * 3.0) * drawableScale)
                     vertices.append(MetalPointVertex(
                         positionNDC: toNDC(dp.pt),
                         pointSizePx: px,
@@ -674,7 +650,7 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
                     extra: .zero
                 ))
 
-                if !isRetro {
+                if !isPixel {
                     let offPt = CGPoint(x: gp.pt.x + gp.scale * 0.05, y: gp.pt.y - gp.scale * 0.025)
                     vertices.append(MetalPointVertex(
                         positionNDC: toNDC(offPt),
@@ -730,16 +706,16 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
                 let glintWave = sin(now * 2.5 + Double(p.sampleIndex) * 2.17)
                 let glintStrength: Float = {
                     if isSelected { return 0.95 }
-                    if !isDimmed && !isRetro && p.sampleIndex % 17 == 0 && glintWave > 0.78 {
+                    if !isDimmed && !isPixel && p.sampleIndex % 17 == 0 && glintWave > 0.78 {
                         return Float((glintWave - 0.78) / 0.22) * 0.82
                     }
                     return 0.0
                 }()
 
                 let spriteRadiusPts = isSelected ? 15.0 : (glintStrength > 0.01 ? max(dotR * 3.2, 8.5) : dotR * 2.6)
-                let spritePx = min(max(spriteRadiusPts * 2.0 * drawableScale, isRetro ? 2.0 : 3.0), min(drawableW * 0.25, 160.0))
+                let spritePx = min(max(spriteRadiusPts * 2.0 * drawableScale, isPixel ? 2.0 : 3.0), min(drawableW * 0.25, 160.0))
                 let whiteMix: Float = isSelected ? 0.95 : (dotR >= 2.2 && !isDimmed ? 0.65 : 0.15)
-                let haloAmt: Float = isSelected ? 0.62 : (isRetro ? 0.15 : 0.28)
+                let haloAmt: Float = isSelected ? 0.62 : (isPixel ? 0.18 : 0.28)
 
                 vertices.append(MetalPointVertex(
                     positionNDC: toNDC(p.screenPt),
@@ -784,24 +760,23 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
                 cleanFrameCount += 1
                 if cleanFrameCount == 25 {
                     UserDefaults.standard.set(false, forKey: "drumba.crash_sentinel.metal_init_active")
+                    UserDefaults.standard.set(0, forKey: "drumba.crash_sentinel.metal_fail_count")
                 }
             }
         }
     }
 }
 
-// MARK: - Two-View 3D Constellation Starfield (Optimized Canvas + Temporary MTKView Preview Toggle)
+// MARK: - Two-View 3D Constellation Starfield (60 FPS Metal PIXEL/HD Default + Silent Emergency Canvas Fallback)
 
 struct ConstellationStarfieldView: View {
     let samples: [SampleItem]
     let libraryRevision: Int
     let selectedSample: SampleItem?
     @Binding var focusedGalaxy: SampleGalaxy?
+    @Binding var viewStyle: ConstellationViewStyle
     let gyroEnabled: Bool
     let sunPulseTrigger: UUID
-    let selectedTier: HardwareGraphicsTier
-    @Binding var useMetalPreview: Bool
-    @Binding var previewRetroPixel: Bool
 
     let hasLinkedFolders: Bool
     let isScanning: Bool
@@ -815,6 +790,7 @@ struct ConstellationStarfieldView: View {
     @State private var camera = StarfieldCameraRig()
     @State private var gyro = GyroParallaxSensor()
     @State private var galaxyCounts: [SampleGalaxy: Int] = [:]
+    @State private var useEmergencyCanvasFallback: Bool = false
 
     @State private var zoomNorm: Double = 0.0
     @State private var pinchBaseNorm: Double = 0.0
@@ -831,11 +807,6 @@ struct ConstellationStarfieldView: View {
     private let maxZoomFactor: Double = 6.0
     private let handleOffset = CGSize(width: 28, height: 28)
     private var theme: DrumbaThemePalette { DrumbaTheme.current }
-
-    private var effectiveTier: HardwareGraphicsTier {
-        if useMetalPreview && previewRetroPixel { return .retroPixel }
-        return HardwareGraphicsTier.resolveEffective(selected: selectedTier)
-    }
 
     private var displayedZoomFactor: Double {
         pow(maxZoomFactor, zoomNorm)
@@ -857,20 +828,26 @@ struct ConstellationStarfieldView: View {
                     endPoint: .bottomTrailing
                 )
 
-                if useMetalPreview {
-                    // Real Metal GPU 60 FPS Renderer (MTKView)
+                if !useEmergencyCanvasFallback {
+                    // Primary 60 FPS Metal GPU Starfield (PIXEL default / HD secondary)
                     ConstellationMetalCanvas(
                         camera: camera,
                         gyro: gyro,
                         samples: samples,
                         selectedSampleID: selectedSample?.id,
                         focusedGalaxy: focusedGalaxy,
-                        effectiveTier: effectiveTier,
+                        viewStyle: viewStyle,
                         zoomNorm: zoomNorm,
                         isDraggingReticle: isDraggingReticle,
                         reticleNorm: reticleNorm,
                         onAuditionSample: onAuditionSample,
-                        onMetalFailed: { useMetalPreview = false }
+                        onMetalFailed: {
+                            DrumbaCrashReporter.shared.recordSentinelEvent(
+                                category: "Metal Fallback",
+                                details: "Metal pipeline unavailable on this device. Switched silently to emergency Canvas fallback."
+                            )
+                            useEmergencyCanvasFallback = true
+                        }
                     )
                     .allowsHitTesting(false)
 
@@ -884,7 +861,7 @@ struct ConstellationStarfieldView: View {
                     }
                     .allowsHitTesting(false)
                 } else {
-                    // Option A: Heavily Optimized SwiftUI Canvas (Zero Per-Star Gradients, Zero Drag @State Churn)
+                    // Silent Emergency Canvas Fallback (only if Metal device is unavailable or crashed twice)
                     TimelineView(.periodic(from: .now, by: 1.0 / 24.0)) { timeline in
                         let now = timeline.date.timeIntervalSinceReferenceDate
                         let didEdgePan = camera.step(
@@ -897,15 +874,13 @@ struct ConstellationStarfieldView: View {
                         let gyroOff = gyro.readOffset()
                         let effYaw = camera.yaw + gyroOff.yaw
                         let effPitch = camera.pitch + gyroOff.pitch
-                        let tier = effectiveTier
 
                         ZStack {
-                            optimizedStarfieldCanvas(
+                            emergencyCanvasStarfield(
                                 size: size,
                                 time: now,
                                 effYaw: effYaw,
                                 effPitch: effPitch,
-                                tier: tier,
                                 didEdgePan: didEdgePan
                             )
                             floatingSampleOverlay(size: size)
@@ -924,21 +899,19 @@ struct ConstellationStarfieldView: View {
                     panHandleReticle(at: reticlePt, size: size)
                 }
 
-                // Top Bar: Centered Galaxy Picker + Top-Right Temporary MTKView Preview Switch
-                VStack {
-                    ZStack {
+                // Top Row: Galaxy Picker + Prominent "VIEW: PIXEL | HD" Switcher
+                VStack(spacing: 4) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Spacer(minLength: 48)
                         galaxyPickerBar
-                        HStack {
-                            Spacer()
-                            tempRendererToggleBar
-                                .padding(.trailing, 10)
-                        }
+                        Spacer(minLength: 8)
+                        viewStyleSwitcher
                     }
-                    .padding(.top, 9)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
 
                     if isScanning {
                         scanBanner
-                            .padding(.top, 4)
                     }
                     Spacer()
                 }
@@ -1002,7 +975,6 @@ struct ConstellationStarfieldView: View {
                         let maxP: Double = focusedGalaxy == nil ? 1.15 : 0.85
                         let clampedPitch = min(max(orbitStartPitch + pitchDelta, minP), maxP)
 
-                        // Mutate camera rig directly — ZERO @State updates during drag!
                         camera.yaw = clampedYaw
                         camera.pitch = clampedPitch
                         camera.goalYaw = clampedYaw
@@ -1053,10 +1025,7 @@ struct ConstellationStarfieldView: View {
         }
         .clipped()
         .onAppear {
-            if UserDefaults.standard.bool(forKey: "drumba.crash_sentinel.metal_init_active") {
-                UserDefaults.standard.set(false, forKey: "drumba.crash_sentinel.metal_init_active")
-                useMetalPreview = false
-            }
+            checkGraphicsCrashSentinel()
             rebuildGalaxyCounts()
             camera.configureGoal(for: focusedGalaxy, resetAngles: true)
             gyro.setEnabled(gyroEnabled)
@@ -1067,6 +1036,29 @@ struct ConstellationStarfieldView: View {
         .onChange(of: samples.count) { _, _ in rebuildGalaxyCounts() }
     }
 
+    private func checkGraphicsCrashSentinel() {
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: "drumba.crash_sentinel.metal_init_active") {
+            defaults.set(false, forKey: "drumba.crash_sentinel.metal_init_active")
+            let failCount = defaults.integer(forKey: "drumba.crash_sentinel.metal_fail_count") + 1
+            defaults.set(failCount, forKey: "drumba.crash_sentinel.metal_fail_count")
+
+            if failCount >= 2 {
+                useEmergencyCanvasFallback = true
+                DrumbaCrashReporter.shared.recordSentinelEvent(
+                    category: "Graphics Safe Mode",
+                    details: "Detected repeated GPU startup interruption. Switched to safe Canvas fallback to prevent crash loop."
+                )
+            } else {
+                viewStyle = .pixel
+                DrumbaCrashReporter.shared.recordSentinelEvent(
+                    category: "Graphics Reset to PIXEL",
+                    details: "Detected previous GPU interruption. Reset Constellation view to ultra-light PIXEL mode."
+                )
+            }
+        }
+    }
+
     private func rebuildGalaxyCounts() {
         var counts: [SampleGalaxy: Int] = [:]
         for item in samples {
@@ -1075,14 +1067,74 @@ struct ConstellationStarfieldView: View {
         galaxyCounts = counts
     }
 
-    // MARK: - Option A: Optimized SwiftUI Canvas (No Vector Lines, No Per-Star Gradients, Cached Counts)
+    // MARK: - Prominent Top-Right "VIEW" Switcher (PIXEL Left Default | HD Right)
 
-    private func optimizedStarfieldCanvas(
+    private var viewStyleSwitcher: some View {
+        VStack(spacing: 3) {
+            Text("VIEW")
+                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                .tracking(1.4)
+                .foregroundColor(.white.opacity(0.55))
+
+            HStack(spacing: 3) {
+                viewStyleButton(.pixel, activeColor: theme.layerAccent)
+                viewStyleButton(.hd, activeColor: theme.allAccent)
+            }
+            .padding(3)
+            .background(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.90))
+            .cornerRadius(8)
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.white.opacity(0.18), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(0.45), radius: 8)
+        }
+    }
+
+    private func viewStyleButton(_ style: ConstellationViewStyle, activeColor: Color) -> some View {
+        let isActive = (viewStyle == style)
+        return Button {
+            viewStyle = style
+        } label: {
+            Text(style.rawValue)
+                .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
+                .foregroundColor(isActive ? .black : .white.opacity(0.74))
+                .frame(minWidth: 52, minHeight: 27)
+                .padding(.horizontal, 6)
+                .background(isActive ? activeColor : Color.white.opacity(0.05))
+                .cornerRadius(6)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isActive ? activeColor : Color.white.opacity(0.08), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Lightweight HUD Overlay for Metal Mode
+
+    private func metalHudCanvas(size: CGSize, time: TimeInterval) -> some View {
+        let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: size)
+        return Canvas { ctx, canvasSize in
+            drawSharedHudElements(
+                in: &ctx,
+                canvasSize: canvasSize,
+                time: time,
+                focal: focal,
+                effDist: effDist,
+                effYaw: camera.lastEffYaw,
+                effPitch: camera.lastEffPitch
+            )
+        }
+    }
+
+    // MARK: - Silent Emergency Canvas Fallback
+
+    private func emergencyCanvasStarfield(
         size: CGSize,
         time: TimeInterval,
         effYaw: Double,
         effPitch: Double,
-        tier: HardwareGraphicsTier,
         didEdgePan: Bool
     ) -> some View {
         camera.projectAll(
@@ -1111,57 +1163,16 @@ struct ConstellationStarfieldView: View {
         let densityScale: CGFloat = samples.count > 1200 ? 0.74 : (samples.count > 500 ? 0.86 : 1.0)
         let selectedID = selectedSample?.id
         let isShipView = (focusedGalaxy != nil)
-        let showNebulae = (tier != .retroPixel)
-        let showGlints = (tier == .high)
 
         return Canvas { ctx, canvasSize in
-            // 1. Deep-space static dust (fast rects — zero Bézier overhead)
             for dust in camera.dustStars {
-                if let dp = camera.project(
-                    wx: dust.x, wy: dust.y, wz: dust.z,
-                    effYaw: effYaw, effPitch: effPitch,
-                    focal: focal * 0.72, effDist: effDist + 1.2,
-                    size: canvasSize
-                ) {
+                if let dp = camera.project(wx: dust.x, wy: dust.y, wz: dust.z, effYaw: effYaw, effPitch: effPitch, focal: focal * 0.72, effDist: effDist + 1.2, size: canvasSize) {
                     if dp.pt.x < -8 || dp.pt.x > canvasSize.width + 8 || dp.pt.y < -8 || dp.pt.y > canvasSize.height + 8 { continue }
                     let d = dust.radius * 2.0
                     ctx.fill(Path(CGRect(x: dp.pt.x - dust.radius, y: dp.pt.y - dust.radius, width: d, height: d)), with: .color(Color.white.opacity(dust.alpha)))
                 }
             }
 
-            // 2. Layered NASA Nebula Gas Clouds (only 5–10 radial gradients total)
-            if showNebulae {
-                for galaxy in SampleGalaxy.allCases {
-                    let a = galaxy.anchor3D
-                    guard let gp = camera.project(wx: Double(a.x), wy: Double(a.y), wz: Double(a.z), effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: canvasSize) else { continue }
-                    let isDimmed = isShipView && (focusedGalaxy != galaxy)
-                    let nebBaseR = min(max(CGFloat(gp.scale * 0.35), 54), 220)
-
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: gp.pt.x - nebBaseR, y: gp.pt.y - nebBaseR, width: nebBaseR * 2, height: nebBaseR * 2)),
-                        with: .radialGradient(
-                            Gradient(colors: [galaxy.outerColor.opacity(isDimmed ? 0.015 : 0.095), Color.clear]),
-                            center: gp.pt,
-                            startRadius: 0,
-                            endRadius: nebBaseR
-                        )
-                    )
-
-                    let offsetCore = CGPoint(x: gp.pt.x + gp.scale * 0.05, y: gp.pt.y - gp.scale * 0.02)
-                    let coreR = nebBaseR * 0.65
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: offsetCore.x - coreR, y: offsetCore.y - coreR, width: coreR * 2, height: coreR * 2)),
-                        with: .radialGradient(
-                            Gradient(colors: [galaxy.midColor.opacity(isDimmed ? 0.02 : 0.12), Color.clear]),
-                            center: offsetCore,
-                            startRadius: 0,
-                            endRadius: coreR
-                        )
-                    )
-                }
-            }
-
-            // 3. Back-to-Front 3D Stars + Central Sun (NO per-star RadialGradients!)
             let sunDepth = sunProj?.depth ?? -999.0
             var sunDrawn = false
             let refDepth = isShipView ? 0.72 : 2.20
@@ -1178,86 +1189,19 @@ struct ConstellationStarfieldView: View {
 
                 let depthRatio = min(max(refDepth / p.depth, 0.45), 1.85)
                 let depthAlpha = min(max(0.34 + 0.66 * (refDepth / p.depth), 0.26), 1.0) * (isDimmed ? 0.28 : 1.0)
-
-                let baseDot: CGFloat = isSelected
-                    ? 4.2
-                    : ((isShipView ? 2.15 : 1.65) * CGFloat(depthRatio) * densityScale)
-                let dotR = min(max(baseDot, 1.0), isSelected ? 4.6 : 4.2)
+                let dotR = min(max(isSelected ? 4.2 : ((isShipView ? 2.15 : 1.65) * CGFloat(depthRatio) * densityScale), 1.0), 4.6)
 
                 let w = item.traditionalWildScore
                 let starTint = w < 0.35 ? item.galaxy.coreColor : (w < 0.70 ? item.galaxy.midColor : item.galaxy.outerColor)
-
-                if isSelected {
-                    // Single focused RadialGradient halo ONLY on the selected star
-                    let haloR: CGFloat = 18.0
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: p.screenPt.x - haloR, y: p.screenPt.y - haloR, width: haloR * 2, height: haloR * 2)),
-                        with: .radialGradient(
-                            Gradient(colors: [item.galaxy.coreColor.opacity(0.60), starTint.opacity(0.24), Color.clear]),
-                            center: p.screenPt,
-                            startRadius: 0,
-                            endRadius: haloR
-                        )
-                    )
-                } else if !isDimmed && dotR >= 2.0 {
-                    // Ultra-cheap single translucent halo circle (no gradient shader per star!)
-                    let haloR = dotR * 2.05
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: p.screenPt.x - haloR, y: p.screenPt.y - haloR, width: haloR * 2, height: haloR * 2)),
-                        with: .color(starTint.opacity(0.14 * depthAlpha))
-                    )
-                }
-
-                // Crisp star dot (tiny distant stars use fast rects; foreground stars use circles)
                 let diam = dotR * 2.0
-                let starRect = CGRect(x: p.screenPt.x - dotR, y: p.screenPt.y - dotR, width: diam, height: diam)
-                if dotR < 1.65 && !isSelected {
-                    ctx.fill(Path(starRect), with: .color(starTint.opacity(depthAlpha)))
-                } else {
-                    ctx.fill(Path(ellipseIn: starRect), with: .color(starTint.opacity(depthAlpha)))
-                }
-
-                // Bright white inner pinpoint strictly on foreground / selected stars (richer color contrast!)
-                if isSelected || (!isDimmed && dotR >= 2.25) {
-                    let innerR = dotR * (isSelected ? 0.60 : 0.42)
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: p.screenPt.x - innerR, y: p.screenPt.y - innerR, width: innerR * 2, height: innerR * 2)),
-                        with: .color(Color.white.opacity(isSelected ? 1.0 : 0.76 * depthAlpha))
-                    )
-                }
-
-                // Crisp 4-point white sparkle glints
-                let glintWave = sin(time * 2.5 + Double(p.sampleIndex) * 2.17)
-                if isSelected || (!isDimmed && showGlints && p.sampleIndex % 19 == 0 && glintWave > 0.80) {
-                    let strength: CGFloat = isSelected ? 1.0 : CGFloat((glintWave - 0.80) / 0.20)
-                    let arm: CGFloat = isSelected ? 11.0 : (4.0 + strength * 4.5)
-                    drawFourPointGlint(in: &ctx, center: p.screenPt, armLength: arm, opacity: Double(0.50 + strength * 0.48))
-                }
+                ctx.fill(Path(CGRect(x: p.screenPt.x - dotR, y: p.screenPt.y - dotR, width: diam, height: diam)), with: .color(starTint.opacity(depthAlpha)))
             }
 
             if !sunDrawn, let sp = sunProj {
                 drawCentralSun(in: &ctx, center: sp.pt, scale: sp.scale, time: time, isShipView: isShipView)
             }
 
-            // 4. Shared HUD elements (Flare Beam, Cached Labels, Compass Arc)
             drawSharedHudElements(in: &ctx, canvasSize: canvasSize, time: time, focal: focal, effDist: effDist, effYaw: effYaw, effPitch: effPitch)
-        }
-    }
-
-    // MARK: - Lightweight HUD Overlay for MTKView Mode
-
-    private func metalHudCanvas(size: CGSize, time: TimeInterval) -> some View {
-        let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: size)
-        return Canvas { ctx, canvasSize in
-            drawSharedHudElements(
-                in: &ctx,
-                canvasSize: canvasSize,
-                time: time,
-                focal: focal,
-                effDist: effDist,
-                effYaw: camera.lastEffYaw,
-                effPitch: camera.lastEffPitch
-            )
         }
     }
 
@@ -1296,7 +1240,7 @@ struct ConstellationStarfieldView: View {
             )
         }
 
-        // 2. Galaxy Labels (O(1) cached dictionary lookup — zero per-frame filtering!)
+        // 2. Galaxy Labels (O(1) cached dictionary lookup)
         for galaxy in SampleGalaxy.allCases {
             if focusedGalaxy == galaxy { continue }
             let a = galaxy.anchor3D
@@ -1307,7 +1251,7 @@ struct ConstellationStarfieldView: View {
                 focal: focal, effDist: effDist,
                 size: canvasSize
             ) else { continue }
-            if lp.pt.x < 40 || lp.pt.x > canvasSize.width - 40 || lp.pt.y < 46 || lp.pt.y > canvasSize.height - 32 { continue }
+            if lp.pt.x < 40 || lp.pt.x > canvasSize.width - 40 || lp.pt.y < 54 || lp.pt.y > canvasSize.height - 32 { continue }
 
             let labelText = Text("\(galaxy.rawValue)\(count > 0 && !isShipView ? " · \(count)" : "")")
                 .font(.system(size: isShipView ? 8.5 : 10.5, weight: .heavy, design: .rounded))
@@ -1315,7 +1259,7 @@ struct ConstellationStarfieldView: View {
             ctx.draw(ctx.resolve(labelText), at: lp.pt, anchor: .center)
         }
 
-        // 3. Bottom Subtle 180° Compass Horizon Arc (Drawn Directly — Zero @State Churn!)
+        // 3. Bottom Subtle 180° Compass Horizon Arc
         let arcW: CGFloat = 300
         let arcH: CGFloat = 22
         let ox = (canvasSize.width - arcW) * 0.5
@@ -1367,7 +1311,6 @@ struct ConstellationStarfieldView: View {
                 Gradient(colors: [
                     Color(red: 1.0, green: 0.95, blue: 0.78).opacity(0.65),
                     Color(red: 1.0, green: 0.72, blue: 0.28).opacity(0.26),
-                    Color(red: 0.95, green: 0.42, blue: 0.12).opacity(0.06),
                     Color.clear
                 ]),
                 center: center,
@@ -1375,70 +1318,10 @@ struct ConstellationStarfieldView: View {
                 endRadius: coronaR
             )
         )
-
         ctx.fill(
             Path(ellipseIn: CGRect(x: center.x - coreR, y: center.y - coreR, width: coreR * 2, height: coreR * 2)),
-            with: .radialGradient(
-                Gradient(colors: [Color.white, Color(red: 1.0, green: 0.94, blue: 0.72), Color(red: 1.0, green: 0.76, blue: 0.34)]),
-                center: center,
-                startRadius: 0,
-                endRadius: coreR
-            )
+            with: .color(Color(red: 1.0, green: 0.94, blue: 0.72))
         )
-    }
-
-    private func drawFourPointGlint(in context: inout GraphicsContext, center: CGPoint, armLength: CGFloat, opacity: Double) {
-        var cross = Path()
-        cross.move(to: CGPoint(x: center.x - armLength, y: center.y))
-        cross.addLine(to: CGPoint(x: center.x + armLength, y: center.y))
-        cross.move(to: CGPoint(x: center.x, y: center.y - armLength))
-        cross.addLine(to: CGPoint(x: center.x, y: center.y + armLength))
-        context.stroke(cross, with: .color(Color.white.opacity(opacity)), lineWidth: 1.0)
-    }
-
-    // MARK: - Temporary MTKView & Retro Pixel Preview Pill (For Testing This Build)
-
-    private var tempRendererToggleBar: some View {
-        HStack(spacing: 4) {
-            Button {
-                useMetalPreview.toggle()
-            } label: {
-                Text(useMetalPreview ? "MTK ON" : "CANVAS")
-                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                    .foregroundColor(useMetalPreview ? .black : .white.opacity(0.75))
-                    .padding(.horizontal, 8)
-                    .frame(height: 24)
-                    .background(useMetalPreview ? theme.allAccent : Color(red: 0.12, green: 0.13, blue: 0.16))
-                    .cornerRadius(5)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5)
-                            .stroke(useMetalPreview ? theme.allAccent : Color.white.opacity(0.18), lineWidth: 1)
-                    )
-            }
-            .buttonStyle(.plain)
-
-            if useMetalPreview {
-                Button {
-                    previewRetroPixel.toggle()
-                } label: {
-                    Text("PIXEL")
-                        .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                        .foregroundColor(previewRetroPixel ? .black : .white.opacity(0.75))
-                        .padding(.horizontal, 7)
-                        .frame(height: 24)
-                        .background(previewRetroPixel ? theme.layerAccent : Color(red: 0.12, green: 0.13, blue: 0.16))
-                        .cornerRadius(5)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(previewRetroPixel ? theme.layerAccent : Color.white.opacity(0.18), lineWidth: 1)
-                        )
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(3)
-        .background(Color.black.opacity(0.55))
-        .cornerRadius(7)
     }
 
     private var galaxyPickerBar: some View {
@@ -1584,7 +1467,7 @@ struct ConstellationStarfieldView: View {
         let placeAbove = anchor.y > canvasSize.height * 0.66
 
         let targetX = placeLeft ? max(cardW * 0.5 + 54, anchor.x - cardW * 0.5 - 30) : min(canvasSize.width - cardW * 0.5 - 12, anchor.x + cardW * 0.5 + 46)
-        let targetY = placeAbove ? max(cardH * 0.5 + 48, anchor.y - cardH * 0.5 - 24) : min(canvasSize.height - cardH * 0.5 - 32, anchor.y + cardH * 0.5 + 32)
+        let targetY = placeAbove ? max(cardH * 0.5 + 56, anchor.y - cardH * 0.5 - 24) : min(canvasSize.height - cardH * 0.5 - 32, anchor.y + cardH * 0.5 + 32)
 
         return HStack(spacing: 8) {
             MiniWaveformSpark(bins: sample.waveformBins, color: sample.galaxy.midColor)

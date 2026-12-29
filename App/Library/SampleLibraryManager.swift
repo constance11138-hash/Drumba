@@ -1,7 +1,179 @@
 import Foundation
 import SwiftUI
+import MetricKit
 
-// MARK: - iPadOS Linked-Folder Sample Library Manager + Atomic Rolling Safe State + Manual Galaxy Moves
+// MARK: - Reusable 3-Deep Atomic Rolling Backup Store (Library + Kit Sessions)
+
+enum AtomicRollingStore {
+    static func backupURL(for primaryURL: URL, slot: Int) -> URL {
+        let dir = primaryURL.deletingLastPathComponent()
+        let stem = primaryURL.deletingPathExtension().lastPathComponent
+        let ext = primaryURL.pathExtension
+        let name = ext.isEmpty ? "\(stem)_backup_\(slot)" : "\(stem)_backup_\(slot).\(ext)"
+        return dir.appendingPathComponent(name)
+    }
+
+    static func writeAtomicRolling(data: Data, to primaryURL: URL, depth: Int = 3) throws {
+        let fm = FileManager.default
+        let dir = primaryURL.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // Rotate existing backups from oldest down to slot 1
+        if depth >= 1 {
+            for slot in stride(from: depth, through: 2, by: -1) {
+                let newer = backupURL(for: primaryURL, slot: slot - 1)
+                let older = backupURL(for: primaryURL, slot: slot)
+                if fm.fileExists(atPath: newer.path) {
+                    try? fm.removeItem(at: older)
+                    try? fm.moveItem(at: newer, to: older)
+                }
+            }
+            if fm.fileExists(atPath: primaryURL.path) {
+                let slot1 = backupURL(for: primaryURL, slot: 1)
+                try? fm.removeItem(at: slot1)
+                try? fm.copyItem(at: primaryURL, to: slot1)
+            }
+        }
+
+        // Write to unique temp file first, then swap atomically
+        let tempURL = dir.appendingPathComponent(".\(primaryURL.lastPathComponent).\(UUID().uuidString).tmp")
+        do {
+            try data.write(to: tempURL, options: .atomic)
+            if fm.fileExists(atPath: primaryURL.path) {
+                _ = try fm.replaceItemAt(primaryURL, withItemAt: tempURL)
+            } else {
+                try fm.moveItem(at: tempURL, to: primaryURL)
+            }
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
+    }
+
+    static func readWithFallback<T: Decodable>(
+        _ type: T.Type,
+        from primaryURL: URL,
+        depth: Int = 3
+    ) -> (value: T, recoveredFromBackupSlot: Int?)? {
+        var candidates: [(URL, Int?)] = [(primaryURL, nil)]
+        for slot in 1...max(1, depth) {
+            candidates.append((backupURL(for: primaryURL, slot: slot), slot))
+        }
+        let decoder = JSONDecoder()
+        for (url, slot) in candidates {
+            guard let data = try? Data(contentsOf: url),
+                  let decoded = try? decoder.decode(type, from: data) else {
+                continue
+            }
+            return (decoded, slot)
+        }
+        return nil
+    }
+
+    static func existingBackupCount(for primaryURL: URL, depth: Int = 3) -> Int {
+        let fm = FileManager.default
+        return (1...max(1, depth)).filter { fm.fileExists(atPath: backupURL(for: primaryURL, slot: $0).path) }.count
+    }
+}
+
+// MARK: - Local MetricKit + Crash Sentinel Diagnostic Logger (Zero Telemetry, Offline)
+
+final class DrumbaCrashReporter: NSObject, MXMetricManagerSubscriber, @unchecked Sendable {
+    static let shared = DrumbaCrashReporter()
+
+    private var isStarted = false
+    private let lock = NSLock()
+
+    var crashLogsDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("Drumba/CrashLogs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func start() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isStarted else { return }
+        isStarted = true
+        MXMetricManager.shared.add(self)
+    }
+
+    func recordSentinelEvent(category: String, details: String) {
+        let now = Date()
+        let formatter = ISO8601DateFormatter()
+        let stamp = formatter.string(from: now)
+        let safeStamp = stamp.replacingOccurrences(of: ":", with: "-")
+        let report = """
+        DRUMBA CRASH SENTINEL REPORT
+        Timestamp: \(stamp)
+        Category: \(category)
+        Thermal State: \(thermalLabel(ProcessInfo.processInfo.thermalState))
+        Physical Memory: \(String(format: "%.1f GB", Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0))
+        Details: \(details)
+        """
+        let url = crashLogsDirectory.appendingPathComponent("sentinel_\(safeStamp).txt")
+        try? report.write(to: url, atomically: true, encoding: .utf8)
+        pruneOldLogs(maxCount: 20)
+    }
+
+    @objc func didReceive(_ payloads: [MXDiagnosticPayload]) {
+        let formatter = ISO8601DateFormatter()
+        for (idx, payload) in payloads.enumerated() {
+            let stamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
+            let url = crashLogsDirectory.appendingPathComponent("os_crash_\(stamp)_\(idx).json")
+            let data = payload.jsonRepresentation()
+            try? data.write(to: url, options: .atomic)
+        }
+        pruneOldLogs(maxCount: 20)
+    }
+
+    func listCrashLogs() -> [URL] {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: crashLogsDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+
+        return urls.sorted { a, b in
+            let dA = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let dB = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return dA > dB
+        }
+    }
+
+    func readLog(at url: URL) -> String {
+        (try? String(contentsOf: url, encoding: .utf8)) ?? "Unable to read log file."
+    }
+
+    func clearLogs() {
+        let fm = FileManager.default
+        for url in listCrashLogs() {
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    private func pruneOldLogs(maxCount: Int) {
+        let logs = listCrashLogs()
+        guard logs.count > maxCount else { return }
+        for old in logs.dropFirst(maxCount) {
+            try? FileManager.default.removeItem(at: old)
+        }
+    }
+
+    private func thermalLabel(_ state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal:  return "Nominal"
+        case .fair:     return "Fair"
+        case .serious:  return "Serious"
+        case .critical: return "Critical"
+        @unknown default: return "Unknown"
+        }
+    }
+}
+
+// MARK: - iPadOS Linked-Folder Sample Library Manager + Atomic Rolling Safe State + Custom Tags
 
 @MainActor
 final class SampleLibraryManager: ObservableObject {
@@ -15,6 +187,8 @@ final class SampleLibraryManager: ObservableObject {
     @Published private(set) var scanProgress: Double = 0.0
     @Published private(set) var scanStatusText: String = ""
     @Published var lastLibraryError: String? = nil
+    @Published private(set) var lastSavedAt: Date? = nil
+    @Published private(set) var rollingBackupCount: Int = 0
 
     private let analyzer = OneShotAnalyzer()
     private var scanTask: Task<Void, Never>? = nil
@@ -22,6 +196,7 @@ final class SampleLibraryManager: ObservableObject {
     private var activeScopedFolders: [UUID: URL] = [:]
 
     init() {
+        DrumbaCrashReporter.shared.start()
         checkCrashSentinelAndLoad()
     }
 
@@ -32,12 +207,8 @@ final class SampleLibraryManager: ObservableObject {
         return dir
     }
 
-    private var indexFileURL: URL {
+    var indexFileURL: URL {
         libraryDirectoryURL.appendingPathComponent("library_index.json")
-    }
-
-    private func backupFileURL(index: Int) -> URL {
-        libraryDirectoryURL.appendingPathComponent("library_index_backup_\(index).json")
     }
 
     // MARK: - Crash Sentinel & 3-Deep Rolling Save State
@@ -46,27 +217,31 @@ final class SampleLibraryManager: ObservableObject {
         let defaults = UserDefaults.standard
         if defaults.bool(forKey: "drumba.crash_sentinel.scanning_active") {
             defaults.set(false, forKey: "drumba.crash_sentinel.scanning_active")
-            lastLibraryError = "Failsafe triggered: Recovered from an interrupted scan."
+            lastLibraryError = "Failsafe: Recovered from an interrupted folder scan."
+            DrumbaCrashReporter.shared.recordSentinelEvent(
+                category: "Folder Scan Interrupted",
+                details: "Drumba detected an unclean exit during background folder analysis and restored the last intact library snapshot."
+            )
         }
 
-        let urls = [indexFileURL, backupFileURL(index: 1), backupFileURL(index: 2), backupFileURL(index: 3)]
-        var loadedData: Data? = nil
-        for url in urls {
-            if let data = try? Data(contentsOf: url) {
-                loadedData = data
-                break
-            }
-        }
+        rollingBackupCount = AtomicRollingStore.existingBackupCount(for: indexFileURL, depth: 3)
 
-        guard let data = loadedData,
-              let decoded = try? JSONDecoder().decode(SampleLibraryIndex.self, from: data) else {
+        guard let loaded = AtomicRollingStore.readWithFallback(SampleLibraryIndex.self, from: indexFileURL, depth: 3) else {
             return
         }
 
+        if let slot = loaded.recoveredFromBackupSlot {
+            lastLibraryError = "Recovered library from rolling backup #\(slot)."
+            DrumbaCrashReporter.shared.recordSentinelEvent(
+                category: "Library Index Recovery",
+                details: "Primary library_index.json could not be decoded. Automatically restored from rolling backup #\(slot)."
+            )
+        }
+
+        let decoded = loaded.value
         linkedFolders = decoded.folders
         customTagCatalog = decoded.customTagCatalog
         useFilenameHints = decoded.useFilenameHints
-        // Preserve existing items (user tags + manual galaxy moves) even when schema migration triggers a re-analysis
         samples = decoded.samples
         libraryRevision &+= 1
 
@@ -75,7 +250,7 @@ final class SampleLibraryManager: ObservableObject {
         }
     }
 
-    private func saveIndexAtomic() {
+    func saveIndexAtomic() {
         let snapshot = SampleLibraryIndex(
             schemaVersion: SampleLibraryIndex.currentSchemaVersion,
             folders: linkedFolders,
@@ -84,33 +259,21 @@ final class SampleLibraryManager: ObservableObject {
             useFilenameHints: useFilenameHints
         )
         let mainURL = indexFileURL
-        let b1 = backupFileURL(index: 1)
-        let b2 = backupFileURL(index: 2)
-        let b3 = backupFileURL(index: 3)
 
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .utility) { [weak self] in
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
-
-            if FileManager.default.fileExists(atPath: b2.path) {
-                try? FileManager.default.removeItem(at: b3)
-                try? FileManager.default.moveItem(at: b2, to: b3)
-            }
-            if FileManager.default.fileExists(atPath: b1.path) {
-                try? FileManager.default.moveItem(at: b1, to: b2)
-            }
-            if FileManager.default.fileExists(atPath: mainURL.path) {
-                try? FileManager.default.copyItem(at: mainURL, to: b1)
-            }
-
-            let tempURL = mainURL.deletingLastPathComponent().appendingPathComponent("temp_index.json")
             do {
-                try data.write(to: tempURL, options: .atomic)
-                if FileManager.default.fileExists(atPath: mainURL.path) {
-                    try FileManager.default.removeItem(at: mainURL)
+                try AtomicRollingStore.writeAtomicRolling(data: data, to: mainURL, depth: 3)
+                let count = AtomicRollingStore.existingBackupCount(for: mainURL, depth: 3)
+                await MainActor.run {
+                    self?.lastSavedAt = Date()
+                    self?.rollingBackupCount = count
                 }
-                try FileManager.default.moveItem(at: tempURL, to: mainURL)
             } catch {
-                try? FileManager.default.removeItem(at: tempURL)
+                DrumbaCrashReporter.shared.recordSentinelEvent(
+                    category: "Library Save Error",
+                    details: error.localizedDescription
+                )
             }
         }
     }
@@ -132,7 +295,6 @@ final class SampleLibraryManager: ObservableObject {
         samples[idx].galaxy = targetGalaxy
         samples[idx].manualGalaxyOverride = targetGalaxy
 
-        // Keep TYPE / ROLE tag aligned with the chosen galaxy
         var updatedTags = samples[idx].autoTags.filter { $0.category != .type }
         updatedTags.insert(targetGalaxy.defaultRoleTag, at: 0)
         samples[idx].autoTags = updatedTags
@@ -364,6 +526,8 @@ final class SampleLibraryManager: ObservableObject {
         }
     }
 
+    // MARK: - Filtering
+
     func filteredSamples(
         selectedAutoTags: Set<AcousticTag>,
         selectedUserTags: Set<String>,
@@ -390,14 +554,51 @@ final class SampleLibraryManager: ObservableObject {
         }
     }
 
-    func createCustomTag(_ rawName: String) {
+    // MARK: - Custom User Tag Manager (Create, Rename, Delete, Per-Sample & Bulk Folder Tagging)
+
+    @discardableResult
+    func createCustomTag(_ rawName: String) -> String? {
         let clean = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        if !customTagCatalog.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
-            customTagCatalog.append(clean)
-            customTagCatalog.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-            saveIndexAtomic()
+        guard !clean.isEmpty else { return nil }
+        if let existing = customTagCatalog.first(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            return existing
         }
+        customTagCatalog.append(clean)
+        customTagCatalog.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        saveIndexAtomic()
+        return clean
+    }
+
+    func renameCustomTag(_ oldName: String, to rawNewName: String) {
+        let clean = rawNewName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != oldName else { return }
+        let targetName = customTagCatalog.first(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) ?? clean
+
+        customTagCatalog.removeAll { $0 == oldName }
+        if !customTagCatalog.contains(targetName) {
+            customTagCatalog.append(targetName)
+            customTagCatalog.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        }
+
+        for i in samples.indices {
+            if samples[i].userTags.contains(oldName) {
+                samples[i].userTags.removeAll { $0 == oldName }
+                if !samples[i].userTags.contains(targetName) {
+                    samples[i].userTags.append(targetName)
+                }
+            }
+        }
+        for i in linkedFolders.indices {
+            if linkedFolders[i].defaultUserTags.contains(oldName) {
+                linkedFolders[i].defaultUserTags.removeAll { $0 == oldName }
+                if !linkedFolders[i].defaultUserTags.contains(targetName) {
+                    linkedFolders[i].defaultUserTags.append(targetName)
+                }
+            }
+        }
+        libraryRevision &+= 1
+        scanStatusText = "Renamed tag to \"\(targetName)\""
+        saveIndexAtomic()
     }
 
     func deleteCustomTag(_ tag: String) {
@@ -405,6 +606,7 @@ final class SampleLibraryManager: ObservableObject {
         for i in samples.indices { samples[i].userTags.removeAll { $0 == tag } }
         for i in linkedFolders.indices { linkedFolders[i].defaultUserTags.removeAll { $0 == tag } }
         libraryRevision &+= 1
+        scanStatusText = "Deleted tag \"\(tag)\""
         saveIndexAtomic()
     }
 
@@ -413,29 +615,63 @@ final class SampleLibraryManager: ObservableObject {
         if let existing = samples[idx].userTags.firstIndex(of: tag) {
             samples[idx].userTags.remove(at: existing)
         } else {
-            samples[idx].userTags.append(tag)
-            createCustomTag(tag)
+            let resolved = createCustomTag(tag) ?? tag
+            if !samples[idx].userTags.contains(resolved) {
+                samples[idx].userTags.append(resolved)
+            }
         }
         libraryRevision &+= 1
         saveIndexAtomic()
     }
 
-    func applyUserTag(_ tag: String, toFolderID folderID: UUID) {
-        let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        createCustomTag(clean)
+    func sampleCount(forUserTag tag: String) -> Int {
+        samples.reduce(into: 0) { count, item in
+            if item.userTags.contains(tag) { count += 1 }
+        }
+    }
 
-        if let fIdx = linkedFolders.firstIndex(where: { $0.id == folderID }),
+    func applyUserTag(_ rawTag: String, toFolderID folderID: UUID, subpath: String = "") {
+        guard let clean = createCustomTag(rawTag) else { return }
+
+        if subpath.isEmpty,
+           let fIdx = linkedFolders.firstIndex(where: { $0.id == folderID }),
            !linkedFolders[fIdx].defaultUserTags.contains(clean) {
             linkedFolders[fIdx].defaultUserTags.append(clean)
         }
 
+        var updatedCount = 0
         for i in samples.indices where samples[i].folderID == folderID {
-            if !samples[i].userTags.contains(clean) {
+            let matchesPath = subpath.isEmpty
+                || samples[i].subfolderPath == subpath
+                || samples[i].subfolderPath.hasPrefix(subpath + "/")
+            if matchesPath && !samples[i].userTags.contains(clean) {
                 samples[i].userTags.append(clean)
+                updatedCount += 1
             }
         }
         libraryRevision &+= 1
+        scanStatusText = "Tagged \(updatedCount) files with \"\(clean)\""
+        saveIndexAtomic()
+    }
+
+    func removeUserTag(_ tag: String, fromFolderID folderID: UUID, subpath: String = "") {
+        if subpath.isEmpty,
+           let fIdx = linkedFolders.firstIndex(where: { $0.id == folderID }) {
+            linkedFolders[fIdx].defaultUserTags.removeAll { $0 == tag }
+        }
+
+        var removedCount = 0
+        for i in samples.indices where samples[i].folderID == folderID {
+            let matchesPath = subpath.isEmpty
+                || samples[i].subfolderPath == subpath
+                || samples[i].subfolderPath.hasPrefix(subpath + "/")
+            if matchesPath && samples[i].userTags.contains(tag) {
+                samples[i].userTags.removeAll { $0 == tag }
+                removedCount += 1
+            }
+        }
+        libraryRevision &+= 1
+        scanStatusText = "Removed \"\(tag)\" from \(removedCount) files"
         saveIndexAtomic()
     }
 }

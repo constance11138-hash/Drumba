@@ -20,6 +20,7 @@ struct BrowserFolderListView: View {
 
     let onSelectSample: (SampleItem) -> Void
     let onMoveSample: (SampleItem, SampleGalaxy) -> Void
+    let onRequestQuickTag: (SampleItem) -> Void
     let onRequestLinkFolder: () -> Void
 
     @State private var isScrubbing: Bool = false
@@ -186,6 +187,8 @@ struct BrowserFolderListView: View {
                                 currentSubpath = ""
                             }
                             .contextMenu {
+                                folderTagContextMenu(folderID: folder.id, subpath: "")
+                                Divider()
                                 Button { library.rescanFolder(id: folder.id, forceReanalyze: true) } label: { Label("Rescan Folder", systemImage: "arrow.clockwise") }
                                 Button(role: .destructive) {
                                     if selectedFolderID == folder.id {
@@ -208,6 +211,11 @@ struct BrowserFolderListView: View {
                             folderNavRow(title: node.name, count: node.fileCount, icon: "folder.fill", tint: theme.allAccent) {
                                 currentSubpath = node.fullSubpath
                             }
+                            .contextMenu {
+                                if let fID = selectedFolderID {
+                                    folderTagContextMenu(folderID: fID, subpath: node.fullSubpath)
+                                }
+                            }
                         }
                     }
                 }
@@ -215,6 +223,32 @@ struct BrowserFolderListView: View {
             }
         }
         .background(Color(red: 0.07, green: 0.075, blue: 0.09))
+    }
+
+    @ViewBuilder
+    private func folderTagContextMenu(folderID: UUID, subpath: String) -> some View {
+        if library.customTagCatalog.isEmpty {
+            Text("Create tags in TAGS to bulk-tag folders")
+        } else {
+            Menu("Bulk Apply Tag") {
+                ForEach(library.customTagCatalog, id: \.self) { tag in
+                    Button {
+                        library.applyUserTag(tag, toFolderID: folderID, subpath: subpath)
+                    } label: {
+                        Label(tag, systemImage: "tag.fill")
+                    }
+                }
+            }
+            Menu("Remove Tag from Folder") {
+                ForEach(library.customTagCatalog, id: \.self) { tag in
+                    Button(role: .destructive) {
+                        library.removeUserTag(tag, fromFolderID: folderID, subpath: subpath)
+                    } label: {
+                        Label(tag, systemImage: "tag.slash")
+                    }
+                }
+            }
+        }
     }
 
     private func folderNavRow(title: String, count: Int, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
@@ -283,8 +317,23 @@ struct BrowserFolderListView: View {
                 Spacer(minLength: 8)
 
                 HStack(spacing: 4) {
-                    ForEach(item.allTagLabels.prefix(2), id: \.self) { tag in
-                        Text(tag).font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundColor(item.galaxy.midColor).padding(.horizontal, 6).padding(.vertical, 2).background(item.galaxy.midColor.opacity(0.14)).cornerRadius(4)
+                    ForEach(item.userTags.prefix(2), id: \.self) { uTag in
+                        Text(uTag)
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(theme.layerAccent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(theme.layerAccent.opacity(0.16))
+                            .cornerRadius(4)
+                    }
+                    ForEach(item.autoTags.prefix(item.userTags.isEmpty ? 2 : 1), id: \.self) { tag in
+                        Text(tag.rawValue)
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(item.galaxy.midColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(item.galaxy.midColor.opacity(0.14))
+                            .cornerRadius(4)
                     }
                 }
 
@@ -296,6 +345,28 @@ struct BrowserFolderListView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            Button {
+                onRequestQuickTag(item)
+            } label: {
+                Label("Edit Custom Tags...", systemImage: "tag.fill")
+            }
+
+            if !library.customTagCatalog.isEmpty {
+                Menu("Quick Toggle Tag") {
+                    ForEach(library.customTagCatalog, id: \.self) { tag in
+                        Button {
+                            library.toggleUserTag(tag, onSampleID: item.id)
+                        } label: {
+                            if item.userTags.contains(tag) {
+                                Label(tag, systemImage: "checkmark")
+                            } else {
+                                Text(tag)
+                            }
+                        }
+                    }
+                }
+            }
+
             Menu("Move to Galaxy") {
                 ForEach(SampleGalaxy.allCases) { target in
                     Button {

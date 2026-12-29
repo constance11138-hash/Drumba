@@ -40,11 +40,20 @@ private enum BrowserCanvasMode {
     case folderList
 }
 
-private enum BrowserSheet: String, Identifiable {
+private enum BrowserSheet: Identifiable {
     case folderPicker
-    case tagFilters
+    case tagManager
+    case quickTagSample(UUID)
+    case diagnostics
 
-    var id: String { rawValue }
+    var id: String {
+        switch self {
+        case .folderPicker:             return "folderPicker"
+        case .tagManager:               return "tagManager"
+        case .quickTagSample(let uid):  return "quickTag-\(uid.uuidString)"
+        case .diagnostics:              return "diagnostics"
+        }
+    }
 }
 
 struct ConstellationBrowserView: View {
@@ -64,18 +73,17 @@ struct ConstellationBrowserView: View {
     @State private var searchText: String = ""
 
     @AppStorage("drumba.constellation.gyroParallax") private var gyroParallaxEnabled: Bool = true
-    @AppStorage("drumba.constellation.graphicsTier") private var graphicsTierRaw: String = HardwareGraphicsTier.auto.rawValue
-
-    // Temporary MTKView & Retro Pixel preview switches (removable in next update)
-    @State private var useMetalPreview: Bool = false
-    @State private var previewRetroPixel: Bool = false
+    @AppStorage("drumba.constellation.viewStyle") private var viewStyleRaw: String = ConstellationViewStyle.pixel.rawValue
 
     @State private var sunPulseTrigger = UUID()
     @State private var selectedSample: SampleItem? = nil
     @State private var activeSheet: BrowserSheet? = nil
 
-    private var graphicsTier: HardwareGraphicsTier {
-        HardwareGraphicsTier(rawValue: graphicsTierRaw) ?? .auto
+    private var viewStyleBinding: Binding<ConstellationViewStyle> {
+        Binding(
+            get: { ConstellationViewStyle(rawValue: viewStyleRaw) ?? .pixel },
+            set: { viewStyleRaw = $0.rawValue }
+        )
     }
 
     private var theme: DrumbaThemePalette { DrumbaTheme.current }
@@ -116,11 +124,9 @@ struct ConstellationBrowserView: View {
                                     libraryRevision: library.libraryRevision,
                                     selectedSample: selectedSample,
                                     focusedGalaxy: $focusedGalaxy,
+                                    viewStyle: viewStyleBinding,
                                     gyroEnabled: gyroParallaxEnabled,
                                     sunPulseTrigger: sunPulseTrigger,
-                                    selectedTier: graphicsTier,
-                                    useMetalPreview: $useMetalPreview,
-                                    previewRetroPixel: $previewRetroPixel,
                                     hasLinkedFolders: !library.linkedFolders.isEmpty,
                                     isScanning: library.isScanning,
                                     scanProgress: library.scanProgress,
@@ -140,6 +146,7 @@ struct ConstellationBrowserView: View {
                                     searchText: $searchText,
                                     onSelectSample: { item in selectAndAudition(item, forcePlay: false) },
                                     onMoveSample: { item, target in moveSample(item, to: target) },
+                                    onRequestQuickTag: { item in activeSheet = .quickTagSample(item.id) },
                                     onRequestLinkFolder: { activeSheet = .folderPicker }
                                 )
                             }
@@ -178,8 +185,17 @@ struct ConstellationBrowserView: View {
             switch sheet {
             case .folderPicker:
                 FolderDocumentPicker(onPick: { library.linkFolder(at: $0) }, onDismiss: { activeSheet = nil }).ignoresSafeArea()
-            case .tagFilters:
-                QuickTagFilterSheet(library: library, selectedAutoTags: $selectedAutoTags, selectedUserTags: $selectedUserTags, traditionalWild: traditionalWildMode)
+            case .tagManager:
+                TagFilterAndManagerSheet(
+                    library: library,
+                    selectedAutoTags: $selectedAutoTags,
+                    selectedUserTags: $selectedUserTags,
+                    traditionalWild: traditionalWildMode
+                )
+            case .quickTagSample(let sampleID):
+                SampleQuickTagSheet(library: library, sampleID: sampleID)
+            case .diagnostics:
+                CrashDiagnosticsSheet(library: library)
             }
         }
     }
@@ -230,7 +246,7 @@ struct ConstellationBrowserView: View {
                 .buttonStyle(.plain)
             }
 
-            Button { activeSheet = .tagFilters } label: {
+            Button { activeSheet = .tagManager } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "tag.fill").font(.system(size: 10))
                     Text(activeTagCount > 0 ? "TAGS (\(activeTagCount))" : "TAGS").font(.system(size: 10.5, weight: .bold))
@@ -291,13 +307,7 @@ struct ConstellationBrowserView: View {
                 .buttonStyle(.plain)
 
                 Menu {
-                    Section("Graphics Performance") {
-                        Picker("Hardware Tier", selection: $graphicsTierRaw) {
-                            ForEach(HardwareGraphicsTier.allCases) { tier in
-                                Text(tier.rawValue).tag(tier.rawValue)
-                            }
-                        }
-
+                    Section("Constellation") {
                         Button { gyroParallaxEnabled.toggle() } label: {
                             if gyroParallaxEnabled { Label("Gyro Tilt Parallax", systemImage: "checkmark") }
                             else { Text("Gyro Tilt Parallax") }
@@ -306,6 +316,14 @@ struct ConstellationBrowserView: View {
                         Button { library.setUseFilenameHints(!library.useFilenameHints) } label: {
                             if library.useFilenameHints { Label("Use Filename Hints", systemImage: "checkmark") }
                             else { Text("Use Filename Hints") }
+                        }
+                    }
+
+                    Section("Safety & Diagnostics") {
+                        Button {
+                            activeSheet = .diagnostics
+                        } label: {
+                            Label("Diagnostics & Crash Logs", systemImage: "shield.lefthalf.filled")
                         }
                     }
 
@@ -417,18 +435,40 @@ struct ConstellationBrowserView: View {
         let lpfNorm = logNorm(freq: s.lpfFreqHz, minHz: 40.0, maxHz: 20_000.0)
 
         return VStack(spacing: 7) {
-            HStack(spacing: 6) {
-                Text("PREVIEW & LOAD").font(.system(size: 11.5, weight: .heavy)).foregroundColor(.white)
+            HStack(spacing: 5) {
+                Text("PREVIEW & LOAD").font(.system(size: 11, weight: .heavy)).foregroundColor(.white).lineLimit(1)
                 if let sample = selectedSample {
                     Text(sample.displayTitle)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .foregroundColor(amber.opacity(0.9))
                         .lineLimit(1)
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
 
-                // Inline 2-Tap "Move to Galaxy" Picker (Persistent Across Rescans)
+                // Quick "+ TAG" Button for Active Sample (Drop 3)
                 if let sample = selectedSample {
+                    Button {
+                        activeSheet = .quickTagSample(sample.id)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "tag.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text(sample.userTags.isEmpty ? "+TAG" : "TAG(\(sample.userTags.count))")
+                                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                        }
+                        .foregroundColor(sample.userTags.isEmpty ? .white.opacity(0.8) : .black)
+                        .padding(.horizontal, 7)
+                        .frame(height: 24)
+                        .background(sample.userTags.isEmpty ? panelDark : amber)
+                        .cornerRadius(5)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(sample.userTags.isEmpty ? borderDark : amber, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    // Inline 2-Tap "Move to Galaxy" Picker
                     Menu {
                         Section("Move \"\(sample.displayTitle)\" to Galaxy") {
                             ForEach(SampleGalaxy.allCases) { target in
@@ -444,16 +484,16 @@ struct ConstellationBrowserView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
                             Image(systemName: "arrow.left.arrow.right")
-                                .font(.system(size: 8.5, weight: .bold))
+                                .font(.system(size: 8, weight: .bold))
                             Text(sample.galaxy.shortPickerLabel)
-                                .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
                             Image(systemName: "chevron.down")
-                                .font(.system(size: 7.5, weight: .bold))
+                                .font(.system(size: 7, weight: .bold))
                         }
                         .foregroundColor(sample.galaxy.midColor)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 7)
                         .frame(height: 24)
                         .background(sample.galaxy.midColor.opacity(0.14))
                         .cornerRadius(5)
@@ -465,7 +505,7 @@ struct ConstellationBrowserView: View {
                 }
 
                 Button { previewBus.resetFlat() } label: {
-                    Text("FLAT").font(.system(size: 9.5, weight: .bold, design: .monospaced)).foregroundColor(s.hasAnyActiveSetting ? amber : .gray).padding(.horizontal, 10).frame(height: 24).background(s.hasAnyActiveSetting ? amber.opacity(0.16) : panelDark).cornerRadius(5).overlay(RoundedRectangle(cornerRadius: 5).stroke(s.hasAnyActiveSetting ? amber.opacity(0.75) : borderDark, lineWidth: 1))
+                    Text("FLAT").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(s.hasAnyActiveSetting ? amber : .gray).padding(.horizontal, 8).frame(height: 24).background(s.hasAnyActiveSetting ? amber.opacity(0.16) : panelDark).cornerRadius(5).overlay(RoundedRectangle(cornerRadius: 5).stroke(s.hasAnyActiveSetting ? amber.opacity(0.75) : borderDark, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
             }
@@ -572,67 +612,483 @@ struct ConstellationBrowserView: View {
     }
 }
 
-private struct QuickTagFilterSheet: View {
+// MARK: - Drop 3: Quick Per-Sample Tagging Sheet
+
+private struct SampleQuickTagSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var library: SampleLibraryManager
+    let sampleID: UUID
+
+    @State private var newTagText: String = ""
+
+    private var theme: DrumbaThemePalette { DrumbaTheme.current }
+    private var sample: SampleItem? { library.samples.first(where: { $0.id == sampleID }) }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if let sample {
+                    VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(sample.fileName)
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                            Text("\(sample.galaxy.rawValue) · \(sample.formattedInfo)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(sample.galaxy.midColor)
+                        }
+
+                        // Create & Immediately Attach New Custom Tag
+                        HStack(spacing: 8) {
+                            TextField("New tag (e.g. Boom Bap, Fave, Dusty)...", text: $newTagText)
+                                .font(.system(size: 13))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .frame(height: 38)
+                                .background(Color.black.opacity(0.45))
+                                .cornerRadius(8)
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.panelBorder, lineWidth: 1))
+                                .onSubmit { addAndAttachTag() }
+
+                            Button("Add") { addAndAttachTag() }
+                                .font(.system(size: 12.5, weight: .heavy))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 16)
+                                .frame(height: 38)
+                                .background(newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.gray.opacity(0.4) : theme.layerAccent)
+                                .cornerRadius(8)
+                                .disabled(newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+
+                        // Toggle Existing Custom Tags
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("MY TAGS")
+                                .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                                .foregroundColor(theme.layerAccent)
+
+                            if library.customTagCatalog.isEmpty {
+                                Text("No custom tags yet. Type one above to create and attach it.")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.gray)
+                            } else {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 8) {
+                                    ForEach(library.customTagCatalog, id: \.self) { tag in
+                                        let isOn = sample.userTags.contains(tag)
+                                        Button {
+                                            library.toggleUserTag(tag, onSampleID: sample.id)
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: isOn ? "checkmark.circle.fill" : "plus.circle")
+                                                    .font(.system(size: 11))
+                                                Text(tag)
+                                                    .font(.system(size: 12, weight: .bold))
+                                                    .lineLimit(1)
+                                            }
+                                            .foregroundColor(isOn ? .black : .white.opacity(0.88))
+                                            .frame(maxWidth: .infinity, minHeight: 34)
+                                            .padding(.horizontal, 8)
+                                            .background(isOn ? theme.layerAccent : theme.cardFill)
+                                            .cornerRadius(17)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 17)
+                                                    .stroke(theme.layerAccent.opacity(isOn ? 1.0 : 0.45), lineWidth: 1)
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Auto-Detected Acoustic Reference Tags
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("AUTO-DETECTED ACOUSTIC TAGS")
+                                .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                                .foregroundColor(.gray)
+
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], spacing: 6) {
+                                ForEach(sample.autoTags, id: \.self) { tag in
+                                    Text(tag.rawValue)
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.7))
+                                        .frame(maxWidth: .infinity, minHeight: 28)
+                                        .background(Color.white.opacity(0.06))
+                                        .cornerRadius(6)
+                                }
+                            }
+                        }
+                    }
+                    .padding(18)
+                }
+            }
+            .background(Color(red: 0.07, green: 0.075, blue: 0.09))
+            .navigationTitle("Tag Sample")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.fontWeight(.bold)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func addAndAttachTag() {
+        guard let created = library.createCustomTag(newTagText) else { return }
+        if let s = sample, !s.userTags.contains(created) {
+            library.toggleUserTag(created, onSampleID: s.id)
+        }
+        newTagText = ""
+    }
+}
+
+// MARK: - Drop 3: Full Tag Filter & Custom Tag Manager Sheet (with Bulk Folder Tagging)
+
+private enum TagSheetTab: String, CaseIterable, Identifiable {
+    case filter = "Filter"
+    case manage = "Manage My Tags"
+    var id: String { rawValue }
+}
+
+private struct TagFilterAndManagerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var library: SampleLibraryManager
     @Binding var selectedAutoTags: Set<AcousticTag>
     @Binding var selectedUserTags: Set<String>
     let traditionalWild: TraditionalWildMode
 
+    @State private var activeTab: TagSheetTab = .filter
+    @State private var newTagInput: String = ""
+    @State private var selectedBulkFolderID: UUID? = nil
+    @State private var selectedBulkTag: String = ""
+    @State private var renamingTag: String? = nil
+    @State private var renameDraft: String = ""
+
     private var theme: DrumbaThemePalette { DrumbaTheme.current }
-    private var matchCount: Int { library.filteredSamples(selectedAutoTags: selectedAutoTags, selectedUserTags: selectedUserTags, traditionalWild: traditionalWild).count }
+    private var matchCount: Int {
+        library.filteredSamples(
+            selectedAutoTags: selectedAutoTags,
+            selectedUserTags: selectedUserTags,
+            traditionalWild: traditionalWild
+        ).count
+    }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    ForEach(AcousticTagCategory.allCases) { category in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(category.rawValue).font(.system(size: 11, weight: .heavy, design: .monospaced)).foregroundColor(categoryColor(category))
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
-                                ForEach(AcousticTag.tags(in: category)) { tag in
-                                    let isOn = selectedAutoTags.contains(tag)
-                                    Button {
-                                        if isOn { selectedAutoTags.remove(tag) }
-                                        else { selectedAutoTags.insert(tag) }
-                                    } label: {
-                                        Text(tag.rawValue).font(.system(size: 11.5, weight: .bold)).foregroundColor(isOn ? .black : .white.opacity(0.88)).frame(maxWidth: .infinity, minHeight: 32).background(isOn ? categoryColor(category) : theme.cardFill).cornerRadius(16).overlay(RoundedRectangle(cornerRadius: 16).stroke(categoryColor(category).opacity(isOn ? 1.0 : 0.45), lineWidth: 1))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
+            VStack(spacing: 0) {
+                Picker("Mode", selection: $activeTab) {
+                    ForEach(TagSheetTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+
+                if activeTab == .filter {
+                    filterTabContent
+                } else {
+                    manageTabContent
+                }
+            }
+            .background(Color(red: 0.07, green: 0.075, blue: 0.09))
+            .navigationTitle(activeTab == .filter ? "Tag Filters (\(matchCount) Matches)" : "Manage Custom Tags")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    if activeTab == .filter {
+                        Button("Clear All") {
+                            selectedAutoTags.removeAll()
+                            selectedUserTags.removeAll()
                         }
                     }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.fontWeight(.bold)
+                }
+            }
+            .alert("Rename Tag", isPresented: Binding(
+                get: { renamingTag != nil },
+                set: { if !$0 { renamingTag = nil } }
+            )) {
+                TextField("New tag name", text: $renameDraft)
+                Button("Cancel", role: .cancel) { renamingTag = nil }
+                Button("Rename") {
+                    if let old = renamingTag {
+                        let clean = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty {
+                            let wasSelected = selectedUserTags.remove(old) != nil
+                            library.renameCustomTag(old, to: clean)
+                            if wasSelected { selectedUserTags.insert(clean) }
+                        }
+                    }
+                    renamingTag = nil
+                }
+            }
+            .onAppear {
+                if selectedBulkFolderID == nil {
+                    selectedBulkFolderID = library.linkedFolders.first?.id
+                }
+                if selectedBulkTag.isEmpty {
+                    selectedBulkTag = library.customTagCatalog.first ?? ""
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
 
-                    if !library.customTagCatalog.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("MY TAGS").font(.system(size: 11, weight: .heavy, design: .monospaced)).foregroundColor(theme.layerAccent)
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), spacing: 8)], spacing: 8) {
-                                ForEach(library.customTagCatalog, id: \.self) { tag in
-                                    let isOn = selectedUserTags.contains(tag)
-                                    Button {
-                                        if isOn { selectedUserTags.remove(tag) }
-                                        else { selectedUserTags.insert(tag) }
-                                    } label: {
-                                        Text(tag).font(.system(size: 11.5, weight: .bold)).foregroundColor(isOn ? .black : .white.opacity(0.88)).frame(maxWidth: .infinity, minHeight: 32).background(isOn ? theme.layerAccent : theme.cardFill).cornerRadius(16).overlay(RoundedRectangle(cornerRadius: 16).stroke(theme.layerAccent.opacity(isOn ? 1.0 : 0.45), lineWidth: 1))
-                                    }
-                                    .buttonStyle(.plain)
+    private var filterTabContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                // MY TAGS Section at Top for Instant Access
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("MY TAGS")
+                            .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                            .foregroundColor(theme.layerAccent)
+                        Spacer()
+                        Button("+ Manage") { activeTab = .manage }
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(theme.layerAccent)
+                    }
+
+                    if library.customTagCatalog.isEmpty {
+                        Text("No custom tags yet — tap \"+ Manage\" or \"+TAG\" on any sample to create one.")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.gray)
+                    } else {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 8) {
+                            ForEach(library.customTagCatalog, id: \.self) { tag in
+                                let isOn = selectedUserTags.contains(tag)
+                                let count = library.sampleCount(forUserTag: tag)
+                                Button {
+                                    if isOn { selectedUserTags.remove(tag) }
+                                    else { selectedUserTags.insert(tag) }
+                                } label: {
+                                    Text("\(tag) (\(count))")
+                                        .font(.system(size: 11.5, weight: .bold))
+                                        .lineLimit(1)
+                                        .foregroundColor(isOn ? .black : .white.opacity(0.88))
+                                        .frame(maxWidth: .infinity, minHeight: 32)
+                                        .padding(.horizontal, 8)
+                                        .background(isOn ? theme.layerAccent : theme.cardFill)
+                                        .cornerRadius(16)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 16)
+                                                .stroke(theme.layerAccent.opacity(isOn ? 1.0 : 0.45), lineWidth: 1)
+                                        )
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
                 }
-                .padding(18)
+
+                // Auto Acoustic Tag Categories
+                ForEach(AcousticTagCategory.allCases) { category in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(category.rawValue)
+                            .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                            .foregroundColor(categoryColor(category))
+
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
+                            ForEach(AcousticTag.tags(in: category)) { tag in
+                                let isOn = selectedAutoTags.contains(tag)
+                                Button {
+                                    if isOn { selectedAutoTags.remove(tag) }
+                                    else { selectedAutoTags.insert(tag) }
+                                } label: {
+                                    Text(tag.rawValue)
+                                        .font(.system(size: 11.5, weight: .bold))
+                                        .foregroundColor(isOn ? .black : .white.opacity(0.88))
+                                        .frame(maxWidth: .infinity, minHeight: 32)
+                                        .background(isOn ? categoryColor(category) : theme.cardFill)
+                                        .cornerRadius(16)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 16)
+                                                .stroke(categoryColor(category).opacity(isOn ? 1.0 : 0.45), lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
             }
-            .background(Color(red: 0.07, green: 0.075, blue: 0.09))
-            .navigationTitle("Tag Filters (\(matchCount) Matches)")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Clear All") { selectedAutoTags.removeAll(); selectedUserTags.removeAll() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.fontWeight(.bold) }
-            }
+            .padding(18)
         }
-        .preferredColorScheme(.dark)
+    }
+
+    private var manageTabContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                // 1. Create New Tag
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("CREATE CUSTOM TAG")
+                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                        .foregroundColor(theme.layerAccent)
+
+                    HStack(spacing: 8) {
+                        TextField("e.g. Boom Bap, Favorite, Dark Trap, Vinyl...", text: $newTagInput)
+                            .font(.system(size: 13))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .frame(height: 38)
+                            .background(Color.black.opacity(0.45))
+                            .cornerRadius(8)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.panelBorder, lineWidth: 1))
+                            .onSubmit { createNewTag() }
+
+                        Button("Create") { createNewTag() }
+                            .font(.system(size: 12.5, weight: .heavy))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 16)
+                            .frame(height: 38)
+                            .background(newTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.gray.opacity(0.4) : theme.layerAccent)
+                            .cornerRadius(8)
+                            .disabled(newTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                // 2. Bulk Folder Tagging
+                if !library.linkedFolders.isEmpty && !library.customTagCatalog.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("BULK TAG LINKED FOLDER")
+                            .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                            .foregroundColor(theme.allAccent)
+
+                        HStack(spacing: 10) {
+                            Picker("Folder", selection: $selectedBulkFolderID) {
+                                ForEach(library.linkedFolders) { f in
+                                    Text("\(f.displayName) (\(f.sampleCount))").tag(Optional(f.id))
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 36)
+                            .background(theme.cardFill)
+                            .cornerRadius(8)
+
+                            Picker("Tag", selection: $selectedBulkTag) {
+                                ForEach(library.customTagCatalog, id: \.self) { t in
+                                    Text(t).tag(t)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 36)
+                            .background(theme.cardFill)
+                            .cornerRadius(8)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button {
+                                if let fID = selectedBulkFolderID, !selectedBulkTag.isEmpty {
+                                    library.applyUserTag(selectedBulkTag, toFolderID: fID)
+                                }
+                            } label: {
+                                Text("Apply to All Files in Folder")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(.black)
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                                    .background(theme.allAccent)
+                                    .cornerRadius(8)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                if let fID = selectedBulkFolderID, !selectedBulkTag.isEmpty {
+                                    library.removeUserTag(selectedBulkTag, fromFolderID: fID)
+                                }
+                            } label: {
+                                Text("Remove")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(.red)
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 36)
+                                    .background(Color.red.opacity(0.14))
+                                    .cornerRadius(8)
+                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.red.opacity(0.4), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(12)
+                    .background(theme.panelFill)
+                    .cornerRadius(10)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.panelBorder, lineWidth: 1))
+                }
+
+                // 3. Existing Custom Tag Catalog
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("SAVED CUSTOM TAGS (\(library.customTagCatalog.count))")
+                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.gray)
+
+                    if library.customTagCatalog.isEmpty {
+                        Text("No custom tags created yet.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.gray)
+                    } else {
+                        ForEach(library.customTagCatalog, id: \.self) { tag in
+                            HStack(spacing: 10) {
+                                Image(systemName: "tag.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(theme.layerAccent)
+                                Text(tag)
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Text("\(library.sampleCount(forUserTag: tag)) files")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.gray)
+
+                                Button {
+                                    renamingTag = tag
+                                    renameDraft = tag
+                                } label: {
+                                    Image(systemName: "pencil")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(.white.opacity(0.8))
+                                        .frame(width: 30, height: 30)
+                                        .background(Color.white.opacity(0.08))
+                                        .cornerRadius(6)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    selectedUserTags.remove(tag)
+                                    library.deleteCustomTag(tag)
+                                    if selectedBulkTag == tag {
+                                        selectedBulkTag = library.customTagCatalog.first ?? ""
+                                    }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(.red)
+                                        .frame(width: 30, height: 30)
+                                        .background(Color.red.opacity(0.14))
+                                        .cornerRadius(6)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 44)
+                            .background(theme.cardFill)
+                            .cornerRadius(8)
+                        }
+                    }
+                }
+            }
+            .padding(18)
+        }
+    }
+
+    private func createNewTag() {
+        if let created = library.createCustomTag(newTagInput) {
+            if selectedBulkTag.isEmpty { selectedBulkTag = created }
+        }
+        newTagInput = ""
     }
 
     private func categoryColor(_ category: AcousticTagCategory) -> Color {
@@ -641,5 +1097,157 @@ private struct QuickTagFilterSheet: View {
         case .timbre:     return theme.allAccent
         case .processing: return Color(red: 0.34, green: 0.64, blue: 1.00)
         }
+    }
+}
+
+// MARK: - Local Crash Logs & Atomic Rolling Backup Diagnostics Sheet
+
+private struct CrashDiagnosticsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var library: SampleLibraryManager
+
+    @State private var logFiles: [URL] = []
+    @State private var selectedLogText: String? = nil
+    @State private var copiedNotice: Bool = false
+
+    private var theme: DrumbaThemePalette { DrumbaTheme.current }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    // Rolling Save Health Card
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Image(systemName: "checkmark.shield.fill")
+                                .foregroundColor(.green)
+                            Text("CRASH-PROOF ROLLING SAVES ACTIVE")
+                                .font(.system(size: 11.5, weight: .heavy, design: .monospaced))
+                                .foregroundColor(.white)
+                        }
+
+                        Text("Library Rolling Backups: \(library.rollingBackupCount) / 3 intact on disk")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.gray)
+
+                        if let saved = library.lastSavedAt {
+                            Text("Last Atomic Save: \(saved.formatted(date: .abbreviated, time: .standard))")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.gray)
+                        }
+
+                        Button {
+                            library.saveIndexAtomic()
+                        } label: {
+                            Text("Save Snapshot Now")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 14)
+                                .frame(height: 32)
+                                .background(theme.layerAccent)
+                                .cornerRadius(7)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 2)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(theme.cardFill)
+                    .cornerRadius(10)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.panelBorder, lineWidth: 1))
+
+                    // MetricKit + Crash Sentinel Reports
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("LOCAL CRASH & SENTINEL LOGS (\(logFiles.count))")
+                                .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                                .foregroundColor(theme.allAccent)
+                            Spacer()
+                            if !logFiles.isEmpty {
+                                Button("Clear All", role: .destructive) {
+                                    DrumbaCrashReporter.shared.clearLogs()
+                                    logFiles = []
+                                    selectedLogText = nil
+                                }
+                                .font(.system(size: 11, weight: .bold))
+                            }
+                        }
+
+                        if logFiles.isEmpty {
+                            Text("No crashes or failsafe events recorded. Apple MetricKit and the Crash Sentinel are monitoring locally.")
+                                .font(.system(size: 12))
+                                .foregroundColor(.gray)
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(theme.panelFill)
+                                .cornerRadius(8)
+                        } else {
+                            ForEach(logFiles, id: \.self) { url in
+                                Button {
+                                    selectedLogText = DrumbaCrashReporter.shared.readLog(at: url)
+                                    copiedNotice = false
+                                } label: {
+                                    HStack {
+                                        Image(systemName: "doc.text.fill")
+                                            .foregroundColor(theme.layerAccent)
+                                        Text(url.lastPathComponent)
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundColor(.white)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10))
+                                            .foregroundColor(.gray)
+                                    }
+                                    .padding(10)
+                                    .background(theme.cardFill)
+                                    .cornerRadius(8)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    if let text = selectedLogText {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("REPORT PREVIEW")
+                                    .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
+                                    .foregroundColor(.gray)
+                                Spacer()
+                                Button(copiedNotice ? "Copied!" : "Copy Report") {
+                                    UIPasteboard.general.string = text
+                                    copiedNotice = true
+                                }
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(theme.layerAccent)
+                            }
+
+                            Text(text)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.85))
+                                .textSelection(.enabled)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.black.opacity(0.5))
+                                .cornerRadius(8)
+                        }
+                    }
+                }
+                .padding(18)
+            }
+            .background(Color(red: 0.07, green: 0.075, blue: 0.09))
+            .navigationTitle("Diagnostics & Recovery")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.fontWeight(.bold)
+                }
+            }
+            .onAppear {
+                logFiles = DrumbaCrashReporter.shared.listCrashLogs()
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }
