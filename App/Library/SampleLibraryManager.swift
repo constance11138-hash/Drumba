@@ -173,10 +173,48 @@ final class DrumbaCrashReporter: NSObject, MXMetricManagerSubscriber, @unchecked
     }
 }
 
-// MARK: - iPadOS Linked-Folder Sample Library Manager + Atomic Rolling Safe State + Custom Tags
+// MARK: - iPadOS Linked-Folder + Built-In Internal Samples Library Manager
 
 @MainActor
 final class SampleLibraryManager: ObservableObject {
+    static let internalSamplesFolderID = UUID(uuidString: "00000000-0000-4000-8000-D20BA0000001")!
+    static let internalSamplesDisplayName = "Internal Samples"
+
+    static var internalSamplesDirectoryURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("DrumbaState/InternalSamples", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func isInternalFolder(_ id: UUID) -> Bool {
+        id == internalSamplesFolderID
+    }
+
+    static func sanitizedOneShotFileName(_ rawName: String) -> String {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutExt = trimmed.lowercased().hasSuffix(".wav")
+            ? String(trimmed.dropLast(4))
+            : trimmed
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_ "))
+        let mapped = withoutExt.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let cleaned = String(mapped).trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "OneShot" : cleaned
+    }
+
+    static func uniqueInternalOneShotURL(for rawName: String) -> URL {
+        let dir = internalSamplesDirectoryURL
+        let base = sanitizedOneShotFileName(rawName)
+        let fm = FileManager.default
+        var candidate = dir.appendingPathComponent("\(base).wav")
+        var suffix = 2
+        while fm.fileExists(atPath: candidate.path) {
+            candidate = dir.appendingPathComponent("\(base)_\(suffix).wav")
+            suffix += 1
+        }
+        return candidate
+    }
+
     @Published private(set) var linkedFolders: [LinkedSampleFolder] = []
     @Published private(set) var samples: [SampleItem] = []
     @Published private(set) var customTagCatalog: [String] = []
@@ -198,6 +236,7 @@ final class SampleLibraryManager: ObservableObject {
     init() {
         DrumbaCrashReporter.shared.start()
         checkCrashSentinelAndLoad()
+        syncInternalSamplesFolderIfPopulated()
     }
 
     private var libraryDirectoryURL: URL {
@@ -287,6 +326,91 @@ final class SampleLibraryManager: ObservableObject {
         }
     }
 
+    // MARK: - Built-In Internal Samples Registration & Auto-Indexing
+
+    private func ensureInternalFolderEntry() {
+        if linkedFolders.contains(where: { Self.isInternalFolder($0.id) }) {
+            return
+        }
+        let internalFolder = LinkedSampleFolder(
+            id: Self.internalSamplesFolderID,
+            displayName: Self.internalSamplesDisplayName,
+            bookmarkData: Data()
+        )
+        linkedFolders.insert(internalFolder, at: 0)
+    }
+
+    private func syncInternalSamplesFolderIfPopulated() {
+        let dir = Self.internalSamplesDirectoryURL
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let audioFiles = urls.filter { OneShotAnalyzer.supportedExtensions.contains($0.pathExtension.lowercased()) }
+        guard !audioFiles.isEmpty else { return }
+
+        ensureInternalFolderEntry()
+        let indexedInternalCount = samples.filter { Self.isInternalFolder($0.folderID) }.count
+        if indexedInternalCount != audioFiles.count {
+            rescanFolder(id: Self.internalSamplesFolderID, forceReanalyze: false)
+        }
+    }
+
+    /// Indexes a freshly rendered one-shot inside `DrumbaState/InternalSamples/` with optional custom user tags
+    @discardableResult
+    func registerInternalOneShot(at fileURL: URL, userTags: [String]) -> SampleItem? {
+        ensureInternalFolderEntry()
+
+        var resolvedTags: [String] = []
+        for raw in userTags {
+            if let clean = createCustomTag(raw), !resolvedTags.contains(clean) {
+                resolvedTags.append(clean)
+            }
+        }
+
+        let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let size = Int64(vals?.fileSize ?? 0)
+        let modDate = vals?.contentModificationDate ?? Date()
+
+        let rootPath = Self.internalSamplesDirectoryURL.standardizedFileURL.path
+        let fullPath = fileURL.standardizedFileURL.path
+        let relPath = fullPath.hasPrefix(rootPath + "/")
+            ? String(fullPath.dropFirst(rootPath.count + 1))
+            : fileURL.lastPathComponent
+
+        guard let analyzed = analyzer.analyze(
+            fileURL: fileURL,
+            folderID: Self.internalSamplesFolderID,
+            relativePath: relPath,
+            fileSize: size,
+            modifiedAt: modDate,
+            inheritedUserTags: resolvedTags,
+            manualGalaxyOverride: nil,
+            useFilenameHints: useFilenameHints
+        ) else {
+            lastLibraryError = "Saved WAV, but analysis failed for \(fileURL.lastPathComponent)."
+            return nil
+        }
+
+        samples.removeAll { Self.isInternalFolder($0.folderID) && $0.relativePath == relPath }
+        samples.append(analyzed)
+        samples.sort { $0.fileName.localizedCaseInsensitiveCompare($1.fileName) == .orderedAscending }
+
+        if let fIdx = linkedFolders.firstIndex(where: { Self.isInternalFolder($0.id) }) {
+            linkedFolders[fIdx].sampleCount = samples.filter { Self.isInternalFolder($0.folderID) }.count
+            linkedFolders[fIdx].lastScannedAt = Date()
+        }
+
+        libraryRevision &+= 1
+        lastLibraryError = nil
+        scanStatusText = "Saved \"\(analyzed.displayTitle)\""
+        saveIndexAtomic()
+        return analyzed
+    }
+
     // MARK: - Manual Move to Galaxy (Locked Across Rescans)
 
     @discardableResult
@@ -316,7 +440,7 @@ final class SampleLibraryManager: ObservableObject {
             let bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
             let displayName = url.lastPathComponent.isEmpty ? "Sample Folder" : url.lastPathComponent
 
-            if let existingIdx = linkedFolders.firstIndex(where: { $0.displayName == displayName }) {
+            if let existingIdx = linkedFolders.firstIndex(where: { !Self.isInternalFolder($0.id) && $0.displayName == displayName }) {
                 linkedFolders[existingIdx].bookmarkData = bookmark
                 saveIndexAtomic()
                 rescanFolder(id: linkedFolders[existingIdx].id, forceReanalyze: true)
@@ -333,6 +457,7 @@ final class SampleLibraryManager: ObservableObject {
     }
 
     func unlinkFolder(id: UUID) {
+        guard !Self.isInternalFolder(id) else { return }
         if let active = activeScopedFolders.removeValue(forKey: id) {
             active.stopAccessingSecurityScopedResource()
         }
@@ -345,6 +470,7 @@ final class SampleLibraryManager: ObservableObject {
     func beginBrowserSession() {
         for idx in linkedFolders.indices {
             let folder = linkedFolders[idx]
+            if Self.isInternalFolder(folder.id) { continue }
             guard activeScopedFolders[folder.id] == nil else { continue }
             var isStale = false
             if let url = try? URL(resolvingBookmarkData: folder.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) {
@@ -372,6 +498,11 @@ final class SampleLibraryManager: ObservableObject {
     }
 
     func resolveFileURL(for item: SampleItem) -> URL? {
+        if Self.isInternalFolder(item.folderID) {
+            let fileURL = Self.internalSamplesDirectoryURL.appendingPathComponent(item.relativePath)
+            return FileManager.default.fileExists(atPath: fileURL.path) ? fileURL : nil
+        }
+
         if let root = activeScopedFolders[item.folderID] {
             let fileURL = root.appendingPathComponent(item.relativePath)
             return FileManager.default.fileExists(atPath: fileURL.path) ? fileURL : nil
@@ -426,6 +557,8 @@ final class SampleLibraryManager: ObservableObject {
 
         let localAnalyzer = self.analyzer
         let useHints = self.useFilenameHints
+        let internalID = Self.internalSamplesFolderID
+        let internalRoot = Self.internalSamplesDirectoryURL
 
         scanTask = Task.detached(priority: .utility) { [weak self] in
             var newSamplesByFolder: [UUID: [SampleItem]] = [:]
@@ -441,10 +574,17 @@ final class SampleLibraryManager: ObservableObject {
 
             for folder in foldersToScan {
                 if Task.isCancelled { return }
-                var isStale = false
-                guard let rootURL = try? URL(resolvingBookmarkData: folder.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) else { continue }
-                guard rootURL.startAccessingSecurityScopedResource() else { continue }
-                openedRoots.append(rootURL)
+                let rootURL: URL
+                if folder.id == internalID {
+                    rootURL = internalRoot
+                } else {
+                    var isStale = false
+                    guard let resolved = try? URL(resolvingBookmarkData: folder.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) else { continue }
+                    guard resolved.startAccessingSecurityScopedResource() else { continue }
+                    openedRoots.append(resolved)
+                    rootURL = resolved
+                }
+
                 newSamplesByFolder[folder.id] = []
 
                 let standardizedRoot = rootURL.standardizedFileURL.path

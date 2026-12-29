@@ -55,11 +55,11 @@ struct SavedKitSummary: Identifiable, Hashable, Sendable {
         let uTilt = Float((h2 >> 16) & 0xFFFF) / 65535.0
         let colorIdx = Int(h3 % 6)
 
-        // Full-canvas intermingled scatter across X, Y, Z (keeps kits comfortably framed inside 0° view)
-        let x = (uX * 2.0 - 1.0) * 0.96
-        let y = (uY * 2.0 - 1.0) * 0.24
-        let z = (uZ * 2.0 - 1.0) * 0.68
-        let tilt = (uTilt * 2.0 - 1.0) * 0.42
+        // Full-canvas intermingled 3D scatter with vertical depth for compact Milky Way scale
+        let x = (uX * 2.0 - 1.0) * 1.12
+        let y = (uY * 2.0 - 1.0) * 0.36
+        let z = (uZ * 2.0 - 1.0) * 0.78
+        let tilt = (uTilt * 2.0 - 1.0) * 0.52
         return (x, y, z, tilt, colorIdx)
     }
 }

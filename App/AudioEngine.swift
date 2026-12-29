@@ -5,6 +5,51 @@ import Accelerate
 import QuartzCore
 import Darwin
 
+// MARK: - One-Shot Save Scope & Render Errors
+
+enum OneShotSaveScope: Hashable, Identifiable, CaseIterable {
+    case all
+    case layer(Int)
+
+    static var allCases: [OneShotSaveScope] {
+        [.all, .layer(0), .layer(1), .layer(2), .layer(3)]
+    }
+
+    var id: String {
+        switch self {
+        case .all: return "all"
+        case .layer(let idx): return "L\(idx + 1)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .all: return "ALL"
+        case .layer(let idx): return "L\(idx + 1)"
+        }
+    }
+}
+
+enum OneShotRenderError: LocalizedError {
+    case invalidChannel
+    case noAudioInSelection
+    case dspCreationFailed
+    case bufferAllocationFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidChannel:
+            return "Invalid channel selection."
+        case .noAudioInSelection:
+            return "No audio loaded in the selected layer(s)."
+        case .dspCreationFailed:
+            return "Could not initialize offline DSP renderer."
+        case .bufferAllocationFailed:
+            return "Could not allocate audio buffer for export."
+        }
+    }
+}
+
 // MARK: - CADisplayLink Proxy (Avoids Retain Cycles While Driving 60 FPS Meters)
 
 private final class DisplayLinkProxy: NSObject {
@@ -189,6 +234,11 @@ final class AudioEngine: ObservableObject {
         }
         statusClearWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+
+    func notifyStatus(_ text: String) {
+        lastError = nil
+        showStatus(text)
     }
 
     func reportError(_ message: String) {
@@ -474,6 +524,226 @@ final class AudioEngine: ObservableObject {
                 pushSlotToDSP(channelIndex: ch, slot: slot)
             }
         }
+    }
+
+    // MARK: - Offline Bit-Accurate One-Shot Render (ALL or Individual L1–L4)
+
+    func hasAudio(for scope: OneShotSaveScope, channelIndex: Int, slot: AuditionSlot) -> Bool {
+        guard channelIndex >= 0, channelIndex < channels.count else { return false }
+        let layers = channels[channelIndex].slots[slot.rawValue].layers
+        switch scope {
+        case .all:
+            return !activeLayerIndices(for: channelIndex, slot: slot).isEmpty
+        case .layer(let idx):
+            guard idx >= 0, idx < layers.count else { return false }
+            return layers[idx].hasAudio
+        }
+    }
+
+    func renderOneShotWAV(
+        channelIndex: Int,
+        slot: AuditionSlot,
+        scope: OneShotSaveScope,
+        to destinationURL: URL
+    ) throws {
+        guard channelIndex >= 0, channelIndex < channels.count else {
+            throw OneShotRenderError.invalidChannel
+        }
+
+        let ch = channels[channelIndex]
+        let slotData = ch.slots[slot.rawValue]
+        let targetIndices: [Int]
+        switch scope {
+        case .all:
+            targetIndices = activeLayerIndices(for: channelIndex, slot: slot)
+        case .layer(let idx):
+            guard idx >= 0, idx < Self.layerCount, slotData.layers[idx].hasAudio else {
+                throw OneShotRenderError.noAudioInSelection
+            }
+            targetIndices = [idx]
+        }
+
+        guard !targetIndices.isEmpty else {
+            throw OneShotRenderError.noAudioInSelection
+        }
+
+        guard let offlineDSP = drumba_dsp_create() else {
+            throw OneShotRenderError.dspCreationFailed
+        }
+        defer { drumba_dsp_destroy(offlineDSP) }
+
+        let renderSR: Double = (activeSampleRate >= 8000.0 && activeSampleRate <= 192000.0) ? activeSampleRate : 44100.0
+        let blockSize: Int32 = 512
+        drumba_dsp_prepare(offlineDSP, renderSR, blockSize)
+
+        var chParams = DrumbaChannelParams()
+        chParams.gain = 1.0 // Unity mixer gain so muted/lowered faders still export clean one-shots
+        if scope == .all {
+            chParams.allGainDb = ch.allGainDb
+            chParams.pan = min(max(ch.pan, -1.0), 1.0)
+            chParams.allAttackMs = Float(ch.allAttackMs)
+            chParams.allHoldMs = Float(ch.allHoldMs)
+            chParams.allDecayMs = Float(ch.allDecayMs)
+            chParams.allIsFullDecay = ch.allIsFullDecay
+            chParams.allEqEnabled = ch.allEqEnabled
+            chParams.allLowShelfFreq = ch.allLowShelfFreq
+            chParams.allLowShelfGain = ch.allLowShelfGain
+            chParams.allLowShelfQ = ch.allLowShelfQ
+            chParams.allLowShelfHardCut = ch.allLowShelfHardCut
+            chParams.allPeakFreq = ch.allPeakFreq
+            chParams.allPeakGain = ch.allPeakGain
+            chParams.allPeakQ = ch.allPeakQ
+            chParams.allHighShelfFreq = ch.allHighShelfFreq
+            chParams.allHighShelfGain = ch.allHighShelfGain
+            chParams.allHighShelfQ = ch.allHighShelfQ
+            chParams.allHighShelfHardCut = ch.allHighShelfHardCut
+        } else {
+            chParams.allGainDb = 0.0
+            chParams.pan = 0.0
+            chParams.allIsFullDecay = true
+            chParams.allEqEnabled = false
+        }
+        drumba_dsp_set_channel_params(offlineDSP, 0, chParams)
+
+        var retainedBuffers: [AVAudioPCMBuffer] = []
+        var maxDurationSec: Double = 0.0
+        var anyEqActive = (scope == .all && ch.allEqEnabled)
+        var layerMask: UInt32 = 0
+
+        for lIdx in targetIndices {
+            let layer = slotData.layers[lIdx]
+            guard let buf = layer.rawBuffer, buf.frameLength > 0 else { continue }
+            retainedBuffers.append(buf)
+            layerMask |= (1 << UInt32(lIdx))
+
+            var lp = Self.makeLayerParams(from: layer, effectiveEnabled: true)
+            lp.isEnabled = true
+            lp.loopEnabled = false      // Always capture one finite shot cleanly
+            lp.oneShotEnabled = true
+            if case .layer = scope {
+                lp.offsetMs = 0.0       // Strip leading stack offset when saving an individual layer
+            }
+            if lp.eqEnabled { anyEqActive = true }
+
+            drumba_dsp_set_layer_sample(offlineDSP, 0, 0, Int32(lIdx), Self.makeSampleRef(from: buf))
+            drumba_dsp_set_layer_params(offlineDSP, 0, 0, Int32(lIdx), lp)
+
+            let srcSR = buf.format.sampleRate > 1.0 ? buf.format.sampleRate : 44100.0
+            let trimSpan = max(0.01, layer.trimEnd - layer.trimStart)
+            let pitchRatio = layer.pitchEnabled ? pow(2.0, Double(layer.pitchSemitones) / 12.0) : 1.0
+            let trimmedSec = (Double(buf.frameLength) * trimSpan / srcSR) / max(0.05, pitchRatio)
+            let offsetSec = (scope == .all) ? max(0.0, layer.offsetMs) * 0.001 : 0.0
+
+            let layerEffectiveSec: Double
+            if !layer.isFullDecay {
+                let envSec = (max(0.0, layer.attackMs) + max(0.0, layer.holdMs) + max(5.0, layer.decayMs)) * 0.001
+                layerEffectiveSec = offsetSec + min(trimmedSec, envSec)
+            } else {
+                layerEffectiveSec = offsetSec + trimmedSec
+            }
+
+            if layerEffectiveSec > maxDurationSec {
+                maxDurationSec = layerEffectiveSec
+            }
+        }
+
+        guard layerMask != 0 else {
+            throw OneShotRenderError.noAudioInSelection
+        }
+
+        if scope == .all && !ch.allIsFullDecay {
+            let allEnvSec = (max(0.0, ch.allAttackMs) + max(0.0, ch.allHoldMs) + max(5.0, ch.allDecayMs)) * 0.001
+            maxDurationSec = min(maxDurationSec, allEnvSec)
+        }
+
+        let tailMarginSec: Double = anyEqActive ? 0.08 : 0.02
+        let clampedSec = min(max(maxDurationSec + tailMarginSec, 0.03), 30.0)
+        let totalFrames = Int(ceil(clampedSec * renderSR))
+
+        var outL = [Float](repeating: 0.0, count: totalFrames)
+        var outR = [Float](repeating: 0.0, count: totalFrames)
+
+        drumba_dsp_trigger_layers(offlineDSP, 0, 0, layerMask, 1.0, 0, false, false)
+
+        var rendered = 0
+        outL.withUnsafeMutableBufferPointer { lBuf in
+            outR.withUnsafeMutableBufferPointer { rBuf in
+                guard let lBase = lBuf.baseAddress, let rBase = rBuf.baseAddress else { return }
+                while rendered < totalFrames {
+                    let count = min(Int(blockSize), totalFrames - rendered)
+                    drumba_dsp_render_stereo(
+                        offlineDSP,
+                        lBase.advanced(by: rendered),
+                        rBase.advanced(by: rendered),
+                        Int32(count)
+                    )
+                    rendered += count
+                }
+            }
+        }
+
+        _ = retainedBuffers.count // Keep buffers alive through render completion
+
+        // Trim trailing dead silence below -80 dBFS with a 4ms safety tail
+        let silenceThresh: Float = 0.0001
+        var lastAudible = totalFrames - 1
+        while lastAudible > 256 {
+            if fabsf(outL[lastAudible]) > silenceThresh || fabsf(outR[lastAudible]) > silenceThresh {
+                break
+            }
+            lastAudible -= 1
+        }
+        let safetyTail = Int(0.004 * renderSR)
+        let finalFrames = min(totalFrames, max(256, lastAudible + safetyTail))
+
+        guard let floatFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: renderSR,
+            channels: 2,
+            interleaved: false
+        ), let pcmBuffer = AVAudioPCMBuffer(pcmFormat: floatFormat, frameCapacity: AVAudioFrameCount(finalFrames)),
+           let dstData = pcmBuffer.floatChannelData else {
+            throw OneShotRenderError.bufferAllocationFailed
+        }
+
+        pcmBuffer.frameLength = AVAudioFrameCount(finalFrames)
+        memcpy(dstData[0], outL, finalFrames * MemoryLayout<Float>.size)
+        memcpy(dstData[1], outR, finalFrames * MemoryLayout<Float>.size)
+
+        // Apply gentle 2ms micro fade-out at the very end to prevent truncation clicks
+        let fadeLen = min(finalFrames, max(16, Int(0.002 * renderSR)))
+        for i in 0..<fadeLen {
+            let idx = finalFrames - fadeLen + i
+            let g = Float(fadeLen - 1 - i) / Float(max(1, fadeLen - 1))
+            dstData[0][idx] *= g
+            dstData[1][idx] *= g
+        }
+
+        try FileManager.default.createDirectory(
+            at: destinationURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            try FileManager.default.removeItem(at: destinationURL)
+        }
+
+        let wavSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: renderSR,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 24,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+
+        let outFile = try AVAudioFile(
+            forWriting: destinationURL,
+            settings: wavSettings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        try outFile.write(from: pcmBuffer)
     }
 
     // MARK: - Selection, Banks, Multi-Touch Hold Modifiers & Setters
@@ -1256,13 +1526,16 @@ final class AudioEngine: ObservableObject {
         savedKitSummaries = storage.loadAllSavedKitSummaries(tagCatalog: kitTagCatalog)
     }
 
-    func saveKit(named rawName: String) {
+    func saveKit(named rawName: String, withTags tags: [String]? = nil) {
         let snapshot = buildKitState(name: rawName)
         storage.saveKit(snapshot, named: rawName) { [weak self] result in
             guard let self = self else { return }
             switch result {
             case .success(let cleanName):
                 self.currentKitName = cleanName
+                if let tags {
+                    self.setKitTags(tags, forKitNamed: cleanName)
+                }
                 self.refreshSavedKitList()
                 self.lastError = nil
                 self.showStatus("Saved '\(cleanName)'")
@@ -1308,6 +1581,21 @@ final class AudioEngine: ObservableObject {
         kitTagCatalog.catalogTags.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         storage.saveKitTagCatalog(kitTagCatalog)
         return clean
+    }
+
+    func setKitTags(_ rawTags: [String], forKitNamed kitName: String) {
+        var resolved: [String] = []
+        for raw in rawTags {
+            if let clean = createKitTag(raw), !resolved.contains(clean) {
+                resolved.append(clean)
+            }
+        }
+        if resolved.isEmpty {
+            kitTagCatalog.tagsByKitName.removeValue(forKey: kitName)
+        } else {
+            kitTagCatalog.tagsByKitName[kitName] = resolved
+        }
+        storage.saveKitTagCatalog(kitTagCatalog)
     }
 
     func renameKitTag(_ oldName: String, to rawNewName: String) {
@@ -1546,7 +1834,6 @@ final class AudioEngine: ObservableObject {
 
         channels[targetChIdx].slots[sIdx] = newSlotData
 
-        // When swapping into MAIN, also carry across non-destructive channel ALL shaping (EQ/AHD/Gain)
         if targetSlot == .main {
             channels[targetChIdx].allGainDb = min(max(savedCh.allGainDb, -24.0), 12.0)
             channels[targetChIdx].pan = min(max(savedCh.pan, -1.0), 1.0)
@@ -1891,6 +2178,7 @@ final class AudioEngine: ObservableObject {
         pushLayerSampleToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         pushSlotLayerParamsToDSP(channelIndex: channelIndex, slot: slot)
         retireBuffer(oldBuf)
+        showStatus("Cleared CH\(channelIndex + 1) [\(slot.label)] L\(layerIndex + 1)")
         saveSessionImmediateAsync()
     }
 

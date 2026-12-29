@@ -15,6 +15,8 @@ struct InstrumentView: View {
     @State private var importTarget: ImportTarget? = nil
     @State private var showVelocityZonesSheet = false
     @State private var showAuditionManager = false
+    @State private var showSaveOneShotSheet = false
+    @State private var showClearAllConfirm = false
 
     // Multi-touch hold modifiers
     @State private var isChannelSoloHeld = false
@@ -134,8 +136,23 @@ struct InstrumentView: View {
         .sheet(isPresented: $showVelocityZonesSheet) {
             VelocityZonesSheet(audio: audio, channelIndex: chIdx, slot: activeSlot, amber: amber)
         }
-        .sheet(isPresented: $showSaveKitSheet) {
-            SaveKitSheet(audio: audio, amber: amber)
+        .sheet(isPresented: $showSaveOneShotSheet) {
+            SaveOneShotSheet(
+                audio: audio,
+                library: sampleLibrary,
+                channelIndex: chIdx,
+                slot: activeSlot,
+                initialScope: isAllMode ? .all : .layer(editLayerIdx),
+                amber: amber
+            )
+        }
+        .alert("Clear All Layers?", isPresented: $showClearAllConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear Slot", role: .destructive) {
+                audio.clearSlot(AuditionSlotRef(channelIndex: chIdx, slot: activeSlot))
+            }
+        } message: {
+            Text("This removes all 4 layers in CH \(chIdx + 1) [\(activeSlot.label)].")
         }
     }
 
@@ -380,7 +397,7 @@ struct InstrumentView: View {
                     }
                     copyPasteMenuButton
                     actionButton("Save") {
-                        showSaveKitSheet = true
+                        showSaveOneShotSheet = true
                     }
                     actionButton("Bounce") {}
 
@@ -575,7 +592,7 @@ struct InstrumentView: View {
         }
     }
 
-    // MARK: - Waveform Header Strip
+    // MARK: - Waveform Header Strip (Includes Spaced CLEAR Button Between 0.0 dB and Options)
 
     private var layerHeaderStrip: some View {
         let ch = audio.channels[chIdx]
@@ -587,6 +604,10 @@ struct InstrumentView: View {
         let gainLabel = abs(currentGainDb) < 0.05
             ? "0.0 dB"
             : String(format: "%+.1f dB", currentGainDb)
+
+        let canClearScope: Bool = isAllMode
+            ? slotData.layers.contains(where: { $0.hasAudio })
+            : layer.hasAudio
 
         return HStack(spacing: 8) {
             HStack(spacing: 7) {
@@ -641,7 +662,7 @@ struct InstrumentView: View {
                         }
                     }
                 )
-                .frame(minWidth: 96, maxWidth: 150)
+                .frame(minWidth: 88, maxWidth: 138)
 
                 Button(action: {
                     if isAllMode {
@@ -653,13 +674,42 @@ struct InstrumentView: View {
                     Text(gainLabel)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundColor(abs(currentGainDb) >= 0.05 ? scopeAccent : .white.opacity(0.85))
-                        .frame(width: 54, alignment: .trailing)
+                        .frame(width: 52, alignment: .trailing)
                 }
                 .buttonStyle(.plain)
             }
             .opacity((isAllMode || layer.isEnabled) ? 1.0 : 0.45)
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 10)
+
+            // Isolated Clear/Delete button between 0.0 dB and Options to prevent accidental taps
+            Button {
+                if isAllMode {
+                    showClearAllConfirm = true
+                } else {
+                    audio.clearLayer(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("CLEAR")
+                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                }
+                .foregroundColor(canClearScope ? Color(red: 0.96, green: 0.44, blue: 0.42) : Color.gray.opacity(0.45))
+                .padding(.horizontal, 9)
+                .frame(height: 28)
+                .background(canClearScope ? Color(red: 0.24, green: 0.11, blue: 0.12) : Color(red: 0.14, green: 0.15, blue: 0.17))
+                .cornerRadius(6)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(canClearScope ? Color(red: 0.85, green: 0.28, blue: 0.28).opacity(0.65) : borderDark, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(!canClearScope)
+
+            Spacer(minLength: 10)
 
             if isAllMode && slotData.layerPlayMode == .velocity {
                 Menu {
@@ -1135,7 +1185,7 @@ struct InstrumentView: View {
         }
     }
 
-    // MARK: - Bottom-Left Card (ALL Mode: Cyan Master AHD Sliders with Smooth Extended FULL -> Timed Decay)
+    // MARK: - Bottom-Left Card (ALL Mode: Cyan Master AHD Sliders)
 
     private var allEnvelopeSlidersCard: some View {
         let ch = audio.channels[chIdx]
@@ -1275,7 +1325,7 @@ struct InstrumentView: View {
         .overlay(RoundedRectangle(cornerRadius: 11).stroke(theme.allBorder.opacity(0.65), lineWidth: 1))
     }
 
-    // MARK: - Bottom-Left Card (Layer Mode: Amber Per-Layer AHD with Smooth Extended FULL -> Timed Decay)
+    // MARK: - Bottom-Left Card (Layer Mode: Amber Per-Layer AHD)
 
     private var layerEnvelopeCard: some View {
         let ch = audio.channels[chIdx]
@@ -1545,5 +1595,318 @@ struct InstrumentView: View {
         .background(cardDark)
         .cornerRadius(11)
         .overlay(RoundedRectangle(cornerRadius: 11).stroke(borderDark, lineWidth: 1))
+    }
+}
+
+// MARK: - Save One-Shot to Internal Samples Sheet (ALL / L1–L4 + Naming + Custom Tags)
+
+private struct SaveOneShotSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var audio: AudioEngine
+    @ObservedObject var library: SampleLibraryManager
+    let channelIndex: Int
+    let slot: AuditionSlot
+    let initialScope: OneShotSaveScope
+    let amber: Color
+
+    @State private var selectedScope: OneShotSaveScope = .all
+    @State private var nameDraft: String = ""
+    @State private var userEditedName: Bool = false
+    @State private var newTagInput: String = ""
+    @State private var selectedTags: Set<String> = []
+    @State private var saveError: String? = nil
+
+    private var theme: DrumbaThemePalette { DrumbaTheme.current }
+
+    private var trimmedName: String {
+        nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var scopeHasAudio: Bool {
+        audio.hasAudio(for: selectedScope, channelIndex: channelIndex, slot: slot)
+    }
+
+    private var scopeSubtitle: String {
+        guard channelIndex >= 0, channelIndex < audio.channels.count else { return "" }
+        let ch = audio.channels[channelIndex]
+        let slotData = ch.slots[slot.rawValue]
+        switch selectedScope {
+        case .all:
+            let count = audio.activeLayerIndices(for: channelIndex, slot: slot).count
+            return count == 0
+                ? "No active layers to render"
+                : "Renders \(count) active layer\(count == 1 ? "" : "s") with ALL Gain, Pan, AHD & Pre-EQ"
+        case .layer(let idx):
+            guard idx >= 0, idx < slotData.layers.count else { return "" }
+            let layer = slotData.layers[idx]
+            return layer.hasAudio
+                ? "Source: \(layer.sampleName) (with Trim, Reverse, Pitch, AHD & Pre-EQ)"
+                : "Layer \(idx + 1) is empty"
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // 1. Source Layer Scope Picker (ALL | L1 | L2 | L3 | L4) + Audition
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("SOURCE TO SAVE")
+                                .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                                .foregroundColor(selectedScope == .all ? theme.allAccent : amber)
+                            Spacer()
+                            Button {
+                                auditionSelectedScope()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 9))
+                                    Text("AUDITION")
+                                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                }
+                                .foregroundColor(scopeHasAudio ? .black : .gray)
+                                .padding(.horizontal, 10)
+                                .frame(height: 26)
+                                .background(scopeHasAudio ? theme.allAccent : theme.cardFill)
+                                .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!scopeHasAudio)
+                        }
+
+                        HStack(spacing: 6) {
+                            ForEach(OneShotSaveScope.allCases) { scope in
+                                let isSelected = (selectedScope == scope)
+                                let available = audio.hasAudio(for: scope, channelIndex: channelIndex, slot: slot)
+                                let accent = (scope == .all) ? theme.allAccent : amber
+
+                                Button {
+                                    selectedScope = scope
+                                    if !userEditedName {
+                                        nameDraft = suggestedName(for: scope)
+                                    }
+                                    saveError = nil
+                                } label: {
+                                    Text(scope.shortLabel)
+                                        .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                        .foregroundColor(
+                                            isSelected ? .black : (available ? .white.opacity(0.9) : .gray.opacity(0.42))
+                                        )
+                                        .frame(maxWidth: .infinity, minHeight: 36)
+                                        .background(isSelected ? accent : theme.cardFill)
+                                        .cornerRadius(7)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 7)
+                                                .stroke(
+                                                    isSelected ? accent : (available ? theme.panelBorder : theme.panelBorder.opacity(0.45)),
+                                                    lineWidth: isSelected ? 1.4 : 1
+                                                )
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!available)
+                            }
+                        }
+
+                        Text(scopeSubtitle)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(.gray)
+                            .lineLimit(2)
+                    }
+
+                    // 2. Sample Name Input
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("ONE-SHOT NAME")
+                            .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                            .foregroundColor(amber)
+
+                        TextField("Enter sample name...", text: $nameDraft)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .frame(height: 40)
+                            .background(Color.black.opacity(0.45))
+                            .cornerRadius(8)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.panelBorder, lineWidth: 1))
+                            .onChange(of: nameDraft) { _, newVal in
+                                if newVal != suggestedName(for: selectedScope) {
+                                    userEditedName = true
+                                }
+                            }
+                            .onSubmit { commitSaveOneShot() }
+
+                        Text("Saves as 24-bit WAV into Internal Samples/\(SampleLibraryManager.sanitizedOneShotFileName(trimmedName)).wav")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.gray.opacity(0.85))
+                            .lineLimit(1)
+                    }
+
+                    // 3. Tag System (Create + Toggle Existing Custom Sample Tags)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("SAMPLE TAGS")
+                                .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                                .foregroundColor(theme.allAccent)
+                            Spacer()
+                            if !selectedTags.isEmpty {
+                                Text("\(selectedTags.count) selected")
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(amber)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            TextField("Add tag (e.g. Punchy, Vinyl, Resampled, Favorite)...", text: $newTagInput)
+                                .font(.system(size: 13))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                                .background(Color.black.opacity(0.45))
+                                .cornerRadius(8)
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.panelBorder, lineWidth: 1))
+                                .onSubmit { addCustomTag() }
+
+                            Button("Add") { addCustomTag() }
+                                .font(.system(size: 12, weight: .heavy))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 14)
+                                .frame(height: 36)
+                                .background(newTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.gray.opacity(0.4) : amber)
+                                .cornerRadius(8)
+                                .disabled(newTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+
+                        if library.customTagCatalog.isEmpty {
+                            Text("Create custom tags above — acoustic tags and galaxy placement are also auto-detected on save.")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.gray)
+                        } else {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 8) {
+                                ForEach(library.customTagCatalog, id: \.self) { tag in
+                                    let isOn = selectedTags.contains(tag)
+                                    Button {
+                                        if isOn { selectedTags.remove(tag) }
+                                        else { selectedTags.insert(tag) }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: isOn ? "checkmark.circle.fill" : "plus.circle")
+                                                .font(.system(size: 11))
+                                            Text(tag)
+                                                .font(.system(size: 12, weight: .bold))
+                                                .lineLimit(1)
+                                        }
+                                        .foregroundColor(isOn ? .black : .white.opacity(0.88))
+                                        .frame(maxWidth: .infinity, minHeight: 34)
+                                        .padding(.horizontal, 8)
+                                        .background(isOn ? amber : theme.cardFill)
+                                        .cornerRadius(17)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 17)
+                                                .stroke(amber.opacity(isOn ? 1.0 : 0.45), lineWidth: 1)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    if let err = saveError {
+                        Text(err)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.red)
+                    }
+                }
+                .padding(18)
+            }
+            .background(Color(red: 0.07, green: 0.075, blue: 0.09))
+            .navigationTitle("Save One-Shot")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save One-Shot") { commitSaveOneShot() }
+                        .fontWeight(.bold)
+                        .foregroundColor((trimmedName.isEmpty || !scopeHasAudio) ? .gray : amber)
+                        .disabled(trimmedName.isEmpty || !scopeHasAudio)
+                }
+            }
+            .onAppear {
+                if audio.hasAudio(for: initialScope, channelIndex: channelIndex, slot: slot) {
+                    selectedScope = initialScope
+                } else if let firstValid = OneShotSaveScope.allCases.first(where: {
+                    audio.hasAudio(for: $0, channelIndex: channelIndex, slot: slot)
+                }) {
+                    selectedScope = firstValid
+                } else {
+                    selectedScope = initialScope
+                }
+                userEditedName = false
+                nameDraft = suggestedName(for: selectedScope)
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func suggestedName(for scope: OneShotSaveScope) -> String {
+        guard channelIndex >= 0, channelIndex < audio.channels.count else { return "OneShot" }
+        let ch = audio.channels[channelIndex]
+        let cleanCh = ch.name.replacingOccurrences(of: "/", with: "_")
+        switch scope {
+        case .all:
+            return "\(cleanCh)_Layered"
+        case .layer(let idx):
+            let rawName = ch.slots[slot.rawValue].layers[idx].sampleName
+            let stem = (rawName as NSString).deletingPathExtension
+            if stem.isEmpty || stem.lowercased() == "empty" {
+                return "\(cleanCh)_L\(idx + 1)"
+            }
+            return "\(stem)_Edit"
+        }
+    }
+
+    private func auditionSelectedScope() {
+        switch selectedScope {
+        case .all:
+            audio.triggerAllLayersInSlot(channelIndex: channelIndex, slot: slot)
+        case .layer(let idx):
+            audio.triggerSpecificLayer(idx, channelIndex: channelIndex, slot: slot)
+        }
+    }
+
+    private func addCustomTag() {
+        guard let created = library.createCustomTag(newTagInput) else { return }
+        selectedTags.insert(created)
+        newTagInput = ""
+    }
+
+    private func commitSaveOneShot() {
+        guard !trimmedName.isEmpty, scopeHasAudio else { return }
+
+        if !newTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let created = library.createCustomTag(newTagInput) {
+            selectedTags.insert(created)
+            newTagInput = ""
+        }
+
+        let destURL = SampleLibraryManager.uniqueInternalOneShotURL(for: trimmedName)
+        do {
+            try audio.renderOneShotWAV(
+                channelIndex: channelIndex,
+                slot: slot,
+                scope: selectedScope,
+                to: destURL
+            )
+            let saved = library.registerInternalOneShot(at: destURL, userTags: Array(selectedTags).sorted())
+            let savedTitle = saved?.displayTitle ?? destURL.deletingPathExtension().lastPathComponent
+            audio.notifyStatus("Saved '\(savedTitle)' → Internal Samples")
+            dismiss()
+        } catch {
+            saveError = error.localizedDescription
+            audio.reportError("Save One-Shot error: \(error.localizedDescription)")
+        }
     }
 }

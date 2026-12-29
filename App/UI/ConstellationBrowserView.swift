@@ -309,14 +309,14 @@ struct ConstellationBrowserView: View {
             case .quickTagKit(let kitName):
                 KitQuickTagSheet(audio: audio, kitName: kitName)
             case .saveKit:
-                SaveKitSheet(audio: audio, amber: amber)
+                SaveKitWithTagsSheet(audio: audio, amber: amber)
             case .diagnostics:
                 CrashDiagnosticsSheet(library: library, audio: audio)
             }
         }
     }
 
-    // MARK: - Top Toolbar (DRUM KITS | ONE-SHOTS · Centered RANDOM | CONSTELLATION | FILES | TAGS · DONE)
+    // MARK: - Top Toolbar (DRUM KITS | ONE-SHOTS · Floating STORE Island · RANDOM | CONSTELLATION | FILES | TAGS · DONE)
 
     private var topBrowserToolbar: some View {
         let isRandomDisabled = activeTab == .oneShots
@@ -334,9 +334,35 @@ struct ConstellationBrowserView: View {
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 10)
 
-            // Centered Navigation Cluster (TRAD <-> WILD removed)
+            // Isolated Floating STORE Island Button (Between ONE-SHOTS and RANDOM)
+            Button {
+                audio.notifyStatus("Black Hole Store — coming soon")
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "circle.circle.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(amber)
+                    Text("STORE")
+                        .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                        .tracking(0.8)
+                        .foregroundColor(.white.opacity(0.92))
+                }
+                .padding(.horizontal, 13)
+                .frame(height: 34)
+                .background(Color(red: 0.14, green: 0.12, blue: 0.10))
+                .cornerRadius(17)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 17)
+                        .stroke(amber.opacity(0.65), lineWidth: 1.1)
+                )
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 10)
+
+            // Centered Navigation Cluster
             HStack(spacing: 5) {
                 Button { jumpToRandom() } label: {
                     HStack(spacing: 4) {
@@ -398,13 +424,13 @@ struct ConstellationBrowserView: View {
                 .buttonStyle(.plain)
             }
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 8)
 
             // Status / Errors + DONE
             if let libErr = library.lastLibraryError, activeTab == .oneShots {
-                Text(libErr).font(.system(size: 9.5, weight: .semibold)).foregroundColor(.red).lineLimit(1).frame(maxWidth: 150, alignment: .trailing)
+                Text(libErr).font(.system(size: 9.5, weight: .semibold)).foregroundColor(.red).lineLimit(1).frame(maxWidth: 140, alignment: .trailing)
             } else if let msg = audio.statusMessage {
-                Text(msg).font(.system(size: 9.5, weight: .bold, design: .monospaced)).foregroundColor(.green).lineLimit(1).frame(maxWidth: 150, alignment: .trailing)
+                Text(msg).font(.system(size: 9.5, weight: .bold, design: .monospaced)).foregroundColor(.green).lineLimit(1).frame(maxWidth: 140, alignment: .trailing)
             } else if activeTab == .oneShots, !library.scanStatusText.isEmpty {
                 Text(library.scanStatusText).font(.system(size: 9.5, weight: .bold, design: .monospaced)).foregroundColor(library.isScanning ? amber : .gray).lineLimit(1)
             } else if activeTab == .drumKits {
@@ -449,7 +475,9 @@ struct ConstellationBrowserView: View {
     // MARK: - Left Channel Sidebar
 
     private var leftChannelSidebar: some View {
-        VStack(spacing: 6) {
+        let externalFolders = library.linkedFolders.filter { !SampleLibraryManager.isInternalFolder($0.id) }
+
+        return VStack(spacing: 6) {
             HStack(spacing: 4) {
                 ForEach(AuditionSlot.allCases) { slot in
                     let isSelected = audio.globalAuditionSlot == slot
@@ -538,11 +566,11 @@ struct ConstellationBrowserView: View {
 
                     if activeTab == .oneShots {
                         Divider()
-                        if library.linkedFolders.isEmpty {
-                            Text("No folders linked")
+                        if externalFolders.isEmpty {
+                            Text("No external folders linked")
                         } else {
                             Section("Linked Folders") {
-                                ForEach(library.linkedFolders) { folder in
+                                ForEach(externalFolders) { folder in
                                     Button(role: .destructive) {
                                         if selectedFolderID == folder.id {
                                             selectedFolderID = nil
@@ -552,6 +580,8 @@ struct ConstellationBrowserView: View {
                                     } label: { Label("Unlink \(folder.displayName) (\(folder.sampleCount))", systemImage: "trash") }
                                 }
                             }
+                        }
+                        if !library.linkedFolders.isEmpty {
                             Divider()
                             Button { library.rescanAllFolders(forceReanalyze: true) } label: { Label("Re-Analyze All Folders", systemImage: "arrow.clockwise") }
                         }
@@ -872,7 +902,6 @@ struct ConstellationBrowserView: View {
                         .foregroundColor(.white.opacity(0.75))
                         .lineLimit(1)
 
-                    // Compact 2x8 channel star selector (Bank 1 + Bank 2 of the inspected kit)
                     VStack(spacing: 4) {
                         inspectChannelStripRow(range: 0..<8, kit: kit)
                         inspectChannelStripRow(range: 8..<16, kit: kit)
@@ -885,7 +914,6 @@ struct ConstellationBrowserView: View {
 
                 Spacer(minLength: 0)
 
-                // Swap single channel star OR Load full 16-channel kit
                 HStack(spacing: 8) {
                     Button {
                         audio.swapChannelFromSavedKit(
