@@ -159,6 +159,18 @@ enum AcousticTag: String, CaseIterable, Codable, Identifiable, Hashable, Sendabl
         }
     }
 
+    /// Maps TYPE / ROLE tags directly to their corresponding Constellation galaxy
+    var preferredGalaxy: SampleGalaxy? {
+        switch self {
+        case .kick:                      return .kicks
+        case .snare, .clap:              return .snares
+        case .hiHat:                     return .hiHats
+        case .tom, .cymbal, .percussion: return .percussion
+        case .fx:                        return .fxOthers
+        default:                         return nil
+        }
+    }
+
     static func tags(in category: AcousticTagCategory) -> [AcousticTag] {
         allCases.filter { $0.category == category }
     }
@@ -351,15 +363,30 @@ struct SampleLibraryIndex: Codable, Sendable {
     var useFilenameHints: Bool = true
 }
 
-// MARK: - Browser Load Settings Payload
+// MARK: - Browser Preview & Auto-Apply Load Settings Payload
 
 struct BrowserPreviewSettings: Equatable, Sendable {
+    static let fullDecaySentinelMs: Double = DrumbaConstants.fullDecaySentinelMs
+
     var pitchSemitones: Float = 0.0
     var hpfFreqHz: Float = 20.0
     var lpfFreqHz: Float = 20_000.0
 
+    var attackMs: Double = 0.0
+    var holdMs: Double = 0.0
+    var decayMs: Double = BrowserPreviewSettings.fullDecaySentinelMs
+
     var isPitchActive: Bool { abs(pitchSemitones) >= 0.05 }
     var isHpfActive: Bool { hpfFreqHz > 22.0 }
     var isLpfActive: Bool { lpfFreqHz < 19_500.0 }
-    var hasAnyActiveSetting: Bool { isPitchActive || isHpfActive || isLpfActive }
+
+    var isFullDecay: Bool { decayMs >= (Self.fullDecaySentinelMs - 5.0) }
+    var isAttackActive: Bool { attackMs >= 0.5 }
+    var isHoldActive: Bool { holdMs >= 0.5 }
+    var isDecayActive: Bool { !isFullDecay }
+    var isAhdActive: Bool { isAttackActive || isHoldActive || isDecayActive }
+
+    var hasAnyActiveSetting: Bool {
+        isPitchActive || isHpfActive || isLpfActive || isAhdActive
+    }
 }

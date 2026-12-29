@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - Single-Layer Waveform Display (Trim Handles, Draggable LOOP IN/OUT & Smooth Extended AHD Curve)
+// MARK: - Single-Layer Waveform Display (Trim Handles, Draggable LOOP IN/OUT, Polarity Flip & Smooth Extended AHD Curve)
 
 struct WaveformDisplayView: View {
     private enum DragHandle {
@@ -32,8 +32,13 @@ struct WaveformDisplayView: View {
 
     var body: some View {
         let sIdx = slot.rawValue
-        let layer = audio.channels[channelIndex].slots[sIdx].layers[layerIndex]
+        let channel = audio.channels[channelIndex]
+        let layer = channel.slots[sIdx].layers[layerIndex]
         let bins = layer.waveformBins
+        let minBins = layer.waveformMinBins
+        let maxBins = layer.waveformMaxBins
+        let hasSignedBins = (minBins.count == bins.count && maxBins.count == bins.count && !bins.isEmpty)
+        let isInverted = compact ? (layer.invertPolarity != channel.allInvertPolarity) : layer.invertPolarity
         let trimmedMs = layer.trimmedDurationMs
         let displayedHoldMs = layer.effectiveHoldMs
 
@@ -82,17 +87,43 @@ struct WaveformDisplayView: View {
                         axis.addLine(to: CGPoint(x: cw, y: cMidY))
                         context.stroke(axis, with: .color(amber.opacity(0.22)), lineWidth: 1)
 
-                        // Always mirror the full waveform in place when Reverse is active (never shifts when dragging START/END)
+                        // Mirror horizontally when Reverse is active; flip vertically around zero when Polarity is inverted
                         var wavePath = Path()
                         let lastBinIdx = bins.count - 1
                         let stepX = cw / CGFloat(max(1, lastBinIdx))
-                        for i in 0..<bins.count {
-                            let srcI = layer.reverseEnabled ? (lastBinIdx - i) : i
-                            let x = CGFloat(i) * stepX
-                            let barH = max(1.5, CGFloat(bins[srcI]) * (ch * 0.42))
-                            wavePath.move(to: CGPoint(x: x, y: cMidY - barH))
-                            wavePath.addLine(to: CGPoint(x: x, y: cMidY + barH))
+                        let halfAmp = ch * 0.42
+
+                        if hasSignedBins {
+                            for i in 0..<bins.count {
+                                let srcI = layer.reverseEnabled ? (lastBinIdx - i) : i
+                                let x = CGFloat(i) * stepX
+                                let rawMax = maxBins[srcI]
+                                let rawMin = minBins[srcI]
+                                let topVal = CGFloat(isInverted ? -rawMin : rawMax)
+                                let botVal = CGFloat(isInverted ? -rawMax : rawMin)
+
+                                var yTop = cMidY - topVal * halfAmp
+                                var yBot = cMidY - botVal * halfAmp
+                                if yBot < yTop { swap(&yTop, &yBot) }
+                                if (yBot - yTop) < 1.5 {
+                                    let center = (yTop + yBot) * 0.5
+                                    yTop = center - 0.75
+                                    yBot = center + 0.75
+                                }
+
+                                wavePath.move(to: CGPoint(x: x, y: yTop))
+                                wavePath.addLine(to: CGPoint(x: x, y: yBot))
+                            }
+                        } else {
+                            for i in 0..<bins.count {
+                                let srcI = layer.reverseEnabled ? (lastBinIdx - i) : i
+                                let x = CGFloat(i) * stepX
+                                let barH = max(1.5, CGFloat(bins[srcI]) * halfAmp)
+                                wavePath.move(to: CGPoint(x: x, y: cMidY - barH))
+                                wavePath.addLine(to: CGPoint(x: x, y: cMidY + barH))
+                            }
                         }
+
                         context.stroke(
                             wavePath,
                             with: .color(layer.isEnabled ? amber.opacity(0.88) : Color.gray.opacity(0.42)),
@@ -189,9 +220,10 @@ struct WaveformDisplayView: View {
                     .allowsHitTesting(false)
 
                     let revTag = layer.reverseEnabled ? " [REV]" : ""
+                    let polTag = isInverted ? " [Ø]" : ""
                     let modeTag = layer.loopEnabled ? " [LOOP]" : (!layer.oneShotEnabled ? " [GATE]" : "")
                     let offTag = layer.isEnabled ? "" : " [OFF]"
-                    Text("\(layer.sampleName)\(modeTag)\(revTag)\(offTag)")
+                    Text("\(layer.sampleName)\(modeTag)\(revTag)\(polTag)\(offTag)")
                         .font(.system(size: compact ? 9 : 11, weight: .medium))
                         .foregroundColor(.white.opacity(layer.isEnabled ? 0.85 : 0.55))
                         .lineLimit(1)

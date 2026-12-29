@@ -750,7 +750,8 @@ void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outL, float *outR, int32_t 
         ThreeBandState *allEqSt = &dsp->chAllEqState[ch];
         ChannelEnvelope *ce = &dsp->chAllEnv[ch];
 
-        float allTrimGain = db_to_lin(clampf_val(cp->allGainDb, -24.0f, 12.0f));
+        float allPolarity = cp->allInvertPolarity ? -1.0f : 1.0f;
+        float allTrimGain = db_to_lin(clampf_val(cp->allGainDb, -24.0f, 12.0f)) * allPolarity;
         float allPanL, allPanR;
         stereo_balance_gains(cp->pan, &allPanL, &allPanR);
         float chMixGain = cp->gain;
@@ -832,8 +833,9 @@ void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outL, float *outR, int32_t 
                     v->envElapsed += 1.0;
                     env *= relGain;
 
-                    // Per-layer gain & pan
-                    float lGain = db_to_lin(lp->gainTrimDb) * v->velocityGain * env;
+                    // Per-layer polarity, gain & pan
+                    float lPolarity = lp->invertPolarity ? -1.0f : 1.0f;
+                    float lGain = db_to_lin(lp->gainTrimDb) * v->velocityGain * env * lPolarity;
                     float lPanL, lPanR;
                     stereo_balance_gains(lp->pan, &lPanL, &lPanR);
                     sL *= lGain * lPanL;
@@ -911,7 +913,7 @@ void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outL, float *outR, int32_t 
                 }
             }
 
-            // Channel ALL Gain + ALL Pan
+            // Channel ALL Polarity + ALL Gain + ALL Pan
             sumL *= allEnvGain * allTrimGain * allPanL;
             sumR *= allEnvGain * allTrimGain * allPanR;
 

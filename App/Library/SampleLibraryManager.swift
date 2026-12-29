@@ -359,9 +359,13 @@ final class SampleLibraryManager: ObservableObject {
         }
     }
 
-    /// Indexes a freshly rendered one-shot inside `DrumbaState/InternalSamples/` with optional custom user tags
+    /// Indexes a freshly rendered one-shot inside `DrumbaState/InternalSamples/` with shared Default Acoustic Tags + Custom User Tags
     @discardableResult
-    func registerInternalOneShot(at fileURL: URL, userTags: [String]) -> SampleItem? {
+    func registerInternalOneShot(
+        at fileURL: URL,
+        autoTags selectedAutoTags: [AcousticTag] = [],
+        userTags: [String]
+    ) -> SampleItem? {
         ensureInternalFolderEntry()
 
         var resolvedTags: [String] = []
@@ -370,6 +374,9 @@ final class SampleLibraryManager: ObservableObject {
                 resolvedTags.append(clean)
             }
         }
+
+        let explicitRoleTags = selectedAutoTags.filter { $0.category == .type }
+        let explicitGalaxy = explicitRoleTags.compactMap(\.preferredGalaxy).first
 
         let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let size = Int64(vals?.fileSize ?? 0)
@@ -381,18 +388,26 @@ final class SampleLibraryManager: ObservableObject {
             ? String(fullPath.dropFirst(rootPath.count + 1))
             : fileURL.lastPathComponent
 
-        guard let analyzed = analyzer.analyze(
+        guard var analyzed = analyzer.analyze(
             fileURL: fileURL,
             folderID: Self.internalSamplesFolderID,
             relativePath: relPath,
             fileSize: size,
             modifiedAt: modDate,
             inheritedUserTags: resolvedTags,
-            manualGalaxyOverride: nil,
+            manualGalaxyOverride: explicitGalaxy,
             useFilenameHints: useFilenameHints
         ) else {
             lastLibraryError = "Saved WAV, but analysis failed for \(fileURL.lastPathComponent)."
             return nil
+        }
+
+        if !selectedAutoTags.isEmpty {
+            analyzed.autoTags = Self.mergeExplicitAutoTags(selectedAutoTags, onto: analyzed.autoTags)
+        }
+        if let explicitGalaxy {
+            analyzed.galaxy = explicitGalaxy
+            analyzed.manualGalaxyOverride = explicitGalaxy
         }
 
         samples.removeAll { Self.isInternalFolder($0.folderID) && $0.relativePath == relPath }
@@ -409,6 +424,42 @@ final class SampleLibraryManager: ObservableObject {
         scanStatusText = "Saved \"\(analyzed.displayTitle)\""
         saveIndexAtomic()
         return analyzed
+    }
+
+    private static func mergeExplicitAutoTags(_ chosen: [AcousticTag], onto detected: [AcousticTag]) -> [AcousticTag] {
+        var result = detected
+        let chosenSet = Set(chosen)
+
+        let chosenTypes = chosen.filter { $0.category == .type }
+        if !chosenTypes.isEmpty {
+            result.removeAll { $0.category == .type }
+            for tag in chosenTypes.reversed() {
+                if !result.contains(tag) {
+                    result.insert(tag, at: 0)
+                }
+            }
+        }
+
+        let opposingPairs: [(AcousticTag, AcousticTag)] = [
+            (.dry, .reverb),
+            (.short, .long),
+            (.hiFi, .loFi),
+            (.mono, .stereo)
+        ]
+        for (a, b) in opposingPairs {
+            if chosenSet.contains(a) && !chosenSet.contains(b) {
+                result.removeAll { $0 == b }
+            } else if chosenSet.contains(b) && !chosenSet.contains(a) {
+                result.removeAll { $0 == a }
+            }
+        }
+
+        for tag in chosen where tag.category != .type {
+            if !result.contains(tag) {
+                result.append(tag)
+            }
+        }
+        return result
     }
 
     // MARK: - Manual Move to Galaxy (Locked Across Rescans)

@@ -84,6 +84,12 @@ final class AudioEngine: ObservableObject {
     private static let spectrumBarCount: Int = DrumbaConstants.spectrumBarCount
     private static let waveformBinCount: Int = DrumbaConstants.waveformBinCount
 
+    private struct WaveformBinData {
+        let absPeaks: [Float]
+        let mins: [Float]
+        let maxs: [Float]
+    }
+
     private let storage: KitStorage
     private let attachHardwareOutput: Bool
     private let dsp: OpaquePointer
@@ -384,9 +390,11 @@ final class AudioEngine: ObservableObject {
         for i in 0..<Self.channelCount {
             let oldBuf = channels[i].slots[0].layers[0].rawBuffer
             let starter = makeSyntheticSample(for: i, format: starterFormat)
+            let wave = Self.computeWaveformData(from: starter, binCount: Self.waveformBinCount)
             channels[i].slots[0].layers[0].rawBuffer = starter
-            channels[i].slots[0].layers[0].waveformBins =
-                Self.computeWaveformBins(from: starter, binCount: Self.waveformBinCount)
+            channels[i].slots[0].layers[0].waveformBins = wave.absPeaks
+            channels[i].slots[0].layers[0].waveformMinBins = wave.mins
+            channels[i].slots[0].layers[0].waveformMaxBins = wave.maxs
             pushLayerSampleToDSP(channelIndex: i, slot: .main, layerIndex: 0)
             pushLayerParamsToDSP(channelIndex: i, slot: .main, layerIndex: 0)
             retireBuffer(oldBuf)
@@ -443,6 +451,7 @@ final class AudioEngine: ObservableObject {
         p.pitchEnabled = layer.pitchEnabled
         p.loopEnabled = layer.loopEnabled
         p.reverseEnabled = layer.reverseEnabled
+        p.invertPolarity = layer.invertPolarity
         p.oneShotEnabled = layer.loopEnabled ? false : layer.oneShotEnabled
         p.trimStart = Float(layer.trimStart)
         p.trimEnd = Float(layer.trimEnd)
@@ -581,6 +590,7 @@ final class AudioEngine: ObservableObject {
         if scope == .all {
             chParams.allGainDb = ch.allGainDb
             chParams.pan = min(max(ch.pan, -1.0), 1.0)
+            chParams.allInvertPolarity = ch.allInvertPolarity
             chParams.allAttackMs = Float(ch.allAttackMs)
             chParams.allHoldMs = Float(ch.allHoldMs)
             chParams.allDecayMs = Float(ch.allDecayMs)
@@ -600,6 +610,7 @@ final class AudioEngine: ObservableObject {
         } else {
             chParams.allGainDb = 0.0
             chParams.pan = 0.0
+            chParams.allInvertPolarity = false
             chParams.allIsFullDecay = true
             chParams.allEqEnabled = false
         }
@@ -789,6 +800,21 @@ final class AudioEngine: ObservableObject {
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
         let clamped = min(max(value, -1.0), 1.0)
         channels[channelIndex].slots[slot.rawValue].layers[layerIndex].pan = abs(clamped) < 0.02 ? 0.0 : clamped
+        pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
+        scheduleAutosave()
+    }
+
+    func toggleChannelAllPolarity(channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        channels[channelIndex].allInvertPolarity.toggle()
+        applyMixStates()
+        scheduleAutosave()
+    }
+
+    func toggleLayerPolarity(channelIndex: Int, slot: AuditionSlot, layerIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count,
+              layerIndex >= 0, layerIndex < Self.layerCount else { return }
+        channels[channelIndex].slots[slot.rawValue].layers[layerIndex].invertPolarity.toggle()
         pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         scheduleAutosave()
     }
@@ -1339,6 +1365,8 @@ final class AudioEngine: ObservableObject {
             syntheticStarterIndex: layer.syntheticStarterIndex,
             rawBuffer: layer.rawBuffer,
             waveformBins: layer.waveformBins,
+            waveformMinBins: layer.waveformMinBins,
+            waveformMaxBins: layer.waveformMaxBins,
             trimStart: layer.trimStart,
             trimEnd: layer.trimEnd,
             loopStart: layer.loopStart,
@@ -1350,6 +1378,7 @@ final class AudioEngine: ObservableObject {
         )
         let settingsData = LayerSettingsData(
             eqEnabled: layer.eqEnabled,
+            invertPolarity: layer.invertPolarity,
             gainTrimDb: layer.gainTrimDb,
             pan: layer.pan,
             lowShelfFreq: layer.lowShelfFreq,
@@ -1401,6 +1430,8 @@ final class AudioEngine: ObservableObject {
             channels[channelIndex].slots[sIdx].layers[layerIndex].syntheticStarterIndex = s.syntheticStarterIndex
             channels[channelIndex].slots[sIdx].layers[layerIndex].rawBuffer = s.rawBuffer
             channels[channelIndex].slots[sIdx].layers[layerIndex].waveformBins = s.waveformBins
+            channels[channelIndex].slots[sIdx].layers[layerIndex].waveformMinBins = s.waveformMinBins
+            channels[channelIndex].slots[sIdx].layers[layerIndex].waveformMaxBins = s.waveformMaxBins
             channels[channelIndex].slots[sIdx].layers[layerIndex].trimStart = s.trimStart
             channels[channelIndex].slots[sIdx].layers[layerIndex].trimEnd = s.trimEnd
             channels[channelIndex].slots[sIdx].layers[layerIndex].loopStart = s.loopStart
@@ -1417,6 +1448,7 @@ final class AudioEngine: ObservableObject {
 
         if (scope == .settings || scope == .soundAndSettings), let cfg = clipboard.settings {
             channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = cfg.eqEnabled
+            channels[channelIndex].slots[sIdx].layers[layerIndex].invertPolarity = cfg.invertPolarity
             channels[channelIndex].slots[sIdx].layers[layerIndex].gainTrimDb = cfg.gainTrimDb
             channels[channelIndex].slots[sIdx].layers[layerIndex].pan = cfg.pan
             channels[channelIndex].slots[sIdx].layers[layerIndex].lowShelfFreq = cfg.lowShelfFreq
@@ -1449,6 +1481,8 @@ final class AudioEngine: ObservableObject {
         if soundChanged {
             if channels[channelIndex].slots[sIdx].layers[layerIndex].rawBuffer == nil {
                 channels[channelIndex].slots[sIdx].layers[layerIndex].waveformBins = []
+                channels[channelIndex].slots[sIdx].layers[layerIndex].waveformMinBins = []
+                channels[channelIndex].slots[sIdx].layers[layerIndex].waveformMaxBins = []
             }
             pushLayerSampleToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
             retireBuffer(oldBuf)
@@ -1717,7 +1751,7 @@ final class AudioEngine: ObservableObject {
         )
 
         MainActor.assumeIsolated {
-            self.previewBus.audition(sample: previewStub, fileURL: fileURL, forcePlay: true)
+            self.previewBus.audition(sample: previewStub, fileURL: fileURL, forcePlay: true, bypassShaping: true)
         }
     }
 
@@ -1782,6 +1816,7 @@ final class AudioEngine: ObservableObject {
             layer.loopEnd = s.loopEnd
             layer.loopEnabled = s.loopEnabled
             layer.reverseEnabled = s.reverseEnabled
+            layer.invertPolarity = s.invertPolarity
             layer.gainTrimDb = min(max(s.gainTrimDb, -24.0), 12.0)
             layer.pan = min(max(s.pan, -1.0), 1.0)
             layer.pitchSemitones = min(max(s.pitchSemitones, -12.0), 12.0)
@@ -1815,15 +1850,21 @@ final class AudioEngine: ObservableObject {
             if let rel = s.relativeSampleFile {
                 let sampleURL = storage.sampleFileURL(for: rel)
                 if let buf = readAudioFile(at: sampleURL) {
+                    let wave = Self.computeWaveformData(from: buf, binCount: Self.waveformBinCount)
                     layer.rawBuffer = buf
-                    layer.waveformBins = Self.computeWaveformBins(from: buf, binCount: Self.waveformBinCount)
+                    layer.waveformBins = wave.absPeaks
+                    layer.waveformMinBins = wave.mins
+                    layer.waveformMaxBins = wave.maxs
                 } else {
                     layer.isEnabled = false
                 }
             } else if let starterIdx = layer.syntheticStarterIndex {
                 if let buf = makeSyntheticSample(for: starterIdx, format: starterFormat) {
+                    let wave = Self.computeWaveformData(from: buf, binCount: Self.waveformBinCount)
                     layer.rawBuffer = buf
-                    layer.waveformBins = Self.computeWaveformBins(from: buf, binCount: Self.waveformBinCount)
+                    layer.waveformBins = wave.absPeaks
+                    layer.waveformMinBins = wave.mins
+                    layer.waveformMaxBins = wave.maxs
                 }
             }
 
@@ -1837,6 +1878,7 @@ final class AudioEngine: ObservableObject {
         if targetSlot == .main {
             channels[targetChIdx].allGainDb = min(max(savedCh.allGainDb, -24.0), 12.0)
             channels[targetChIdx].pan = min(max(savedCh.pan, -1.0), 1.0)
+            channels[targetChIdx].allInvertPolarity = savedCh.allInvertPolarity
             channels[targetChIdx].allAttackMs = min(max(savedCh.allAttackMs, 0.0), 5000.0)
             channels[targetChIdx].allHoldMs = min(max(savedCh.allHoldMs, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
             channels[targetChIdx].allDecayMs = (kitState.schemaVersion < 7 && savedCh.allDecayMs >= 29_995.0)
@@ -1953,6 +1995,7 @@ final class AudioEngine: ObservableObject {
             rebuilt[chIdx].isMuted = savedCh.isMuted
             rebuilt[chIdx].isSoloed = savedCh.isSoloed
             rebuilt[chIdx].envelopeLocked = savedCh.envelopeLocked
+            rebuilt[chIdx].allInvertPolarity = savedCh.allInvertPolarity
             rebuilt[chIdx].allAttackMs = min(max(savedCh.allAttackMs, 0.0), 5000.0)
             rebuilt[chIdx].allHoldMs = min(max(savedCh.allHoldMs, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
 
@@ -2008,6 +2051,7 @@ final class AudioEngine: ObservableObject {
                     layer.loopEnd = s.loopEnd
                     layer.loopEnabled = s.loopEnabled
                     layer.reverseEnabled = s.reverseEnabled
+                    layer.invertPolarity = s.invertPolarity
                     layer.gainTrimDb = min(max(s.gainTrimDb, -24.0), 12.0)
                     layer.pan = min(max(s.pan, -1.0), 1.0)
                     layer.pitchSemitones = min(max(s.pitchSemitones, -12.0), 12.0)
@@ -2042,8 +2086,11 @@ final class AudioEngine: ObservableObject {
                     if let rel = s.relativeSampleFile {
                         let sampleURL = storage.sampleFileURL(for: rel)
                         if let buf = readAudioFile(at: sampleURL) {
+                            let wave = Self.computeWaveformData(from: buf, binCount: Self.waveformBinCount)
                             layer.rawBuffer = buf
-                            layer.waveformBins = Self.computeWaveformBins(from: buf, binCount: Self.waveformBinCount)
+                            layer.waveformBins = wave.absPeaks
+                            layer.waveformMinBins = wave.mins
+                            layer.waveformMaxBins = wave.maxs
                         } else {
                             missingFiles.append(s.sampleName)
                             layer.isEnabled = false
@@ -2052,8 +2099,11 @@ final class AudioEngine: ObservableObject {
                         }
                     } else if let starterIdx = layer.syntheticStarterIndex {
                         if let buf = makeSyntheticSample(for: starterIdx, format: starterFormat) {
+                            let wave = Self.computeWaveformData(from: buf, binCount: Self.waveformBinCount)
                             layer.rawBuffer = buf
-                            layer.waveformBins = Self.computeWaveformBins(from: buf, binCount: Self.waveformBinCount)
+                            layer.waveformBins = wave.absPeaks
+                            layer.waveformMinBins = wave.mins
+                            layer.waveformMaxBins = wave.maxs
                         }
                     }
 
@@ -2546,6 +2596,7 @@ final class AudioEngine: ObservableObject {
             params.chokeGroup = Int32(ch.chokeGroup ?? 0)
             params.outputBus = Int32(ch.outputBus)
             params.monoRetrigger = ch.slots[globalAuditionSlot.rawValue].monoRetrigger
+            params.allInvertPolarity = ch.allInvertPolarity
 
             params.allAttackMs = Float(ch.allAttackMs)
             params.allHoldMs = Float(ch.allHoldMs)
@@ -2569,24 +2620,40 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    // MARK: - Waveform Preview Extraction & Native-Rate WAV Loading
+    // MARK: - Signed Waveform Preview Extraction & Native-Rate WAV Loading
 
-    private static func computeWaveformBins(from buffer: AVAudioPCMBuffer?, binCount: Int) -> [Float] {
+    private static func computeWaveformData(from buffer: AVAudioPCMBuffer?, binCount: Int) -> WaveformBinData {
         guard let buffer = buffer,
               let data = buffer.floatChannelData?[0],
-              buffer.frameLength > 0 else { return [] }
-        let total = Int(buffer.frameLength)
-        let samplesPerBin = max(1, total / binCount)
-        var result: [Float] = []
-        result.reserveCapacity(binCount)
-        for i in 0..<binCount {
-            let start = i * samplesPerBin
-            let end = min(total, start + samplesPerBin)
-            var peak: Float = 0.0
-            if start < end { vDSP_maxmgv(data.advanced(by: start), 1, &peak, vDSP_Length(end - start)) }
-            result.append(min(1.0, peak))
+              buffer.frameLength > 0,
+              binCount > 0 else {
+            return WaveformBinData(absPeaks: [], mins: [], maxs: [])
         }
-        return result
+        let total = Int(buffer.frameLength)
+        var absPeaks: [Float] = []
+        var mins: [Float] = []
+        var maxs: [Float] = []
+        absPeaks.reserveCapacity(binCount)
+        mins.reserveCapacity(binCount)
+        maxs.reserveCapacity(binCount)
+
+        for i in 0..<binCount {
+            let start = min(total - 1, (i * total) / binCount)
+            let end = min(total, max(start + 1, ((i + 1) * total) / binCount))
+            var lo: Float = 0.0
+            var hi: Float = 0.0
+            let len = vDSP_Length(end - start)
+            let ptr = data.advanced(by: start)
+            vDSP_minv(ptr, 1, &lo, len)
+            vDSP_maxv(ptr, 1, &hi, len)
+            let clampedLo = min(max(lo, -1.0), 1.0)
+            let clampedHi = min(max(hi, -1.0), 1.0)
+            let peak = max(fabsf(clampedLo), fabsf(clampedHi))
+            absPeaks.append(min(1.0, peak))
+            mins.append(clampedLo)
+            maxs.append(clampedHi)
+        }
+        return WaveformBinData(absPeaks: absPeaks, mins: mins, maxs: maxs)
     }
 
     private func readAudioFile(at url: URL) -> AVAudioPCMBuffer? {
@@ -2640,9 +2707,11 @@ final class AudioEngine: ObservableObject {
         guard let loaded = readAudioFile(at: localURL) else { return }
 
         let oldBuf = channels[chIdx].slots[sIdx].layers[lIdx].rawBuffer
+        let wave = Self.computeWaveformData(from: loaded, binCount: Self.waveformBinCount)
         channels[chIdx].slots[sIdx].layers[lIdx].rawBuffer = loaded
-        channels[chIdx].slots[sIdx].layers[lIdx].waveformBins =
-            Self.computeWaveformBins(from: loaded, binCount: Self.waveformBinCount)
+        channels[chIdx].slots[sIdx].layers[lIdx].waveformBins = wave.absPeaks
+        channels[chIdx].slots[sIdx].layers[lIdx].waveformMinBins = wave.mins
+        channels[chIdx].slots[sIdx].layers[lIdx].waveformMaxBins = wave.maxs
         channels[chIdx].slots[sIdx].layers[lIdx].relativeSampleFile = localURL.lastPathComponent
         channels[chIdx].slots[sIdx].layers[lIdx].syntheticStarterIndex = nil
         channels[chIdx].slots[sIdx].layers[lIdx].sampleName = url.lastPathComponent
@@ -2650,6 +2719,7 @@ final class AudioEngine: ObservableObject {
         channels[chIdx].slots[sIdx].layers[lIdx].trimEnd = 1.0
         channels[chIdx].slots[sIdx].layers[lIdx].loopStart = 0.0
         channels[chIdx].slots[sIdx].layers[lIdx].loopEnd = 1.0
+        channels[chIdx].slots[sIdx].layers[lIdx].invertPolarity = false
         channels[chIdx].slots[sIdx].layers[lIdx].isEnabled = true
 
         if !channels[chIdx].envelopeLocked {
@@ -2672,7 +2742,7 @@ final class AudioEngine: ObservableObject {
         toChannel channelIndex: Int,
         slot: AuditionSlot,
         layerIndex: Int,
-        applyPreviewSettings: Bool,
+        applyPreviewSettings: Bool = true,
         previewSettings: BrowserPreviewSettings
     ) {
         guard channelIndex >= 0, channelIndex < channels.count,
@@ -2720,6 +2790,16 @@ final class AudioEngine: ObservableObject {
                 channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfFreq = 8500.0
                 channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfGain = 0.0
                 channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfHardCut = false
+            }
+
+            if previewSettings.isAhdActive {
+                channels[channelIndex].slots[sIdx].layers[layerIndex].attackMs =
+                    min(max(previewSettings.attackMs, 0.0), 500.0)
+                channels[channelIndex].slots[sIdx].layers[layerIndex].holdMs =
+                    min(max(previewSettings.holdMs, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
+                channels[channelIndex].slots[sIdx].layers[layerIndex].decayMs = previewSettings.isFullDecay
+                    ? ChannelLayer.fullDecaySentinelMs
+                    : min(max(previewSettings.decayMs, 5.0), ChannelLayer.fullDecaySentinelMs)
             }
         } else {
             channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones = 0.0

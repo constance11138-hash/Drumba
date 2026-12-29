@@ -27,6 +27,7 @@ typedef struct {
     bool pitchEnabled;
     bool loopEnabled;
     bool reverseEnabled;
+    bool invertPolarity;
     bool oneShotEnabled;
 
     float trimStart;
@@ -65,6 +66,7 @@ typedef struct {
     int32_t chokeGroup;   // 0 = none, 1..4 = group
     int32_t outputBus;    // 0..15 (AUv3 multi-out ready)
     bool monoRetrigger;
+    bool allInvertPolarity;
 
     // Non-destructive ALL AHD envelope (gates summed L1-L4 bus)
     float allAttackMs;

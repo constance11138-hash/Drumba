@@ -94,6 +94,8 @@ struct LayerSoundData {
     var syntheticStarterIndex: Int?
     var rawBuffer: AVAudioPCMBuffer?
     var waveformBins: [Float]
+    var waveformMinBins: [Float] = []
+    var waveformMaxBins: [Float] = []
     var trimStart: Double
     var trimEnd: Double
     var loopStart: Double
@@ -106,6 +108,7 @@ struct LayerSoundData {
 
 struct LayerSettingsData {
     var eqEnabled: Bool
+    var invertPolarity: Bool = false
     var gainTrimDb: Float
     var pan: Float
     var lowShelfFreq: Float
@@ -155,6 +158,8 @@ struct ChannelLayer {
     var syntheticStarterIndex: Int? = nil
     var rawBuffer: AVAudioPCMBuffer? = nil
     var waveformBins: [Float] = []
+    var waveformMinBins: [Float] = []
+    var waveformMaxBins: [Float] = []
 
     var isEnabled: Bool = false
     var isSoloed: Bool = false
@@ -167,6 +172,7 @@ struct ChannelLayer {
     var loopEnd: Double = 1.0
     var loopEnabled: Bool = false
     var reverseEnabled: Bool = false
+    var invertPolarity: Bool = false
     var gainTrimDb: Float = 0.0
     var pan: Float = 0.0
     var pitchSemitones: Float = 0.0
@@ -286,6 +292,7 @@ struct DrumChannel: Identifiable {
     var isMuted: Bool = false
     var isSoloed: Bool = false
     var envelopeLocked: Bool = false
+    var allInvertPolarity: Bool = false
 
     // Non-destructive ALL AHD envelope (gates summed 4-layer bus)
     var allAttackMs: Double = 0.0
@@ -456,7 +463,7 @@ enum DrumbaMath {
     }
 }
 
-// MARK: - Codable Save State Schema v7 (Backward-Compatible with v1–v6)
+// MARK: - Codable Save State Schema v7 (Backward-Compatible with v1–v7)
 
 struct LayerState: Codable {
     var sampleName: String
@@ -475,6 +482,7 @@ struct LayerState: Codable {
     var loopEnd: Double
     var loopEnabled: Bool
     var reverseEnabled: Bool
+    var invertPolarity: Bool
     var gainTrimDb: Float
     var pan: Float
     var pitchSemitones: Float
@@ -522,6 +530,7 @@ struct LayerState: Codable {
         self.loopEnd = layer.loopEnd
         self.loopEnabled = layer.loopEnabled
         self.reverseEnabled = layer.reverseEnabled
+        self.invertPolarity = layer.invertPolarity
         self.gainTrimDb = layer.gainTrimDb
         self.pan = layer.pan
         self.pitchSemitones = layer.pitchSemitones
@@ -562,6 +571,7 @@ struct LayerState: Codable {
         self.loopEnd = try c.decodeIfPresent(Double.self, forKey: .loopEnd) ?? self.trimEnd
         self.loopEnabled = try c.decodeIfPresent(Bool.self, forKey: .loopEnabled) ?? false
         self.reverseEnabled = try c.decodeIfPresent(Bool.self, forKey: .reverseEnabled) ?? false
+        self.invertPolarity = try c.decodeIfPresent(Bool.self, forKey: .invertPolarity) ?? false
         self.gainTrimDb = try c.decodeIfPresent(Float.self, forKey: .gainTrimDb) ?? 0.0
         self.pan = try c.decodeIfPresent(Float.self, forKey: .pan) ?? 0.0
         self.pitchSemitones = try c.decodeIfPresent(Float.self, forKey: .pitchSemitones) ?? 0.0
@@ -655,6 +665,7 @@ struct ChannelState: Codable {
     var isMuted: Bool
     var isSoloed: Bool
     var envelopeLocked: Bool
+    var allInvertPolarity: Bool
     var allAttackMs: Double
     var allHoldMs: Double
     var allDecayMs: Double
@@ -684,6 +695,7 @@ struct ChannelState: Codable {
         self.isMuted = ch.isMuted
         self.isSoloed = ch.isSoloed
         self.envelopeLocked = ch.envelopeLocked
+        self.allInvertPolarity = ch.allInvertPolarity
         self.allAttackMs = ch.allAttackMs
         self.allHoldMs = ch.allHoldMs
         self.allDecayMs = ch.allDecayMs
@@ -720,6 +732,7 @@ struct ChannelState: Codable {
         self.isMuted = try c.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
         self.isSoloed = try c.decodeIfPresent(Bool.self, forKey: .isSoloed) ?? false
         self.envelopeLocked = try c.decodeIfPresent(Bool.self, forKey: .envelopeLocked) ?? false
+        self.allInvertPolarity = try c.decodeIfPresent(Bool.self, forKey: .allInvertPolarity) ?? false
         self.allAttackMs = try c.decodeIfPresent(Double.self, forKey: .allAttackMs) ?? 0.0
         self.allHoldMs = try c.decodeIfPresent(Double.self, forKey: .allHoldMs) ?? 0.0
         self.allDecayMs = try c.decodeIfPresent(Double.self, forKey: .allDecayMs) ?? DrumChannel.fullAllDecaySentinelMs
