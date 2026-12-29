@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 struct InstrumentView: View {
     @ObservedObject var audio: AudioEngine
     @Binding var showSaveKitSheet: Bool
+    @Binding var showSoundBrowser: Bool
+    @Binding var browserTab: BrowserLibraryTab
 
     @StateObject private var sampleLibrary = SampleLibraryManager()
 
@@ -13,7 +15,6 @@ struct InstrumentView: View {
     @State private var importTarget: ImportTarget? = nil
     @State private var showVelocityZonesSheet = false
     @State private var showAuditionManager = false
-    @State private var showSoundBrowser = false
 
     // Multi-touch hold modifiers
     @State private var isChannelSoloHeld = false
@@ -98,6 +99,7 @@ struct InstrumentView: View {
                     audio: audio,
                     library: sampleLibrary,
                     previewBus: audio.previewBus,
+                    activeTab: $browserTab,
                     onClose: {
                         withAnimation(.easeOut(duration: 0.14)) {
                             showSoundBrowser = false
@@ -371,6 +373,7 @@ struct InstrumentView: View {
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     actionButton("Sounds") {
+                        browserTab = .oneShots
                         withAnimation(.easeOut(duration: 0.15)) {
                             showSoundBrowser = true
                         }
@@ -393,21 +396,6 @@ struct InstrumentView: View {
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.green)
                             .lineLimit(1)
-                    }
-
-                    Button(action: {}) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 12))
-                            Text("TRACK FX")
-                                .font(.system(size: 12, weight: .bold))
-                        }
-                        .foregroundColor(amber)
-                        .padding(.horizontal, 14)
-                        .frame(height: 34)
-                        .background(Color(red: 0.20, green: 0.15, blue: 0.09))
-                        .cornerRadius(7)
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(amber.opacity(0.85), lineWidth: 1))
                     }
                 }
 

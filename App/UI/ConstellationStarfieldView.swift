@@ -15,6 +15,29 @@ enum ConstellationViewStyle: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+// MARK: - Milky Way Signature Palette (6 Intermingled Drum Kit Galaxy Tints)
+
+enum MilkyWayPalette {
+    static let rgb: [(Float, Float, Float)] = [
+        (0.86, 0.78, 0.62), // Warm Gold-Silver
+        (0.96, 0.46, 0.22), // Ember Orange
+        (0.28, 0.80, 0.98), // Ice Cyan
+        (0.84, 0.40, 0.96), // Violet Magenta
+        (0.26, 0.88, 0.72), // Mint Teal
+        (0.94, 0.56, 0.62)  // Soft Rose Amber
+    ]
+
+    static func tuple(for index: Int) -> (Float, Float, Float) {
+        let safe = abs(index) % rgb.count
+        return rgb[safe]
+    }
+
+    static func color(for index: Int) -> Color {
+        let t = tuple(for: index)
+        return Color(red: Double(t.0), green: Double(t.1), blue: Double(t.2))
+    }
+}
+
 // MARK: - Core Motion Gyro Parallax Sensor (20 Hz Lock-Free)
 
 private final class GyroParallaxSensor: @unchecked Sendable {
@@ -83,7 +106,7 @@ private final class GyroParallaxSensor: @unchecked Sendable {
     }
 }
 
-// MARK: - 3D Camera Rig & Shared Projected Star Cache
+// MARK: - 3D Camera Rig & Shared Projected Item Cache
 
 private struct BackgroundDustStar {
     let x: Double
@@ -99,6 +122,14 @@ private struct ProjectedStar {
     let depth: Double
     let scale: Double
     let isInteractive: Bool
+}
+
+private struct ProjectedKitNode {
+    let index: Int          // kit index in macro view, or channelIndex (0..15) in inspect view
+    let screenPt: CGPoint
+    let depth: Double
+    let scale: Double
+    let isActive: Bool
 }
 
 private final class StarfieldCameraRig {
@@ -122,11 +153,14 @@ private final class StarfieldCameraRig {
 
     var flareStartTime: TimeInterval = 0
     var flareTargetSampleID: UUID? = nil
+    var pulseStartTime: TimeInterval = 0
+    var pulseTargetIndex: Int? = nil
 
     var lastTickTime: TimeInterval = 0
     var lastEdgeAuditionTime: TimeInterval = 0
 
     var lastProjectedStars: [ProjectedStar] = []
+    var lastProjectedKitNodes: [ProjectedKitNode] = []
     var lastSunProj: (pt: CGPoint, depth: Double, scale: Double)? = nil
     var lastEffYaw: Double = 0
     var lastEffPitch: Double = 0.56
@@ -177,6 +211,20 @@ private final class StarfieldCameraRig {
                 goalYaw = 0.0
                 goalPitch = 0.56
             }
+        }
+        panOffset = .zero
+        isAnimatingCamera = true
+    }
+
+    func configureDrumKitGoal(isInspecting: Bool, resetAngles: Bool = true) {
+        goalTargetX = 0.0
+        goalTargetY = 0.0
+        goalTargetZ = 0.0
+        goalCamDist = isInspecting ? 1.48 : 2.02
+        goalInflation = isInspecting ? 1.0 : 0.0
+        if resetAngles {
+            goalYaw = 0.0
+            goalPitch = isInspecting ? 0.34 : 0.44
         }
         panOffset = .zero
         isAnimatingCamera = true
@@ -241,9 +289,9 @@ private final class StarfieldCameraRig {
     func effectiveFocalAndDist(zoomNorm: Double, size: CGSize) -> (focal: Double, dist: Double) {
         let baseFocal = Double(size.width) * 0.60
         if galaxyInflation > 0.5 {
-            let dolly = camDist * (1.0 - 0.62 * zoomNorm)
+            let dolly = camDist * (1.0 - 0.55 * zoomNorm)
             let focal = baseFocal * (1.0 + 0.95 * zoomNorm)
-            return (focal, max(0.22, dolly))
+            return (focal, max(0.24, dolly))
         } else {
             let dist = camDist * (1.0 - 0.24 * zoomNorm)
             let focal = baseFocal * pow(4.6, zoomNorm)
@@ -262,6 +310,18 @@ private final class StarfieldCameraRig {
             y: Double(anchor.y) + Double(item.normalizedY) * ySpread,
             z: Double(anchor.z) + Double(item.normalizedZ) * xzRadius
         )
+    }
+
+    /// Deterministic 16-channel spiral-arm star coordinates inside an inspected Milky Way drum kit
+    static func inspectChannelPosition3D(channelIndex: Int) -> (x: Double, y: Double, z: Double) {
+        let arm = channelIndex % 2
+        let step = Double(channelIndex / 2) / 7.0
+        let r = 0.17 + step * 0.56
+        let angle = Double(arm) * Double.pi + step * 2.35 + 0.35
+        let x = cos(angle) * r
+        let z = sin(angle) * r
+        let y = sin(Double(channelIndex) * 1.7) * 0.09
+        return (x, y, z)
     }
 
     func project(wx: Double, wy: Double, wz: Double, effYaw: Double, effPitch: Double, focal: Double, effDist: Double, size: CGSize) -> (pt: CGPoint, depth: Double, scale: Double)? {
@@ -314,16 +374,54 @@ private final class StarfieldCameraRig {
         lastProjectedStars = projected
         lastSunProj = project(wx: 0, wy: 0, wz: 0, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size)
     }
+
+    func projectDrumKits(
+        kits: [SavedKitSummary],
+        inspectedKit: SavedKitSummary?,
+        effYaw: Double,
+        effPitch: Double,
+        zoomNorm: Double,
+        size: CGSize
+    ) {
+        lastEffYaw = effYaw
+        lastEffPitch = effPitch
+        let (focal, effDist) = effectiveFocalAndDist(zoomNorm: zoomNorm, size: size)
+
+        var nodes: [ProjectedKitNode] = []
+
+        if let kit = inspectedKit {
+            nodes.reserveCapacity(DrumbaConstants.channelCount)
+            for chIdx in 0..<DrumbaConstants.channelCount {
+                let w = Self.inspectChannelPosition3D(channelIndex: chIdx)
+                guard let p = project(wx: w.x, wy: w.y, wz: w.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size) else { continue }
+                if p.pt.x < -48 || p.pt.x > size.width + 48 || p.pt.y < -48 || p.pt.y > size.height + 48 { continue }
+                let hasAudio = chIdx < kit.channelHasAudio.count ? kit.channelHasAudio[chIdx] : false
+                nodes.append(ProjectedKitNode(index: chIdx, screenPt: p.pt, depth: p.depth, scale: p.scale, isActive: hasAudio))
+            }
+        } else {
+            nodes.reserveCapacity(kits.count)
+            for idx in 0..<kits.count {
+                let kit = kits[idx]
+                guard let p = project(wx: Double(kit.posX), wy: Double(kit.posY), wz: Double(kit.posZ), effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size) else { continue }
+                if p.pt.x < -120 || p.pt.x > size.width + 120 || p.pt.y < -120 || p.pt.y > size.height + 120 { continue }
+                nodes.append(ProjectedKitNode(index: idx, screenPt: p.pt, depth: p.depth, scale: p.scale, isActive: true))
+            }
+        }
+
+        nodes.sort { $0.depth > $1.depth }
+        lastProjectedKitNodes = nodes
+        lastSunProj = nil
+    }
 }
 
-// MARK: - Primary 60 FPS Metal GPU Starfield Renderer (PIXEL Default + HD Mode + Thermal Guard)
+// MARK: - Shared 60 FPS Metal GPU Shader (Stars + Nebulae + Sun + Milky Way Spiral Galaxies)
 
 private struct MetalPointVertex {
     var positionNDC: SIMD2<Float>
     var pointSizePx: Float
-    var styleKind: Float    // 0 = star/dust, 1 = nebula cloud, 2 = central sun
+    var styleKind: Float    // 0 = star/dust, 1 = nebula cloud, 2 = central sun, 3 = tilted Milky Way spiral galaxy
     var color: SIMD4<Float>
-    var extra: SIMD4<Float> // x = coreWhiteMix, y = haloStrength, z = glintStrength, w = 0
+    var extra: SIMD4<Float> // style 0: (whiteMix, halo, glint, 0) | style 3: (tiltRad, flatness, isSelected, phaseSeed)
 }
 
 private let drumbaMetalShaderSource = """
@@ -368,6 +466,41 @@ fragment float4 drumbaStarFragment(
     float r = length(d);
     if (r > 1.0) { discard_fragment(); }
 
+    // 3: Tilted Milky Way Spiral Galaxy (Nap.jpg golden core + dual logarithmic dust arms)
+    if (in.styleKind > 2.5) {
+        float ca = cos(in.extra.x);
+        float sa = sin(in.extra.x);
+        float2 rot = float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
+        float2 disk = float2(rot.x, rot.y / max(in.extra.y, 0.28));
+        float dr = length(disk);
+        if (dr > 1.0) { discard_fragment(); }
+
+        float angle = atan2(disk.y, disk.x) + in.extra.w;
+        float twist = log(max(dr, 0.045)) * 3.7;
+        float armWave = cos(angle * 2.0 - twist);
+        float arms = pow(clamp(armWave * 0.5 + 0.5, 0.0, 1.0), 2.1);
+        float subWave = cos(angle * 4.0 - twist * 1.32 + 1.15);
+        float subArms = pow(clamp(subWave * 0.5 + 0.5, 0.0, 1.0), 3.0) * 0.42;
+
+        float dustNoise = fract(sin(dot(floor(disk * 38.0), float2(12.9898, 78.233))) * 43758.5453);
+        float sparkles = smoothstep(0.86, 0.99, dustNoise) * smoothstep(0.95, 0.16, dr) * (0.45 + 0.55 * arms);
+
+        float radialFade = exp(-dr * dr * 3.1) * smoothstep(1.0, 0.60, dr);
+        float armIntensity = (arms * 0.80 + subArms + 0.15) * radialFade;
+        float coreBulge = exp(-dr * dr * 15.0);
+        float innerCore = exp(-dr * dr * 46.0);
+
+        float3 warmGold = float3(1.0, 0.91, 0.68);
+        float3 hotWhite = float3(1.0, 0.99, 0.94);
+        float3 baseCol = mix(in.color.rgb, warmGold, clamp(coreBulge * 1.15, 0.0, 1.0));
+        baseCol = mix(baseCol, hotWhite, clamp(innerCore * 0.95 + sparkles * 0.72, 0.0, 1.0));
+
+        float selBoost = 1.0 + in.extra.z * 0.26;
+        float a = clamp((armIntensity * 0.95 + coreBulge * 0.90 + innerCore * 0.55 + sparkles * 0.42) * selBoost, 0.0, 1.0) * in.color.a;
+        return float4(baseCol * a, a);
+    }
+
+    // 2: Central Sun
     if (in.styleKind > 1.5 && in.styleKind < 2.5) {
         float core = smoothstep(0.42, 0.15, r);
         float corona = exp(-r * r * 4.0) * 0.68;
@@ -376,12 +509,14 @@ fragment float4 drumbaStarFragment(
         return float4(col * a, a);
     }
 
+    // 1: Interstellar Nebula Gas Cloud
     if (in.styleKind > 0.5 && in.styleKind < 1.5) {
         float cloud = exp(-r * r * 3.8);
         float a = cloud * in.color.a;
         return float4(in.color.rgb * a, a);
     }
 
+    // 0: Crisp Star + Halo + Optional 4-Point Glint
     float halo = exp(-r * r * 6.8) * in.extra.y;
     float body = smoothstep(0.36, 0.16, r);
     float innerWhite = smoothstep(0.20, 0.04, r) * in.extra.x;
@@ -398,6 +533,54 @@ fragment float4 drumbaStarFragment(
     return float4(col * a, a);
 }
 """
+
+private func configureMetalDrawableScale(_ uiView: MTKView, viewStyle: ConstellationViewStyle) {
+    let thermal = ProcessInfo.processInfo.thermalState
+    let isHot = (thermal == .serious || thermal == .critical)
+
+    let scale: CGFloat
+    if viewStyle == .pixel || isHot {
+        scale = 0.42
+        uiView.layer.magnificationFilter = .nearest
+        uiView.layer.minificationFilter = .nearest
+    } else {
+        let mem = ProcessInfo.processInfo.physicalMemory
+        scale = mem >= 7_500_000_000 ? UIScreen.main.scale : max(1.0, UIScreen.main.scale * 0.72)
+        uiView.layer.magnificationFilter = .linear
+        uiView.layer.minificationFilter = .linear
+    }
+
+    let bounds = uiView.bounds.size
+    if bounds.width > 1 && bounds.height > 1 {
+        let targetW = max(64, floor(bounds.width * scale))
+        let targetH = max(64, floor(bounds.height * scale))
+        if abs(uiView.drawableSize.width - targetW) > 0.5 || abs(uiView.drawableSize.height - targetH) > 0.5 {
+            uiView.drawableSize = CGSize(width: targetW, height: targetH)
+        }
+    }
+}
+
+private func buildDrumbaMetalPipeline(device: MTLDevice, pixelFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+    guard let library = try? device.makeLibrary(source: drumbaMetalShaderSource, options: nil),
+          let vFunc = library.makeFunction(name: "drumbaStarVertex"),
+          let fFunc = library.makeFunction(name: "drumbaStarFragment") else {
+        return nil
+    }
+    let desc = MTLRenderPipelineDescriptor()
+    desc.vertexFunction = vFunc
+    desc.fragmentFunction = fFunc
+    desc.colorAttachments[0].pixelFormat = pixelFormat
+    desc.colorAttachments[0].isBlendingEnabled = true
+    desc.colorAttachments[0].rgbBlendOperation = .add
+    desc.colorAttachments[0].alphaBlendOperation = .add
+    desc.colorAttachments[0].sourceRGBBlendFactor = .one
+    desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+    desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+    desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+    return try? device.makeRenderPipelineState(descriptor: desc)
+}
+
+// MARK: - One-Shots Metal GPU Renderer
 
 private struct ConstellationMetalCanvas: UIViewRepresentable {
     let camera: StarfieldCameraRig
@@ -450,30 +633,7 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
         c.isDraggingReticle = isDraggingReticle
         c.reticleNorm = reticleNorm
         c.onAuditionSample = onAuditionSample
-
-        let thermal = ProcessInfo.processInfo.thermalState
-        let isHot = (thermal == .serious || thermal == .critical)
-
-        let scale: CGFloat
-        if viewStyle == .pixel || isHot {
-            scale = 0.42
-            uiView.layer.magnificationFilter = .nearest
-            uiView.layer.minificationFilter = .nearest
-        } else {
-            let mem = ProcessInfo.processInfo.physicalMemory
-            scale = mem >= 7_500_000_000 ? UIScreen.main.scale : max(1.0, UIScreen.main.scale * 0.72)
-            uiView.layer.magnificationFilter = .linear
-            uiView.layer.minificationFilter = .linear
-        }
-
-        let bounds = uiView.bounds.size
-        if bounds.width > 1 && bounds.height > 1 {
-            let targetW = max(64, floor(bounds.width * scale))
-            let targetH = max(64, floor(bounds.height * scale))
-            if abs(uiView.drawableSize.width - targetW) > 0.5 || abs(uiView.drawableSize.height - targetH) > 0.5 {
-                uiView.drawableSize = CGSize(width: targetW, height: targetH)
-            }
-        }
+        configureMetalDrawableScale(uiView, viewStyle: viewStyle)
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
@@ -513,28 +673,9 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
         func setupMetal(device: MTLDevice, pixelFormat: MTLPixelFormat) {
             self.device = device
             self.commandQueue = device.makeCommandQueue()
-
-            do {
-                let library = try device.makeLibrary(source: drumbaMetalShaderSource, options: nil)
-                guard let vFunc = library.makeFunction(name: "drumbaStarVertex"),
-                      let fFunc = library.makeFunction(name: "drumbaStarFragment") else {
-                    DispatchQueue.main.async { self.onMetalFailed() }
-                    return
-                }
-                let desc = MTLRenderPipelineDescriptor()
-                desc.vertexFunction = vFunc
-                desc.fragmentFunction = fFunc
-                desc.colorAttachments[0].pixelFormat = pixelFormat
-                desc.colorAttachments[0].isBlendingEnabled = true
-                desc.colorAttachments[0].rgbBlendOperation = .add
-                desc.colorAttachments[0].alphaBlendOperation = .add
-                desc.colorAttachments[0].sourceRGBBlendFactor = .one
-                desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-                desc.colorAttachments[0].sourceAlphaBlendFactor = .one
-                desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-
-                self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
-            } catch {
+            if let ps = buildDrumbaMetalPipeline(device: device, pixelFormat: pixelFormat) {
+                self.pipelineState = ps
+            } else {
                 DispatchQueue.main.async { self.onMetalFailed() }
             }
         }
@@ -607,7 +748,6 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
             let isShipView = (focusedGalaxy != nil)
             let isPixel = (viewStyle == .pixel)
 
-            // 1. Deep-space dust stars
             for dust in camera.dustStars {
                 if let dp = camera.project(
                     wx: dust.x, wy: dust.y, wz: dust.z,
@@ -627,7 +767,6 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            // 2. Layered NASA Nebula Gas Clouds
             for galaxy in SampleGalaxy.allCases {
                 let a = galaxy.anchor3D
                 guard let gp = camera.project(
@@ -662,7 +801,6 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            // 3. Back-to-front 3D Stars interleaved with Central Sun
             let sunProj = camera.lastSunProj
             let sunDepth = sunProj?.depth ?? -999.0
             var sunDrawn = false
@@ -767,7 +905,374 @@ private struct ConstellationMetalCanvas: UIViewRepresentable {
     }
 }
 
-// MARK: - Two-View 3D Constellation Starfield (60 FPS Metal PIXEL/HD Default + Silent Emergency Canvas Fallback)
+// MARK: - Drum Kits Milky Way + 16-Channel Inspect Metal GPU Renderer (No Sections, No Sun)
+
+private struct DrumKitMetalCanvas: UIViewRepresentable {
+    let camera: StarfieldCameraRig
+    let gyro: GyroParallaxSensor
+    let kits: [SavedKitSummary]
+    let selectedKitName: String?
+    let inspectedKit: SavedKitSummary?
+    let selectedInspectChannel: Int
+    let viewStyle: ConstellationViewStyle
+    let zoomNorm: Double
+    let isDraggingReticle: Bool
+    let reticleNorm: CGPoint
+    let onHoverKit: (SavedKitSummary) -> Void
+    let onHoverChannel: (Int) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(camera: camera, gyro: gyro, onHoverKit: onHoverKit, onHoverChannel: onHoverChannel)
+    }
+
+    func makeUIView(context: Context) -> MTKView {
+        let view = MTKView()
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.layer.isOpaque = false
+        view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        view.colorPixelFormat = .bgra8Unorm
+        view.autoResizeDrawable = false
+        view.enableSetNeedsDisplay = false
+        view.isPaused = false
+        view.preferredFramesPerSecond = 60
+
+        if let device = MTLCreateSystemDefaultDevice() {
+            view.device = device
+            context.coordinator.setupMetal(device: device, pixelFormat: view.colorPixelFormat)
+        }
+        view.delegate = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ uiView: MTKView, context: Context) {
+        let c = context.coordinator
+        c.kits = kits
+        c.selectedKitName = selectedKitName
+        c.inspectedKit = inspectedKit
+        c.selectedInspectChannel = selectedInspectChannel
+        c.viewStyle = viewStyle
+        c.zoomNorm = zoomNorm
+        c.isDraggingReticle = isDraggingReticle
+        c.reticleNorm = reticleNorm
+        c.onHoverKit = onHoverKit
+        c.onHoverChannel = onHoverChannel
+        configureMetalDrawableScale(uiView, viewStyle: viewStyle)
+    }
+
+    final class Coordinator: NSObject, MTKViewDelegate {
+        let camera: StarfieldCameraRig
+        let gyro: GyroParallaxSensor
+        var kits: [SavedKitSummary] = []
+        var selectedKitName: String? = nil
+        var inspectedKit: SavedKitSummary? = nil
+        var selectedInspectChannel: Int = 0
+        var viewStyle: ConstellationViewStyle = .pixel
+        var zoomNorm: Double = 0
+        var isDraggingReticle: Bool = false
+        var reticleNorm: CGPoint = CGPoint(x: 0.5, y: 0.52)
+        var onHoverKit: (SavedKitSummary) -> Void
+        var onHoverChannel: (Int) -> Void
+
+        private var device: MTLDevice?
+        private var commandQueue: MTLCommandQueue?
+        private var pipelineState: MTLRenderPipelineState?
+        private var vertexBuffer: MTLBuffer?
+        private var vertexCapacity: Int = 0
+        private var vertices: [MetalPointVertex] = []
+
+        init(
+            camera: StarfieldCameraRig,
+            gyro: GyroParallaxSensor,
+            onHoverKit: @escaping (SavedKitSummary) -> Void,
+            onHoverChannel: @escaping (Int) -> Void
+        ) {
+            self.camera = camera
+            self.gyro = gyro
+            self.onHoverKit = onHoverKit
+            self.onHoverChannel = onHoverChannel
+            super.init()
+        }
+
+        func setupMetal(device: MTLDevice, pixelFormat: MTLPixelFormat) {
+            self.device = device
+            self.commandQueue = device.makeCommandQueue()
+            self.pipelineState = buildDrumbaMetalPipeline(device: device, pixelFormat: pixelFormat)
+        }
+
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+        func draw(in view: MTKView) {
+            guard let device = device,
+                  let queue = commandQueue,
+                  let pipeline = pipelineState,
+                  let drawable = view.currentDrawable,
+                  let passDesc = view.currentRenderPassDescriptor else { return }
+
+            let viewSize = view.bounds.size
+            guard viewSize.width > 1, viewSize.height > 1 else { return }
+
+            let drawableScale = Float(view.drawableSize.width / max(viewSize.width, 1))
+            let now = Date().timeIntervalSinceReferenceDate
+
+            let didEdgePan = camera.step(
+                now: now,
+                zoomNorm: zoomNorm,
+                isDraggingReticle: isDraggingReticle,
+                reticleNorm: reticleNorm,
+                canvasSize: viewSize
+            )
+            let gyroOff = gyro.readOffset()
+            let effYaw = camera.yaw + gyroOff.yaw
+            let effPitch = camera.pitch + gyroOff.pitch
+
+            camera.projectDrumKits(
+                kits: kits,
+                inspectedKit: inspectedKit,
+                effYaw: effYaw,
+                effPitch: effPitch,
+                zoomNorm: zoomNorm,
+                size: viewSize
+            )
+
+            if didEdgePan && isDraggingReticle && (now - camera.lastEdgeAuditionTime >= 0.08) {
+                let probe = CGPoint(x: reticleNorm.x * viewSize.width, y: reticleNorm.y * viewSize.height)
+                let maxDist: CGFloat = inspectedKit != nil ? 44 : 68
+                var bestNode: ProjectedKitNode? = nil
+                var bestDistSq = maxDist * maxDist
+                for n in camera.lastProjectedKitNodes {
+                    let dx = n.screenPt.x - probe.x
+                    let dy = n.screenPt.y - probe.y
+                    let dSq = dx * dx + dy * dy
+                    if dSq < bestDistSq {
+                        bestDistSq = dSq
+                        bestNode = n
+                    }
+                }
+                if let hit = bestNode {
+                    if inspectedKit != nil {
+                        if hit.index != selectedInspectChannel {
+                            camera.lastEdgeAuditionTime = now
+                            DispatchQueue.main.async { self.onHoverChannel(hit.index) }
+                        }
+                    } else if hit.index < kits.count, kits[hit.index].name != selectedKitName {
+                        camera.lastEdgeAuditionTime = now
+                        let picked = kits[hit.index]
+                        DispatchQueue.main.async { self.onHoverKit(picked) }
+                    }
+                }
+            }
+
+            let invW = Float(2.0 / viewSize.width)
+            let invH = Float(2.0 / viewSize.height)
+            @inline(__always)
+            func toNDC(_ pt: CGPoint) -> SIMD2<Float> {
+                SIMD2<Float>(Float(pt.x) * invW - 1.0, 1.0 - Float(pt.y) * invH)
+            }
+
+            vertices.removeAll(keepingCapacity: true)
+            let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: viewSize)
+            let isPixel = (viewStyle == .pixel)
+
+            // 1. Deep-space background dust stars
+            for dust in camera.dustStars {
+                if let dp = camera.project(
+                    wx: dust.x, wy: dust.y, wz: dust.z,
+                    effYaw: effYaw, effPitch: effPitch,
+                    focal: focal * 0.72, effDist: effDist + 1.2,
+                    size: viewSize
+                ) {
+                    if dp.pt.x < -10 || dp.pt.x > viewSize.width + 10 || dp.pt.y < -10 || dp.pt.y > viewSize.height + 10 { continue }
+                    let px = max(isPixel ? 1.5 : 2.0, Float(dust.radius * 3.0) * drawableScale)
+                    vertices.append(MetalPointVertex(
+                        positionNDC: toNDC(dp.pt),
+                        pointSizePx: px,
+                        styleKind: 0,
+                        color: SIMD4<Float>(1, 1, 1, Float(dust.alpha)),
+                        extra: SIMD4<Float>(0.9, 0.0, 0.0, 0)
+                    ))
+                }
+            }
+
+            if let kit = inspectedKit {
+                // 2A. INSPECT MODE: Subtle Milky Way backdrop + 16 Channel Stars (No Sun)
+                let kitTint = MilkyWayPalette.tuple(for: kit.colorIndex)
+                if let centerProj = camera.project(wx: 0, wy: 0, wz: 0, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: viewSize) {
+                    let backdropPx = min(max(Float(centerProj.scale * 1.45) * drawableScale, 110.0), 460.0)
+                    vertices.append(MetalPointVertex(
+                        positionNDC: toNDC(centerProj.pt),
+                        pointSizePx: backdropPx,
+                        styleKind: 3,
+                        color: SIMD4<Float>(kitTint.0, kitTint.1, kitTint.2, 0.26),
+                        extra: SIMD4<Float>(kit.tiltAngle * 0.5, 0.54, 0.0, Float(kit.colorIndex) * 1.1)
+                    ))
+                }
+
+                for node in camera.lastProjectedKitNodes {
+                    let chIdx = node.index
+                    let isSelected = (chIdx == selectedInspectChannel)
+                    let hasAudio = node.isActive
+                    let depthRatio = Float(min(max(1.48 / node.depth, 0.55), 1.75))
+
+                    let rgb: (Float, Float, Float) = {
+                        if isSelected { return (1.0, 0.78, 0.30) }
+                        if !hasAudio { return (0.45, 0.48, 0.54) }
+                        return chIdx < 8 ? kitTint : MilkyWayPalette.tuple(for: kit.colorIndex + 2)
+                    }()
+
+                    let alpha: Float = isSelected ? 1.0 : (hasAudio ? 0.92 : 0.32)
+                    let radiusPts: Float = isSelected ? 22.0 : (hasAudio ? 12.5 * depthRatio : 6.0 * depthRatio)
+                    let px = min(max(radiusPts * 2.0 * drawableScale, isPixel ? 4.0 : 6.0), 180.0)
+                    let glint: Float = isSelected ? 0.95 : (hasAudio && !isPixel ? 0.38 : 0.0)
+                    let halo: Float = isSelected ? 0.72 : (hasAudio ? 0.36 : 0.08)
+
+                    vertices.append(MetalPointVertex(
+                        positionNDC: toNDC(node.screenPt),
+                        pointSizePx: px,
+                        styleKind: 0,
+                        color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, alpha),
+                        extra: SIMD4<Float>(hasAudio ? 0.92 : 0.25, halo, glint, 0)
+                    ))
+                }
+            } else {
+                // 2B. MACRO VIEW: Full-Canvas Intermingled Milky Way Spiral Galaxies (No Sections, No Sun)
+                for node in camera.lastProjectedKitNodes {
+                    guard node.index < kits.count else { continue }
+                    let kit = kits[node.index]
+                    let isSelected = (kit.name == selectedKitName)
+                    let rgb = MilkyWayPalette.tuple(for: kit.colorIndex)
+
+                    let depthAlpha = Float(min(max(0.45 + 0.55 * (2.0 / node.depth), 0.42), 1.0))
+                    let basePts = Float(node.scale * (isSelected ? 0.40 : 0.34))
+                    let clampedPts = min(max(basePts, isSelected ? 72.0 : 54.0), 210.0)
+                    let px = min(clampedPts * 2.0 * drawableScale, 420.0)
+                    let flatness = Float(min(max(0.42 + abs(effPitch) * 0.25, 0.38), 0.72))
+                    let phaseSeed = Float(kit.colorIndex) * 1.37 + kit.tiltAngle * 2.2
+
+                    vertices.append(MetalPointVertex(
+                        positionNDC: toNDC(node.screenPt),
+                        pointSizePx: px,
+                        styleKind: 3,
+                        color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, isSelected ? 1.0 : depthAlpha),
+                        extra: SIMD4<Float>(kit.tiltAngle, flatness, isSelected ? 1.0 : 0.0, phaseSeed)
+                    ))
+                }
+            }
+
+            guard let cmdBuf = queue.makeCommandBuffer(),
+                  let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else { return }
+
+            if !vertices.isEmpty {
+                let needed = vertices.count
+                if vertexBuffer == nil || vertexCapacity < needed {
+                    let allocCount = max(needed, 512)
+                    vertexBuffer = device.makeBuffer(length: allocCount * MemoryLayout<MetalPointVertex>.stride, options: .storageModeShared)
+                    vertexCapacity = allocCount
+                }
+                if let vb = vertexBuffer {
+                    vertices.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            memcpy(vb.contents(), base, raw.count)
+                        }
+                    }
+                    encoder.setRenderPipelineState(pipeline)
+                    encoder.setVertexBuffer(vb, offset: 0, index: 0)
+                    encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: vertices.count)
+                }
+            }
+
+            encoder.endEncoding()
+            cmdBuf.present(drawable)
+            cmdBuf.commit()
+        }
+    }
+}
+
+// MARK: - Shared UI Subcomponents (VIEW Switcher, Compass Arc, Pan-Handle Reticle, Zoom Rail)
+
+private struct ConstellationViewStyleSwitcher: View {
+    @Binding var viewStyle: ConstellationViewStyle
+    let theme: DrumbaThemePalette
+
+    var body: some View {
+        VStack(spacing: 3) {
+            Text("VIEW")
+                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                .tracking(1.4)
+                .foregroundColor(.white.opacity(0.55))
+
+            HStack(spacing: 3) {
+                styleButton(.pixel, activeColor: theme.layerAccent)
+                styleButton(.hd, activeColor: theme.allAccent)
+            }
+            .padding(3)
+            .background(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.90))
+            .cornerRadius(8)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.18), lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.45), radius: 8)
+        }
+    }
+
+    private func styleButton(_ style: ConstellationViewStyle, activeColor: Color) -> some View {
+        let isActive = (viewStyle == style)
+        return Button {
+            viewStyle = style
+        } label: {
+            Text(style.rawValue)
+                .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
+                .foregroundColor(isActive ? .black : .white.opacity(0.74))
+                .frame(minWidth: 52, minHeight: 27)
+                .padding(.horizontal, 6)
+                .background(isActive ? activeColor : Color.white.opacity(0.05))
+                .cornerRadius(6)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(isActive ? activeColor : Color.white.opacity(0.08), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private func drawCompassHorizonArc(in ctx: inout GraphicsContext, canvasSize: CGSize, yawRad: Double, accentColor: Color) {
+    let arcW: CGFloat = 300
+    let arcH: CGFloat = 22
+    let ox = (canvasSize.width - arcW) * 0.5
+    let oy = canvasSize.height - arcH - 12
+
+    var arc = Path()
+    arc.move(to: CGPoint(x: ox + 10, y: oy + arcH - 4))
+    arc.addQuadCurve(to: CGPoint(x: ox + arcW - 10, y: oy + arcH - 4), control: CGPoint(x: ox + arcW * 0.5, y: oy - 6))
+    ctx.stroke(arc, with: .color(Color.white.opacity(0.18)), lineWidth: 1.0)
+
+    for step in -6...6 {
+        let t = Double(step + 6) / 12.0
+        let x = Double(ox + 10) + t * Double(arcW - 20)
+        let lift = 4.0 * t * (1.0 - t) * Double(arcH * 0.55)
+        let baseY = Double(oy + arcH - 4) - lift
+        let tickH: Double = (step % 3 == 0) ? 6.0 : 3.2
+        var tick = Path()
+        tick.move(to: CGPoint(x: x, y: baseY))
+        tick.addLine(to: CGPoint(x: x, y: baseY + tickH))
+        ctx.stroke(tick, with: .color(Color.white.opacity(step == 0 ? 0.55 : 0.22)), lineWidth: 1.0)
+    }
+
+    let yawDeg = yawRad * 180.0 / Double.pi
+    let normYaw = min(max((yawDeg + 90.0) / 180.0, 0.0), 1.0)
+    let pipX = Double(ox + 10) + normYaw * Double(arcW - 20)
+    let pipLift = 4.0 * normYaw * (1.0 - normYaw) * Double(arcH * 0.55)
+    let pipY = Double(oy + arcH - 4) - pipLift
+    ctx.fill(Path(ellipseIn: CGRect(x: pipX - 3.2, y: pipY - 3.2, width: 6.4, height: 6.4)), with: .color(accentColor))
+
+    let labelY = oy + arcH + 4
+    let leftLbl = Text("-90°").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.38))
+    let midText = abs(yawDeg) < 2.0 ? "0°" : String(format: "%+.0f°", yawDeg)
+    let midLbl = Text(midText).font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(abs(yawDeg) < 2.0 ? .white.opacity(0.52) : accentColor)
+    let rightLbl = Text("+90°").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.38))
+
+    ctx.draw(ctx.resolve(leftLbl), at: CGPoint(x: ox + 36, y: labelY), anchor: .center)
+    ctx.draw(ctx.resolve(midLbl), at: CGPoint(x: ox + arcW * 0.5, y: labelY), anchor: .center)
+    ctx.draw(ctx.resolve(rightLbl), at: CGPoint(x: ox + arcW - 36, y: labelY), anchor: .center)
+}
+
+// MARK: - One-Shots 3D Constellation Starfield (60 FPS Metal PIXEL/HD Default + Silent Emergency Canvas Fallback)
 
 struct ConstellationStarfieldView: View {
     let samples: [SampleItem]
@@ -829,7 +1334,6 @@ struct ConstellationStarfieldView: View {
                 )
 
                 if !useEmergencyCanvasFallback {
-                    // Primary 60 FPS Metal GPU Starfield (PIXEL default / HD secondary)
                     ConstellationMetalCanvas(
                         camera: camera,
                         gyro: gyro,
@@ -851,7 +1355,6 @@ struct ConstellationStarfieldView: View {
                     )
                     .allowsHitTesting(false)
 
-                    // Lightweight 20 FPS HUD Layer (Labels + Sun Flare + Compass + Floating Card)
                     TimelineView(.periodic(from: .now, by: 1.0 / 20.0)) { timeline in
                         let now = timeline.date.timeIntervalSinceReferenceDate
                         ZStack {
@@ -861,7 +1364,6 @@ struct ConstellationStarfieldView: View {
                     }
                     .allowsHitTesting(false)
                 } else {
-                    // Silent Emergency Canvas Fallback (only if Metal device is unavailable or crashed twice)
                     TimelineView(.periodic(from: .now, by: 1.0 / 24.0)) { timeline in
                         let now = timeline.date.timeIntervalSinceReferenceDate
                         let didEdgePan = camera.step(
@@ -899,13 +1401,12 @@ struct ConstellationStarfieldView: View {
                     panHandleReticle(at: reticlePt, size: size)
                 }
 
-                // Top Row: Galaxy Picker + Prominent "VIEW: PIXEL | HD" Switcher
                 VStack(spacing: 4) {
                     HStack(alignment: .top, spacing: 8) {
                         Spacer(minLength: 48)
                         galaxyPickerBar
                         Spacer(minLength: 8)
-                        viewStyleSwitcher
+                        ConstellationViewStyleSwitcher(viewStyle: $viewStyle, theme: theme)
                     }
                     .padding(.horizontal, 10)
                     .padding(.top, 8)
@@ -916,14 +1417,12 @@ struct ConstellationStarfieldView: View {
                     Spacer()
                 }
 
-                // Left-Edge Vertical Relative Logarithmic Zoom Rail
                 HStack {
                     zoomSliderRail
                         .padding(.leading, 10)
                     Spacer()
                 }
 
-                // Transparent Tap Zone Over Bottom Compass Arc to Re-Center 0°
                 VStack {
                     Spacer()
                     Color.clear
@@ -1067,52 +1566,6 @@ struct ConstellationStarfieldView: View {
         galaxyCounts = counts
     }
 
-    // MARK: - Prominent Top-Right "VIEW" Switcher (PIXEL Left Default | HD Right)
-
-    private var viewStyleSwitcher: some View {
-        VStack(spacing: 3) {
-            Text("VIEW")
-                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
-                .tracking(1.4)
-                .foregroundColor(.white.opacity(0.55))
-
-            HStack(spacing: 3) {
-                viewStyleButton(.pixel, activeColor: theme.layerAccent)
-                viewStyleButton(.hd, activeColor: theme.allAccent)
-            }
-            .padding(3)
-            .background(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.90))
-            .cornerRadius(8)
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.white.opacity(0.18), lineWidth: 1)
-            )
-            .shadow(color: Color.black.opacity(0.45), radius: 8)
-        }
-    }
-
-    private func viewStyleButton(_ style: ConstellationViewStyle, activeColor: Color) -> some View {
-        let isActive = (viewStyle == style)
-        return Button {
-            viewStyle = style
-        } label: {
-            Text(style.rawValue)
-                .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
-                .foregroundColor(isActive ? .black : .white.opacity(0.74))
-                .frame(minWidth: 52, minHeight: 27)
-                .padding(.horizontal, 6)
-                .background(isActive ? activeColor : Color.white.opacity(0.05))
-                .cornerRadius(6)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(isActive ? activeColor : Color.white.opacity(0.08), lineWidth: 1)
-                )
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Lightweight HUD Overlay for Metal Mode
-
     private func metalHudCanvas(size: CGSize, time: TimeInterval) -> some View {
         let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: size)
         return Canvas { ctx, canvasSize in
@@ -1127,8 +1580,6 @@ struct ConstellationStarfieldView: View {
             )
         }
     }
-
-    // MARK: - Silent Emergency Canvas Fallback
 
     private func emergencyCanvasStarfield(
         size: CGSize,
@@ -1240,7 +1691,7 @@ struct ConstellationStarfieldView: View {
             )
         }
 
-        // 2. Galaxy Labels (O(1) cached dictionary lookup)
+        // 2. Galaxy Labels (uses displayTitle -> "SNARES / CLAPS")
         for galaxy in SampleGalaxy.allCases {
             if focusedGalaxy == galaxy { continue }
             let a = galaxy.anchor3D
@@ -1253,51 +1704,14 @@ struct ConstellationStarfieldView: View {
             ) else { continue }
             if lp.pt.x < 40 || lp.pt.x > canvasSize.width - 40 || lp.pt.y < 54 || lp.pt.y > canvasSize.height - 32 { continue }
 
-            let labelText = Text("\(galaxy.rawValue)\(count > 0 && !isShipView ? " · \(count)" : "")")
+            let labelText = Text("\(galaxy.displayTitle)\(count > 0 && !isShipView ? " · \(count)" : "")")
                 .font(.system(size: isShipView ? 8.5 : 10.5, weight: .heavy, design: .rounded))
                 .foregroundColor(galaxy.midColor.opacity(isShipView ? 0.42 : (count > 0 ? 0.92 : 0.35)))
             ctx.draw(ctx.resolve(labelText), at: lp.pt, anchor: .center)
         }
 
         // 3. Bottom Subtle 180° Compass Horizon Arc
-        let arcW: CGFloat = 300
-        let arcH: CGFloat = 22
-        let ox = (canvasSize.width - arcW) * 0.5
-        let oy = canvasSize.height - arcH - 12
-
-        var arc = Path()
-        arc.move(to: CGPoint(x: ox + 10, y: oy + arcH - 4))
-        arc.addQuadCurve(to: CGPoint(x: ox + arcW - 10, y: oy + arcH - 4), control: CGPoint(x: ox + arcW * 0.5, y: oy - 6))
-        ctx.stroke(arc, with: .color(Color.white.opacity(0.18)), lineWidth: 1.0)
-
-        for step in -6...6 {
-            let t = Double(step + 6) / 12.0
-            let x = Double(ox + 10) + t * Double(arcW - 20)
-            let lift = 4.0 * t * (1.0 - t) * Double(arcH * 0.55)
-            let baseY = Double(oy + arcH - 4) - lift
-            let tickH: Double = (step % 3 == 0) ? 6.0 : 3.2
-            var tick = Path()
-            tick.move(to: CGPoint(x: x, y: baseY))
-            tick.addLine(to: CGPoint(x: x, y: baseY + tickH))
-            ctx.stroke(tick, with: .color(Color.white.opacity(step == 0 ? 0.55 : 0.22)), lineWidth: 1.0)
-        }
-
-        let yawDeg = camera.yaw * 180.0 / Double.pi
-        let normYaw = min(max((yawDeg + 90.0) / 180.0, 0.0), 1.0)
-        let pipX = Double(ox + 10) + normYaw * Double(arcW - 20)
-        let pipLift = 4.0 * normYaw * (1.0 - normYaw) * Double(arcH * 0.55)
-        let pipY = Double(oy + arcH - 4) - pipLift
-        ctx.fill(Path(ellipseIn: CGRect(x: pipX - 3.2, y: pipY - 3.2, width: 6.4, height: 6.4)), with: .color(theme.layerAccent))
-
-        let labelY = oy + arcH + 4
-        let leftLbl = Text("-90°").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.38))
-        let midText = abs(yawDeg) < 2.0 ? "0°" : String(format: "%+.0f°", yawDeg)
-        let midLbl = Text(midText).font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(abs(yawDeg) < 2.0 ? .white.opacity(0.52) : theme.layerAccent)
-        let rightLbl = Text("+90°").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.38))
-
-        ctx.draw(ctx.resolve(leftLbl), at: CGPoint(x: ox + 36, y: labelY), anchor: .center)
-        ctx.draw(ctx.resolve(midLbl), at: CGPoint(x: ox + arcW * 0.5, y: labelY), anchor: .center)
-        ctx.draw(ctx.resolve(rightLbl), at: CGPoint(x: ox + arcW - 36, y: labelY), anchor: .center)
+        drawCompassHorizonArc(in: &ctx, canvasSize: canvasSize, yawRad: camera.yaw, accentColor: theme.layerAccent)
     }
 
     private func drawCentralSun(in ctx: inout GraphicsContext, center: CGPoint, scale: Double, time: TimeInterval, isShipView: Bool) {
@@ -1347,7 +1761,7 @@ struct ConstellationStarfieldView: View {
                 .font(.system(size: 10, weight: .heavy, design: .rounded))
                 .tracking(0.5)
                 .foregroundColor(isActive ? color : .white.opacity(0.68))
-                .padding(.horizontal, 11)
+                .padding(.horizontal, 10)
                 .frame(height: 25)
                 .background(isActive ? color.opacity(0.18) : Color.clear)
                 .cornerRadius(6)
@@ -1564,7 +1978,7 @@ struct ConstellationStarfieldView: View {
     private var noMatchesOverlay: some View {
         VStack(spacing: 6) {
             Text("No One-Shots Match Current Filters").font(.system(size: 13, weight: .bold)).foregroundColor(.white)
-            Text("Adjust TAGS or TRAD ↔ WILD to show more stars.").font(.system(size: 11)).foregroundColor(.gray)
+            Text("Adjust TAGS to show more stars.").font(.system(size: 11)).foregroundColor(.gray)
         }
         .padding(16).background(Color.black.opacity(0.75)).cornerRadius(10)
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.15), lineWidth: 1))
@@ -1577,6 +1991,585 @@ struct ConstellationStarfieldView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 6).background(Color.black.opacity(0.84)).cornerRadius(8)
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.layerAccent.opacity(0.5), lineWidth: 1))
+    }
+}
+
+// MARK: - Drum Kits "Milky Way" Constellation + 16-Channel Inspect View (Intermingled, No Sections, No Sun)
+
+struct DrumKitConstellationView: View {
+    let kits: [SavedKitSummary]
+    let totalSavedKitCount: Int
+    let selectedKit: SavedKitSummary?
+    let inspectedKit: SavedKitSummary?
+    let inspectedKitState: KitState?
+    let selectedInspectChannel: Int
+    @Binding var viewStyle: ConstellationViewStyle
+    let gyroEnabled: Bool
+    let randomPulseTrigger: UUID
+
+    let onSelectKit: (SavedKitSummary) -> Void
+    let onEnterInspect: (SavedKitSummary) -> Void
+    let onExitInspect: () -> Void
+    let onSelectAndAuditionChannel: (Int) -> Void
+    let onRequestSaveKit: () -> Void
+
+    @State private var camera = StarfieldCameraRig()
+    @State private var gyro = GyroParallaxSensor()
+
+    @State private var zoomNorm: Double = 0.0
+    @State private var pinchBaseNorm: Double = 0.0
+
+    @State private var reticleNorm: CGPoint = CGPoint(x: 0.50, y: 0.52)
+    @State private var isDraggingReticle: Bool = false
+    @State private var reticleDragStartNorm: CGPoint = .zero
+    @State private var lastScrubTime: TimeInterval = 0
+
+    @State private var isOrbitingCamera: Bool = false
+    @State private var orbitStartYaw: Double = 0
+    @State private var orbitStartPitch: Double = 0
+
+    private let maxZoomFactor: Double = 6.0
+    private let handleOffset = CGSize(width: 28, height: 28)
+    private var theme: DrumbaThemePalette { DrumbaTheme.current }
+
+    private var displayedZoomFactor: Double {
+        pow(maxZoomFactor, zoomNorm)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let size = geo.size
+            let reticlePt = CGPoint(x: reticleNorm.x * size.width, y: reticleNorm.y * size.height)
+
+            ZStack {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.02, green: 0.022, blue: 0.032),
+                        Color(red: 0.032, green: 0.036, blue: 0.052),
+                        Color(red: 0.018, green: 0.02, blue: 0.03)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+
+                DrumKitMetalCanvas(
+                    camera: camera,
+                    gyro: gyro,
+                    kits: kits,
+                    selectedKitName: selectedKit?.name,
+                    inspectedKit: inspectedKit,
+                    selectedInspectChannel: selectedInspectChannel,
+                    viewStyle: viewStyle,
+                    zoomNorm: zoomNorm,
+                    isDraggingReticle: isDraggingReticle,
+                    reticleNorm: reticleNorm,
+                    onHoverKit: { kit in onSelectKit(kit) },
+                    onHoverChannel: { chIdx in onSelectAndAuditionChannel(chIdx) }
+                )
+                .allowsHitTesting(false)
+
+                TimelineView(.periodic(from: .now, by: 1.0 / 20.0)) { timeline in
+                    let now = timeline.date.timeIntervalSinceReferenceDate
+                    ZStack {
+                        kitHudCanvas(size: size, time: now)
+                        floatingInfoOverlay(size: size)
+                    }
+                }
+                .allowsHitTesting(false)
+
+                if totalSavedKitCount == 0 {
+                    emptyKitsOverlay
+                } else if kits.isEmpty && inspectedKit == nil {
+                    noMatchingKitsOverlay
+                }
+
+                if !kits.isEmpty || inspectedKit != nil {
+                    kitPanHandleReticle(at: reticlePt, size: size)
+                }
+
+                // Top Row: Inspect Navigation Pill (when inside a kit) + Prominent "VIEW: PIXEL | HD" Switcher
+                VStack(spacing: 4) {
+                    HStack(alignment: .top, spacing: 8) {
+                        if let activeInspect = inspectedKit {
+                            HStack(spacing: 8) {
+                                Button(action: onExitInspect) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "chevron.left")
+                                            .font(.system(size: 10.5, weight: .heavy))
+                                        Text("ALL KITS")
+                                            .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                                    }
+                                    .foregroundColor(.black)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 30)
+                                    .background(theme.layerAccent)
+                                    .cornerRadius(7)
+                                }
+                                .buttonStyle(.plain)
+
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(MilkyWayPalette.color(for: activeInspect.colorIndex))
+                                        .frame(width: 7, height: 7)
+                                    Text("INSPECTING: \(activeInspect.name)")
+                                        .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 30)
+                                .background(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.88))
+                                .cornerRadius(7)
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.16), lineWidth: 1))
+                            }
+                        }
+                        Spacer(minLength: 8)
+                        ConstellationViewStyleSwitcher(viewStyle: $viewStyle, theme: theme)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
+                    Spacer()
+                }
+
+                // Interactive Inspect Pill Floating Over Selected Milky Way (Macro Mode Only)
+                if inspectedKit == nil,
+                   let activeKit = selectedKit,
+                   let matchIdx = kits.firstIndex(where: { $0.name == activeKit.name }),
+                   let matchNode = camera.lastProjectedKitNodes.first(where: { $0.index == matchIdx }) {
+                    macroInspectActionButton(kit: activeKit, anchor: matchNode.screenPt, canvasSize: size)
+                }
+
+                HStack {
+                    zoomSliderRail
+                        .padding(.leading, 10)
+                    Spacer()
+                }
+
+                VStack {
+                    Spacer()
+                    Color.clear
+                        .frame(width: 260, height: 34)
+                        .contentShape(Rectangle())
+                        .onTapGesture { resetCamera() }
+                        .padding(.bottom, 2)
+                }
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                SpatialTapGesture()
+                    .onEnded { value in
+                        let pt = value.location
+                        let maxDist: CGFloat = inspectedKit != nil ? 48 : 80
+                        if let hit = findNearestNode(to: pt, maxDist: maxDist) {
+                            reticleNorm = CGPoint(
+                                x: min(max(hit.screenPt.x / max(size.width, 1), 0.06), 0.94),
+                                y: min(max(hit.screenPt.y / max(size.height, 1), 0.08), 0.92)
+                            )
+                            if inspectedKit != nil {
+                                onSelectAndAuditionChannel(hit.index)
+                            } else if hit.index < kits.count {
+                                onSelectKit(kits[hit.index])
+                            }
+                        }
+                    }
+            )
+            .simultaneousGesture(
+                TapGesture(count: 2).onEnded { resetCamera() }
+            )
+            .gesture(
+                DragGesture(minimumDistance: 6)
+                    .onChanged { drag in
+                        guard !isDraggingReticle else { return }
+                        if !isOrbitingCamera {
+                            isOrbitingCamera = true
+                            camera.isAnimatingCamera = false
+                            orbitStartYaw = camera.yaw
+                            orbitStartPitch = camera.pitch
+                        }
+                        let yawDelta = Double(drag.translation.width) / max(Double(size.width) * 0.42, 120.0) * (Double.pi * 0.5)
+                        let pitchDelta = Double(drag.translation.height) / max(Double(size.height) * 0.55, 120.0) * 0.85
+
+                        let clampedYaw = min(max(orbitStartYaw + yawDelta, -Double.pi * 0.5), Double.pi * 0.5)
+                        let clampedPitch = min(max(orbitStartPitch + pitchDelta, -0.35), 1.05)
+
+                        camera.yaw = clampedYaw
+                        camera.pitch = clampedPitch
+                        camera.goalYaw = clampedYaw
+                        camera.goalPitch = clampedPitch
+                    }
+                    .onEnded { _ in isOrbitingCamera = false }
+            )
+            .simultaneousGesture(
+                MagnificationGesture()
+                    .onChanged { value in
+                        let deltaNorm = log(max(Double(value), 0.1)) / log(maxZoomFactor) * 0.65
+                        let next = min(max(pinchBaseNorm + deltaNorm, 0.0), 1.0)
+                        zoomNorm = next
+                        camera.panOffset = camera.clampedPan(camera.panOffset, zoomNorm: next, size: size)
+                    }
+                    .onEnded { _ in pinchBaseNorm = zoomNorm }
+            )
+            .onChange(of: inspectedKit?.name) { _, newInspectName in
+                zoomNorm = 0.0
+                pinchBaseNorm = 0.0
+                camera.configureDrumKitGoal(isInspecting: newInspectName != nil, resetAngles: true)
+            }
+            .onChange(of: randomPulseTrigger) { _, _ in
+                camera.pulseStartTime = Date().timeIntervalSinceReferenceDate
+                if inspectedKit != nil {
+                    camera.pulseTargetIndex = selectedInspectChannel
+                    if let match = camera.lastProjectedKitNodes.first(where: { $0.index == selectedInspectChannel }) {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            reticleNorm = CGPoint(
+                                x: min(max(match.screenPt.x / max(size.width, 1), 0.06), 0.94),
+                                y: min(max(match.screenPt.y / max(size.height, 1), 0.08), 0.92)
+                            )
+                        }
+                    }
+                } else if let active = selectedKit,
+                          let idx = kits.firstIndex(where: { $0.name == active.name }) {
+                    camera.pulseTargetIndex = idx
+                    if let match = camera.lastProjectedKitNodes.first(where: { $0.index == idx }) {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            reticleNorm = CGPoint(
+                                x: min(max(match.screenPt.x / max(size.width, 1), 0.06), 0.94),
+                                y: min(max(match.screenPt.y / max(size.height, 1), 0.08), 0.92)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .clipped()
+        .onAppear {
+            camera.configureDrumKitGoal(isInspecting: inspectedKit != nil, resetAngles: true)
+            gyro.setEnabled(gyroEnabled)
+        }
+        .onDisappear { gyro.stop() }
+        .onChange(of: gyroEnabled) { _, enabled in gyro.setEnabled(enabled) }
+    }
+
+    private func kitHudCanvas(size: CGSize, time: TimeInterval) -> some View {
+        Canvas { ctx, canvasSize in
+            // 1. Labels for Milky Way Kits OR 16 Inspected Channel Stars
+            if let kit = inspectedKit {
+                for node in camera.lastProjectedKitNodes {
+                    let chIdx = node.index
+                    let isSel = (chIdx == selectedInspectChannel)
+                    let name = chIdx < kit.channelNames.count ? kit.channelNames[chIdx] : "CH \(chIdx + 1)"
+                    let hasAudio = node.isActive
+
+                    let pt = CGPoint(x: node.screenPt.x, y: node.screenPt.y - (isSel ? 20 : 15))
+                    if pt.x < 34 || pt.x > canvasSize.width - 34 || pt.y < 48 || pt.y > canvasSize.height - 34 { continue }
+
+                    let lbl = Text("\(chIdx + 1) \(name)")
+                        .font(.system(size: isSel ? 10.5 : 9, weight: isSel ? .heavy : .bold, design: .rounded))
+                        .foregroundColor(isSel ? theme.layerAccent : (hasAudio ? .white.opacity(0.86) : .gray.opacity(0.45)))
+                    ctx.draw(ctx.resolve(lbl), at: pt, anchor: .center)
+                }
+            } else {
+                for node in camera.lastProjectedKitNodes {
+                    guard node.index < kits.count else { continue }
+                    let kit = kits[node.index]
+                    let isSel = (kit.name == selectedKit?.name)
+                    let labelY = node.screenPt.y - min(max(CGFloat(node.scale * 0.22), 34), 68)
+                    if node.screenPt.x < 40 || node.screenPt.x > canvasSize.width - 40 || labelY < 48 || labelY > canvasSize.height - 34 { continue }
+
+                    let lbl = Text(kit.name.uppercased())
+                        .font(.system(size: isSel ? 11.5 : 10, weight: .heavy, design: .rounded))
+                        .foregroundColor(isSel ? theme.layerAccent : MilkyWayPalette.color(for: kit.colorIndex).opacity(0.92))
+                    ctx.draw(ctx.resolve(lbl), at: CGPoint(x: node.screenPt.x, y: labelY), anchor: .center)
+                }
+            }
+
+            // 2. Random Pulse Ring
+            let age = time - camera.pulseStartTime
+            if age >= 0 && age < 0.55,
+               let targetIdx = camera.pulseTargetIndex,
+               let match = camera.lastProjectedKitNodes.first(where: { $0.index == targetIdx }) {
+                let t = age / 0.55
+                let fade = 1.0 - t
+                let ringR = CGFloat(14.0 + t * 44.0)
+                ctx.stroke(
+                    Path(ellipseIn: CGRect(x: match.screenPt.x - ringR, y: match.screenPt.y - ringR, width: ringR * 2, height: ringR * 2)),
+                    with: .color(theme.layerAccent.opacity(fade * 0.85)),
+                    lineWidth: 2.0
+                )
+            }
+
+            // 3. Bottom Compass Horizon Arc
+            drawCompassHorizonArc(in: &ctx, canvasSize: canvasSize, yawRad: camera.yaw, accentColor: theme.layerAccent)
+        }
+    }
+
+    @ViewBuilder
+    private func floatingInfoOverlay(size: CGSize) -> some View {
+        if let kit = inspectedKit,
+           let match = camera.lastProjectedKitNodes.first(where: { $0.index == selectedInspectChannel }) {
+            let chName = selectedInspectChannel < kit.channelNames.count ? kit.channelNames[selectedInspectChannel] : "CH \(selectedInspectChannel + 1)"
+            let layerSummary: String = {
+                if let savedCh = inspectedKitState?.channels.first(where: { $0.id == selectedInspectChannel }),
+                   let mainSlot = savedCh.auditionSlots.first {
+                    let activeNames = mainSlot.layers
+                        .filter { $0.isEnabled && ($0.relativeSampleFile != nil || $0.syntheticStarterIndex != nil || $0.isSyntheticStarter) }
+                        .map(\.sampleName)
+                    if activeNames.isEmpty { return "Empty Channel" }
+                    return "\(activeNames.count)L · \(activeNames[0])"
+                }
+                return match.isActive ? "Loaded Channel" : "Empty Channel"
+            }()
+
+            let cardW: CGFloat = 204
+            let cardH: CGFloat = 46
+            let placeLeft = match.screenPt.x > size.width * 0.62
+            let placeAbove = match.screenPt.y > size.height * 0.66
+            let tx = placeLeft ? max(cardW * 0.5 + 54, match.screenPt.x - cardW * 0.5 - 28) : min(size.width - cardW * 0.5 - 12, match.screenPt.x + cardW * 0.5 + 44)
+            let ty = placeAbove ? max(cardH * 0.5 + 54, match.screenPt.y - cardH * 0.5 - 22) : min(size.height - cardH * 0.5 - 32, match.screenPt.y + cardH * 0.5 + 28)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("CH \(selectedInspectChannel + 1) · \(chName)")
+                    .font(.system(size: 10.5, weight: .heavy))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Text(layerSummary)
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(match.isActive ? theme.layerAccent : .gray)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(width: cardW, height: cardH, alignment: .leading)
+            .background(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.92))
+            .cornerRadius(8)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.layerAccent.opacity(0.65), lineWidth: 1.1))
+            .shadow(color: Color.black.opacity(0.55), radius: 8)
+            .position(x: tx, y: ty)
+        }
+    }
+
+    private func macroInspectActionButton(kit: SavedKitSummary, anchor: CGPoint, canvasSize: CGSize) -> some View {
+        let cardW: CGFloat = 196
+        let cardH: CGFloat = 68
+        let placeLeft = anchor.x > canvasSize.width * 0.62
+        let placeAbove = anchor.y > canvasSize.height * 0.64
+        let tx = placeLeft ? max(cardW * 0.5 + 54, anchor.x - cardW * 0.5 - 34) : min(canvasSize.width - cardW * 0.5 - 12, anchor.x + cardW * 0.5 + 48)
+        let ty = placeAbove ? max(cardH * 0.5 + 54, anchor.y - cardH * 0.5 - 22) : min(canvasSize.height - cardH * 0.5 - 36, anchor.y + cardH * 0.5 + 24)
+        let tagLine = kit.userTags.isEmpty ? "\(kit.activeChannelCount) Active Channels" : "\(kit.activeChannelCount) CH · \(kit.userTags.prefix(2).joined(separator: " · "))"
+
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(kit.name)
+                .font(.system(size: 11, weight: .heavy))
+                .foregroundColor(.white)
+                .lineLimit(1)
+            Text(tagLine)
+                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                .foregroundColor(MilkyWayPalette.color(for: kit.colorIndex))
+                .lineLimit(1)
+            Button {
+                onEnterInspect(kit)
+            } label: {
+                Text("INSPECT 16 CH")
+                    .font(.system(size: 9.5, weight: .heavy, design: .rounded))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 10)
+                    .frame(height: 22)
+                    .background(theme.layerAccent)
+                    .cornerRadius(5)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(width: cardW, height: cardH, alignment: .leading)
+        .background(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.92))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(MilkyWayPalette.color(for: kit.colorIndex).opacity(0.70), lineWidth: 1.1))
+        .shadow(color: Color.black.opacity(0.55), radius: 8)
+        .position(x: tx, y: ty)
+    }
+
+    private func findNearestNode(to pt: CGPoint, maxDist: CGFloat) -> ProjectedKitNode? {
+        var best: ProjectedKitNode? = nil
+        var bestDistSq = maxDist * maxDist
+        for n in camera.lastProjectedKitNodes {
+            let dx = n.screenPt.x - pt.x
+            let dy = n.screenPt.y - pt.y
+            let dSq = dx * dx + dy * dy
+            if dSq < bestDistSq {
+                bestDistSq = dSq
+                best = n
+            }
+        }
+        return best
+    }
+
+    private func resetCamera() {
+        camera.configureDrumKitGoal(isInspecting: inspectedKit != nil, resetAngles: true)
+    }
+
+    private func kitPanHandleReticle(at reticlePt: CGPoint, size: CGSize) -> some View {
+        let handleEnd = CGPoint(x: reticlePt.x + handleOffset.width, y: reticlePt.y + handleOffset.height)
+
+        return ZStack {
+            Canvas { ctx, _ in
+                let r: CGFloat = 16.0
+                ctx.stroke(Path(ellipseIn: CGRect(x: reticlePt.x - r, y: reticlePt.y - r, width: r * 2, height: r * 2)), with: .color(Color.white.opacity(0.86)), lineWidth: 1.4)
+
+                let b: CGFloat = 20.0
+                let tick: CGFloat = 5.5
+                var brackets = Path()
+                brackets.move(to: CGPoint(x: reticlePt.x - b, y: reticlePt.y - b + tick))
+                brackets.addLine(to: CGPoint(x: reticlePt.x - b, y: reticlePt.y - b))
+                brackets.addLine(to: CGPoint(x: reticlePt.x - b + tick, y: reticlePt.y - b))
+
+                brackets.move(to: CGPoint(x: reticlePt.x + b - tick, y: reticlePt.y - b))
+                brackets.addLine(to: CGPoint(x: reticlePt.x + b, y: reticlePt.y - b))
+                brackets.addLine(to: CGPoint(x: reticlePt.x + b, y: reticlePt.y - b + tick))
+
+                brackets.move(to: CGPoint(x: reticlePt.x - b, y: reticlePt.y + b - tick))
+                brackets.addLine(to: CGPoint(x: reticlePt.x - b, y: reticlePt.y + b))
+                brackets.addLine(to: CGPoint(x: reticlePt.x - b + tick, y: reticlePt.y + b))
+                ctx.stroke(brackets, with: .color(theme.layerAccent.opacity(0.95)), lineWidth: 1.4)
+
+                var stem = Path()
+                stem.move(to: CGPoint(x: reticlePt.x + 11.5, y: reticlePt.y + 11.5))
+                stem.addLine(to: handleEnd)
+                ctx.stroke(stem, with: .color(Color.white.opacity(0.9)), style: StrokeStyle(lineWidth: 5.0, lineCap: .round))
+                ctx.stroke(stem, with: .color(theme.layerAccent), style: StrokeStyle(lineWidth: 2.3, lineCap: .round))
+            }
+            .allowsHitTesting(false)
+
+            Circle()
+                .fill(isDraggingReticle ? theme.layerAccent.opacity(0.28) : Color.white.opacity(0.11))
+                .frame(width: 44, height: 44)
+                .overlay(Circle().stroke(isDraggingReticle ? theme.layerAccent : Color.white.opacity(0.55), lineWidth: 1.4))
+                .position(handleEnd)
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { drag in
+                            if !isDraggingReticle {
+                                isDraggingReticle = true
+                                reticleDragStartNorm = reticleNorm
+                            }
+                            let nx = reticleDragStartNorm.x + drag.translation.width / max(size.width, 1)
+                            let ny = reticleDragStartNorm.y + drag.translation.height / max(size.height, 1)
+                            reticleNorm = CGPoint(x: min(max(nx, 0.04), 0.96), y: min(max(ny, 0.06), 0.94))
+
+                            let probePt = CGPoint(x: reticleNorm.x * size.width, y: reticleNorm.y * size.height)
+                            let maxDist: CGFloat = inspectedKit != nil ? 44 : 74
+                            if let hit = findNearestNode(to: probePt, maxDist: maxDist) {
+                                let now = Date().timeIntervalSinceReferenceDate
+                                if inspectedKit != nil {
+                                    if hit.index != selectedInspectChannel && (now - lastScrubTime >= 0.075) {
+                                        lastScrubTime = now
+                                        onSelectAndAuditionChannel(hit.index)
+                                    }
+                                } else if hit.index < kits.count, kits[hit.index].name != selectedKit?.name {
+                                    lastScrubTime = now
+                                    onSelectKit(kits[hit.index])
+                                }
+                            }
+                        }
+                        .onEnded { _ in
+                            isDraggingReticle = false
+                            let probePt = CGPoint(x: reticleNorm.x * size.width, y: reticleNorm.y * size.height)
+                            let maxDist: CGFloat = inspectedKit != nil ? 52 : 84
+                            if let hit = findNearestNode(to: probePt, maxDist: maxDist) {
+                                withAnimation(.easeOut(duration: 0.12)) {
+                                    reticleNorm = CGPoint(
+                                        x: min(max(hit.screenPt.x / max(size.width, 1), 0.05), 0.95),
+                                        y: min(max(hit.screenPt.y / max(size.height, 1), 0.07), 0.93)
+                                    )
+                                }
+                                if inspectedKit != nil {
+                                    if hit.index != selectedInspectChannel {
+                                        onSelectAndAuditionChannel(hit.index)
+                                    }
+                                } else if hit.index < kits.count, kits[hit.index].name != selectedKit?.name {
+                                    onSelectKit(kits[hit.index])
+                                }
+                            }
+                        }
+                )
+        }
+    }
+
+    private var zoomSliderRail: some View {
+        VStack(spacing: 5) {
+            Text("ZOOM").font(.system(size: 8, weight: .heavy, design: .monospaced)).foregroundColor(.gray)
+            Text("6x").font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.65))
+
+            GeometryReader { railGeo in
+                let h = max(1, railGeo.size.height)
+                let thumbY = (1.0 - CGFloat(zoomNorm)) * h
+
+                ZStack {
+                    Capsule().fill(Color.white.opacity(0.14)).frame(width: 5)
+                    VStack {
+                        Spacer(minLength: 0)
+                        Capsule().fill(theme.layerAccent).frame(width: 5, height: max(4, CGFloat(zoomNorm) * h))
+                    }
+                    Circle().fill(Color.white).frame(width: 16, height: 16)
+                        .overlay(Circle().stroke(theme.layerAccent, lineWidth: 2))
+                        .position(x: railGeo.size.width * 0.5, y: min(max(thumbY, 8), h - 8))
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { drag in
+                            let t = 1.0 - min(max(Double(drag.location.y / h), 0.0), 1.0)
+                            zoomNorm = t
+                            pinchBaseNorm = t
+                            if t <= 0.01 { camera.panOffset = .zero }
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        zoomNorm = 0.0
+                        pinchBaseNorm = 0.0
+                        camera.panOffset = .zero
+                    }
+                }
+            }
+            .frame(width: 28, height: 132)
+
+            Text(displayedZoomFactor < 1.05 ? "1x" : String(format: "%.1fx", displayedZoomFactor))
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .foregroundColor(displayedZoomFactor > 1.05 ? theme.layerAccent : .white.opacity(0.65))
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 5)
+        .background(Color.black.opacity(0.45))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.10), lineWidth: 1))
+    }
+
+    private var emptyKitsOverlay: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "sparkles").font(.system(size: 28, weight: .semibold)).foregroundColor(theme.layerAccent)
+            Text("No Saved Drum Kits Yet").font(.system(size: 14, weight: .bold)).foregroundColor(.white)
+            Text("Save your current kit to launch your first Milky Way galaxy.").font(.system(size: 11.5)).foregroundColor(.gray)
+
+            Button(action: onRequestSaveKit) {
+                HStack(spacing: 6) {
+                    Image(systemName: "square.and.arrow.down")
+                    Text("Save Current Kit").font(.system(size: 12, weight: .bold))
+                }
+                .foregroundColor(.black).padding(.horizontal, 18).frame(height: 36).background(theme.layerAccent).cornerRadius(8)
+            }
+            .buttonStyle(.plain).padding(.top, 4)
+        }
+        .padding(22).background(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.92)).cornerRadius(12)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(theme.layerAccent.opacity(0.45), lineWidth: 1.2))
+    }
+
+    private var noMatchingKitsOverlay: some View {
+        VStack(spacing: 6) {
+            Text("No Drum Kits Match Selected Tags").font(.system(size: 13, weight: .bold)).foregroundColor(.white)
+            Text("Clear or adjust your Kit Tags to show all Milky Way galaxies.").font(.system(size: 11)).foregroundColor(.gray)
+        }
+        .padding(16).background(Color.black.opacity(0.75)).cornerRadius(10)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.15), lineWidth: 1))
     }
 }
 

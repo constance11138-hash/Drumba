@@ -6,6 +6,8 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var audio: AudioEngine
     @State private var showSaveKitSheet = false
+    @State private var showSoundBrowser = false
+    @State private var browserTab: BrowserLibraryTab = .oneShots
 
     // Temporary test-reference performance bar (flip to false or remove for final release)
     private let showDebugPerfBar = true
@@ -23,8 +25,13 @@ struct ContentView: View {
                 topHeaderBar
                 Rectangle().fill(Color.black.opacity(0.85)).frame(height: 1)
 
-                InstrumentView(audio: audio, showSaveKitSheet: $showSaveKitSheet)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                InstrumentView(
+                    audio: audio,
+                    showSaveKitSheet: $showSaveKitSheet,
+                    showSoundBrowser: $showSoundBrowser,
+                    browserTab: $browserTab
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .preferredColorScheme(.dark)
@@ -39,35 +46,9 @@ struct ContentView: View {
 
     private var topHeaderBar: some View {
         HStack(spacing: 10) {
-            // Flush-left Kit browser aligned symmetrically to the 176pt left sidebar column
-            Menu {
-                if !audio.savedKitNames.isEmpty {
-                    Section("Saved Kits") {
-                        ForEach(audio.savedKitNames, id: \.self) { name in
-                            Button {
-                                audio.loadKit(named: name)
-                            } label: {
-                                if audio.currentKitName == name {
-                                    Label(name, systemImage: "checkmark")
-                                } else {
-                                    Text(name)
-                                }
-                            }
-                        }
-                    }
-                    Divider()
-                }
-                Button {
-                    showSaveKitSheet = true
-                } label: {
-                    Label("Save / Manage Kits...", systemImage: "square.and.arrow.down")
-                }
-                Button(role: .destructive) {
-                    audio.resetToInitKit()
-                } label: {
-                    Label("Reset to Init Kit", systemImage: "arrow.counterclockwise")
-                }
-            } label: {
+            // Left Half: Read-Only Kit Name Reader + SAVE / LOAD + Floating Undo / Redo
+            HStack(spacing: 6) {
+                // Read-only Kit Name Display (no dropdown menu)
                 HStack(spacing: 6) {
                     Text("KIT:")
                         .font(.system(size: 10, weight: .bold))
@@ -76,42 +57,77 @@ struct ContentView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.white)
                         .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(amber.opacity(0.85))
+                    Spacer(minLength: 2)
                 }
                 .padding(.horizontal, 10)
-                .frame(width: 176, height: 34)
+                .frame(minWidth: 118, maxWidth: 152, minHeight: 34, maxHeight: 34)
                 .background(cardDark)
                 .cornerRadius(6)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
-            }
 
-            // Undo / Redo left edge aligns vertically with the center CH 1: KICK container border
-            HStack(spacing: 4) {
-                Button(action: {}) {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.gray)
-                        .frame(width: 32, height: 32)
+                Button {
+                    showSaveKitSheet = true
+                } label: {
+                    Text("SAVE")
+                        .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                        .foregroundColor(.white.opacity(0.92))
+                        .padding(.horizontal, 11)
+                        .frame(height: 34)
                         .background(cardDark)
                         .cornerRadius(6)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
                 }
-                Button(action: {}) {
-                    Image(systemName: "arrow.uturn.forward")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.gray)
-                        .frame(width: 32, height: 32)
-                        .background(cardDark)
+                .buttonStyle(.plain)
+
+                Button {
+                    browserTab = .drumKits
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showSoundBrowser = true
+                    }
+                } label: {
+                    Text("LOAD")
+                        .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                        .foregroundColor(amber)
+                        .padding(.horizontal, 11)
+                        .frame(height: 34)
+                        .background(Color(red: 0.20, green: 0.15, blue: 0.09))
                         .cornerRadius(6)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(amber.opacity(0.8), lineWidth: 1))
                 }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 8)
+
+                // Floating Undo / Redo centered between Kit controls and Edit / FX / Mixer
+                HStack(spacing: 4) {
+                    Button(action: {}) {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.gray)
+                            .frame(width: 32, height: 32)
+                            .background(cardDark)
+                            .cornerRadius(6)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: {}) {
+                        Image(systemName: "arrow.uturn.forward")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.gray)
+                            .frame(width: 32, height: 32)
+                            .background(cardDark)
+                            .cornerRadius(6)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer(minLength: 8)
             }
+            .frame(maxWidth: .infinity)
 
-            Spacer()
-
+            // Dead-Center Mode Tabs
             HStack(spacing: 2) {
                 headerTab("Edit", isActive: true)
                 headerTab("FX", isActive: false)
@@ -122,39 +138,68 @@ struct ContentView: View {
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
 
-            Spacer()
+            // Right Half: Perf Monitor + MIDI + Help + Wrench Menu
+            HStack(spacing: 8) {
+                Spacer(minLength: 4)
 
-            if showDebugPerfBar {
-                PerformanceMonitorBar(meters: audio.meters, amber: amber)
-            }
+                if showDebugPerfBar {
+                    PerformanceMonitorBar(meters: audio.meters, amber: amber)
+                }
 
-            VStack(spacing: 0) {
-                Text("MIDI")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.white)
-                Text("CH_10")
-                    .font(.system(size: 8, design: .monospaced))
+                VStack(spacing: 0) {
+                    Text("MIDI")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white)
+                    Text("CH_10")
+                        .font(.system(size: 8, design: .monospaced))
+                        .foregroundColor(.gray)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(cardDark)
+                .cornerRadius(6)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
+
+                Image(systemName: "questionmark.circle")
                     .foregroundColor(.gray)
+                    .frame(width: 32, height: 32)
+                    .background(cardDark)
+                    .cornerRadius(6)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
+
+                Menu {
+                    Button {
+                        showSaveKitSheet = true
+                    } label: {
+                        Label("Save Drum Kit...", systemImage: "square.and.arrow.down")
+                    }
+
+                    Button {
+                        browserTab = .drumKits
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            showSoundBrowser = true
+                        }
+                    } label: {
+                        Label("Load Drum Kit...", systemImage: "sparkles")
+                    }
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        audio.resetToInitKit()
+                    } label: {
+                        Label("Reset to Init Kit", systemImage: "arrow.counterclockwise")
+                    }
+                } label: {
+                    Image(systemName: "wrench.and.screwdriver")
+                        .foregroundColor(.gray)
+                        .frame(width: 32, height: 32)
+                        .background(cardDark)
+                        .cornerRadius(6)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
+                }
             }
-            .padding(.horizontal, 10)
-            .frame(height: 32)
-            .background(cardDark)
-            .cornerRadius(6)
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
-
-            Image(systemName: "questionmark.circle")
-                .foregroundColor(.gray)
-                .frame(width: 32, height: 32)
-                .background(cardDark)
-                .cornerRadius(6)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
-
-            Image(systemName: "wrench.and.screwdriver")
-                .foregroundColor(.gray)
-                .frame(width: 32, height: 32)
-                .background(cardDark)
-                .cornerRadius(6)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
+            .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)

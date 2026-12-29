@@ -163,6 +163,7 @@ static inline void stereo_balance_gains(float pan, float *outL, float *outR) {
 
 static inline void compute_clamped_region_bounds(
     const DrumbaLayerParams *lp,
+    bool reverseEnabled,
     int32_t frameCount,
     double *outStartF,
     double *outEndF,
@@ -170,8 +171,31 @@ static inline void compute_clamped_region_bounds(
     double *outLoopOutF
 ) {
     double fc = (double)(frameCount > 2 ? frameCount : 2);
-    double startF = (double)clampf_val(lp->trimStart, 0.0f, 0.98f) * fc;
-    double endF = (double)clampf_val(lp->trimEnd, 0.02f, 1.0f) * fc;
+    double trimS = (double)clampf_val(lp->trimStart, 0.0f, 0.98f);
+    double trimE = (double)clampf_val(lp->trimEnd, 0.02f, 1.0f);
+    double loopS = (double)clampf_val(lp->loopStart, 0.0f, 1.0f);
+    double loopE = (double)clampf_val(lp->loopEnd, 0.0f, 1.0f);
+
+    double startF;
+    double endF;
+    double loopInF;
+    double loopOutF;
+
+    if (reverseEnabled) {
+        // Screen left-to-right [0..1] maps to reversed buffer [fc..0] so START/END/LOOP stay locked to the reversed waveform
+        startF = (1.0 - trimE) * fc;
+        endF = (1.0 - trimS) * fc;
+        loopInF = (1.0 - loopE) * fc;
+        loopOutF = (1.0 - loopS) * fc;
+    } else {
+        startF = trimS * fc;
+        endF = trimE * fc;
+        loopInF = loopS * fc;
+        loopOutF = loopE * fc;
+    }
+
+    if (startF < 0.0) startF = 0.0;
+    if (endF > fc) endF = fc;
     if (endF <= startF + 2.0) {
         endF = fmin(fc, startF + 2.0);
         if (endF <= startF + 2.0) {
@@ -179,9 +203,6 @@ static inline void compute_clamped_region_bounds(
             endF = fc;
         }
     }
-
-    double loopInF = (double)clampf_val(lp->loopStart, 0.0f, 1.0f) * fc;
-    double loopOutF = (double)clampf_val(lp->loopEnd, 0.0f, 1.0f) * fc;
 
     if (loopInF < startF) loopInF = startF;
     if (loopOutF > endF) loopOutF = endF;
@@ -635,7 +656,7 @@ static void process_commands(DrumbaDSP *dsp) {
                 Voice *v = &dsp->voices[ch][l][idx];
 
                 double startF = 0.0, endF = 0.0, loopInF = 0.0, loopOutF = 0.0;
-                compute_clamped_region_bounds(lp, sr->frameCount, &startF, &endF, &loopInF, &loopOutF);
+                compute_clamped_region_bounds(lp, lp->reverseEnabled, sr->frameCount, &startF, &endF, &loopInF, &loopOutF);
 
                 double pitchRatio = lp->pitchEnabled ? pow(2.0, (double)lp->pitchSemitones / 12.0) : 1.0;
                 double rate = (sr->sampleRate / dsp->sampleRate) * pitchRatio;
@@ -651,7 +672,7 @@ static void process_commands(DrumbaDSP *dsp) {
                 v->endFrame = endF;
                 v->loopStartFrame = loopInF;
                 v->loopEndFrame = loopOutF;
-                v->readPos = lp->reverseEnabled ? (endF - 1.0) : startF;
+                v->readPos = lp->reverseEnabled ? fmax(startF, endF - 1.0) : startF;
                 v->rate = rate;
                 v->velocityGain = cmd.velocityGain;
                 v->envElapsed = 0.0;
@@ -704,7 +725,7 @@ void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outL, float *outR, int32_t 
                 const DrumbaSampleRef *sr = &dsp->layerSamples[ch][v->slot][l];
                 if (sr->left && sr->frameCount > 0) {
                     compute_clamped_region_bounds(
-                        lp, sr->frameCount,
+                        lp, v->reverseEnabled, sr->frameCount,
                         &v->startFrame, &v->endFrame,
                         &v->loopStartFrame, &v->loopEndFrame
                     );

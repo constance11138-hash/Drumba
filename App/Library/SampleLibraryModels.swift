@@ -1,6 +1,15 @@
 import Foundation
 import SwiftUI
 
+// MARK: - Top-Level Browser Library Mode (Drum Kits vs One-Shots)
+
+enum BrowserLibraryTab: String, CaseIterable, Identifiable, Sendable {
+    case drumKits = "DRUM KITS"
+    case oneShots = "ONE-SHOTS"
+
+    var id: String { rawValue }
+}
+
 // MARK: - Constellation Galaxy Families
 
 enum SampleGalaxy: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -12,10 +21,18 @@ enum SampleGalaxy: String, CaseIterable, Codable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
+    /// Display label in space & menus (keeps Codable rawValue "SNARES" intact for v3 cache compatibility)
+    var displayTitle: String {
+        switch self {
+        case .snares: return "SNARES / CLAPS"
+        default:      return rawValue
+        }
+    }
+
     var shortPickerLabel: String {
         switch self {
         case .kicks:      return "KICKS"
-        case .snares:     return "SNARES"
+        case .snares:     return "SNARES / CLAPS"
         case .hiHats:     return "HI-HATS"
         case .percussion: return "PERCUSSION"
         case .fxOthers:   return "FX"
@@ -43,7 +60,7 @@ enum SampleGalaxy: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
-    /// Fast linear RGB tuples for Metal GPU vertex buffers (zero Color conversion overhead)
+    /// Fast linear RGB tuples for Metal GPU vertex buffers
     var coreRGB: (Float, Float, Float) {
         switch self {
         case .kicks:      return (1.00, 0.91, 0.76)
@@ -147,7 +164,7 @@ enum AcousticTag: String, CaseIterable, Codable, Identifiable, Hashable, Sendabl
     }
 }
 
-// MARK: - Traditional <-> Wild Filter Mode
+// MARK: - Traditional <-> Wild Filter Mode (Retained Internally as .all Default)
 
 enum TraditionalWildMode: String, CaseIterable, Codable, Identifiable, Sendable {
     case all = "TRAD ↔ WILD"
@@ -322,7 +339,7 @@ struct SampleItem: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
-// MARK: - Persistent Library Cache Container (Schema v3 Triggers One-Time 808/Folder Fix Re-Index)
+// MARK: - Persistent Library Cache Container
 
 struct SampleLibraryIndex: Codable, Sendable {
     static let currentSchemaVersion = 3

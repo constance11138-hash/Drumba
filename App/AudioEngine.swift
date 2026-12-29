@@ -93,6 +93,8 @@ final class AudioEngine: ObservableObject {
     @Published private(set) var bpm: Double = 133.0
     @Published private(set) var currentKitName: String = "SONG KIT"
     @Published private(set) var savedKitNames: [String] = []
+    @Published private(set) var savedKitSummaries: [SavedKitSummary] = []
+    @Published private(set) var kitTagCatalog: KitTagCatalog = KitTagCatalog()
     @Published private(set) var clipboard = LayerClipboard()
 
     private static let defaultNames = [
@@ -126,6 +128,7 @@ final class AudioEngine: ObservableObject {
         smoothedBars = [Float](repeating: 0.0, count: Self.spectrumBarCount)
 
         storage.ensureDirectories()
+        kitTagCatalog = storage.loadKitTagCatalog()
         setupChannels()
 
         if attachHardwareOutput {
@@ -163,9 +166,10 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    // MARK: - AUv3 / Direct Host Render Bridge
+    // MARK: - AUv3 / Direct Host Render Bridge & Rolling Backup Telemetry
 
     var dspHandle: OpaquePointer { dsp }
+    var sessionRollingBackupCount: Int { storage.sessionBackupCount() }
 
     func prepareForHostRender(sampleRate: Double, maxFrames: Int32) {
         activeSampleRate = sampleRate
@@ -603,7 +607,7 @@ final class AudioEngine: ObservableObject {
         setChannelAllDecay(DrumChannel.fullAllDecaySentinelMs, channelIndex: channelIndex)
     }
 
-    // MARK: - Independent ALL 3-Band Pre-EQ (5th EQ per Channel — Full-Spectrum 20 Hz - 20 kHz)
+    // MARK: - Independent ALL 3-Band Pre-EQ (5th EQ per Channel)
 
     func setChannelAllEQEnabled(_ enabled: Bool, channelIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
@@ -821,7 +825,6 @@ final class AudioEngine: ObservableObject {
         channels[channelIndex].slots[sIdx].layers[layerIndex].oneShotEnabled = enabled
         channels[channelIndex].slots[sIdx].layers[layerIndex].preLoopOneShotEnabled = enabled
         if enabled && wasLooping {
-            // Switching Gate -> One-Shot while Loop is ON turns Loop OFF & fades out any active loop
             drumba_dsp_release_channel(dsp, Int32(channelIndex), 0)
             channels[channelIndex].slots[sIdx].layers[layerIndex].loopEnabled = false
         }
@@ -836,7 +839,6 @@ final class AudioEngine: ObservableObject {
         var layer = channels[channelIndex].slots[sIdx].layers[layerIndex]
         if enabled {
             if !layer.loopEnabled {
-                // Save current One-Shot / Gate state before auto-engaging Gate
                 layer.preLoopOneShotEnabled = layer.oneShotEnabled
             }
             layer.loopEnabled = true
@@ -848,7 +850,6 @@ final class AudioEngine: ObservableObject {
                 drumba_dsp_release_channel(dsp, Int32(channelIndex), 0)
             }
             layer.loopEnabled = false
-            // Restore previous trigger mode (One-Shot or Gate)
             layer.oneShotEnabled = layer.preLoopOneShotEnabled
             channels[channelIndex].slots[sIdx].layers[layerIndex] = layer
         }
@@ -1009,7 +1010,7 @@ final class AudioEngine: ObservableObject {
         pushSlotToDSP(channelIndex: dst.channelIndex, slot: dst.slot)
         for buf in oldDstBuffers { retireBuffer(buf) }
         showStatus(statusText)
-        scheduleAutosave()
+        saveSessionImmediateAsync()
     }
 
     func moveSlot(from src: AuditionSlotRef, to dst: AuditionSlotRef) {
@@ -1035,7 +1036,7 @@ final class AudioEngine: ObservableObject {
         pushSlotToDSP(channelIndex: a.channelIndex, slot: a.slot)
         pushSlotToDSP(channelIndex: b.channelIndex, slot: b.slot)
         showStatus("Swapped \(shortRefLabel(a)) ⇄ \(shortRefLabel(b))")
-        scheduleAutosave()
+        saveSessionImmediateAsync()
     }
 
     func clearSlot(_ ref: AuditionSlotRef) {
@@ -1046,7 +1047,7 @@ final class AudioEngine: ObservableObject {
         pushSlotToDSP(channelIndex: ref.channelIndex, slot: ref.slot)
         for buf in oldBuffers { retireBuffer(buf) }
         showStatus("Cleared \(shortRefLabel(ref))")
-        scheduleAutosave()
+        saveSessionImmediateAsync()
     }
 
     func shortRefLabel(_ ref: AuditionSlotRef) -> String {
@@ -1190,7 +1191,7 @@ final class AudioEngine: ObservableObject {
         case .settings: showStatus("Pasted Settings → \(target)")
         case .soundAndSettings: showStatus("Pasted Sound + Settings → \(target)")
         }
-        scheduleAutosave()
+        saveSessionImmediateAsync()
     }
 
     func clearClipboard() {
@@ -1198,7 +1199,7 @@ final class AudioEngine: ObservableObject {
         showStatus("Clipboard Cleared")
     }
 
-    // MARK: - Save / Load / Session Persistence
+    // MARK: - Save / Load / Session Persistence (Crash-Proof 3-Deep Atomic Rolling Store)
 
     func buildKitState(name: String? = nil) -> KitState {
         KitState(
@@ -1223,12 +1224,20 @@ final class AudioEngine: ObservableObject {
         }
     }
 
+    /// Debounced save for continuous slider/knob drags
     func scheduleAutosave() {
         guard !isRestoringState else { return }
         autosaveWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.writeSessionFileAsync() }
         autosaveWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
+    /// Immediate atomic rolling write for structural edits (sample loads, swaps, clears, pastes)
+    func saveSessionImmediateAsync() {
+        guard !isRestoringState else { return }
+        autosaveWorkItem?.cancel()
+        writeSessionFileAsync()
     }
 
     func saveSessionNow() {
@@ -1242,7 +1251,10 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    func refreshSavedKitList() { savedKitNames = storage.listSavedKitNames() }
+    func refreshSavedKitList() {
+        savedKitNames = storage.listSavedKitNames()
+        savedKitSummaries = storage.loadAllSavedKitSummaries(tagCatalog: kitTagCatalog)
+    }
 
     func saveKit(named rawName: String) {
         let snapshot = buildKitState(name: rawName)
@@ -1274,11 +1286,297 @@ final class AudioEngine: ObservableObject {
     func deleteKit(named name: String) {
         do {
             try storage.deleteKit(named: name)
+            kitTagCatalog.tagsByKitName.removeValue(forKey: name)
+            storage.saveKitTagCatalog(kitTagCatalog)
             refreshSavedKitList()
             showStatus("Deleted '\(name)'")
         } catch {
             lastError = "Delete error: \(error.localizedDescription)"
         }
+    }
+
+    // MARK: - Native Drum Kit Custom Tags (Filtered in Drum Kits Constellation & Files)
+
+    @discardableResult
+    func createKitTag(_ rawName: String) -> String? {
+        let clean = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        if let existing = kitTagCatalog.catalogTags.first(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            return existing
+        }
+        kitTagCatalog.catalogTags.append(clean)
+        kitTagCatalog.catalogTags.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        storage.saveKitTagCatalog(kitTagCatalog)
+        return clean
+    }
+
+    func renameKitTag(_ oldName: String, to rawNewName: String) {
+        let clean = rawNewName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != oldName else { return }
+        let target = kitTagCatalog.catalogTags.first(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) ?? clean
+
+        kitTagCatalog.catalogTags.removeAll { $0 == oldName }
+        if !kitTagCatalog.catalogTags.contains(target) {
+            kitTagCatalog.catalogTags.append(target)
+            kitTagCatalog.catalogTags.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        }
+
+        for (kit, tags) in kitTagCatalog.tagsByKitName {
+            if tags.contains(oldName) {
+                var next = tags.filter { $0 != oldName }
+                if !next.contains(target) { next.append(target) }
+                kitTagCatalog.tagsByKitName[kit] = next
+            }
+        }
+        storage.saveKitTagCatalog(kitTagCatalog)
+        refreshSavedKitList()
+        showStatus("Renamed kit tag to \"\(target)\"")
+    }
+
+    func deleteKitTag(_ tag: String) {
+        kitTagCatalog.catalogTags.removeAll { $0 == tag }
+        for (kit, tags) in kitTagCatalog.tagsByKitName {
+            let next = tags.filter { $0 != tag }
+            if next.isEmpty {
+                kitTagCatalog.tagsByKitName.removeValue(forKey: kit)
+            } else {
+                kitTagCatalog.tagsByKitName[kit] = next
+            }
+        }
+        storage.saveKitTagCatalog(kitTagCatalog)
+        refreshSavedKitList()
+        showStatus("Deleted kit tag \"\(tag)\"")
+    }
+
+    func toggleKitTag(_ tag: String, onKitNamed kitName: String) {
+        var tags = kitTagCatalog.tagsByKitName[kitName] ?? []
+        if let idx = tags.firstIndex(of: tag) {
+            tags.remove(at: idx)
+        } else {
+            let resolved = createKitTag(tag) ?? tag
+            if !tags.contains(resolved) { tags.append(resolved) }
+        }
+        if tags.isEmpty {
+            kitTagCatalog.tagsByKitName.removeValue(forKey: kitName)
+        } else {
+            kitTagCatalog.tagsByKitName[kitName] = tags
+        }
+        storage.saveKitTagCatalog(kitTagCatalog)
+        refreshSavedKitList()
+    }
+
+    func kitCount(forTag tag: String) -> Int {
+        savedKitSummaries.reduce(into: 0) { count, kit in
+            if kit.userTags.contains(tag) { count += 1 }
+        }
+    }
+
+    // MARK: - Drum Kit Constellation Inspect (Non-Destructive Channel Audition & Single-Channel Swap)
+
+    func loadKitForInspect(named name: String) -> KitState? {
+        try? storage.loadKit(named: name)
+    }
+
+    /// Auditions a channel star from an inspected Drum Kit via the preview bus without mutating your active kit
+    func auditionSavedKitChannel(kitState: KitState, sourceChannelIndex: Int, layerIndex: Int? = nil) {
+        guard let savedCh = kitState.channels.first(where: { $0.id == sourceChannelIndex }),
+              let mainSlot = savedCh.auditionSlots.first else { return }
+
+        let targetLayer: LayerState? = {
+            if let lIdx = layerIndex, lIdx >= 0, lIdx < mainSlot.layers.count {
+                return mainSlot.layers[lIdx]
+            }
+            return mainSlot.layers.first(where: {
+                $0.isEnabled && ($0.relativeSampleFile != nil || $0.syntheticStarterIndex != nil || $0.isSyntheticStarter)
+            })
+        }()
+
+        guard let layer = targetLayer else { return }
+
+        let auditionURL: URL? = {
+            if let rel = layer.relativeSampleFile {
+                let url = storage.sampleFileURL(for: rel)
+                return FileManager.default.fileExists(atPath: url.path) ? url : nil
+            }
+            if let starterIdx = layer.syntheticStarterIndex ?? (layer.isSyntheticStarter ? sourceChannelIndex : nil) {
+                return ensureCachedStarterPreviewURL(for: starterIdx)
+            }
+            return nil
+        }()
+
+        guard let fileURL = auditionURL else { return }
+
+        let previewStub = SampleItem(
+            id: UUID(),
+            folderID: UUID(),
+            relativePath: layer.sampleName,
+            fileName: layer.sampleName,
+            subfolderPath: kitState.kitName,
+            fileSize: 0,
+            modifiedAt: kitState.savedAt,
+            sampleRate: 44_100,
+            channelCount: 2,
+            durationSec: 0.35,
+            waveformBins: [],
+            galaxy: .kicks,
+            normalizedX: 0,
+            normalizedY: 0,
+            normalizedZ: 0,
+            traditionalWildScore: 0.5,
+            brightness: 0.5,
+            autoTags: [],
+            userTags: []
+        )
+
+        MainActor.assumeIsolated {
+            self.previewBus.audition(sample: previewStub, fileURL: fileURL, forcePlay: true)
+        }
+    }
+
+    private func ensureCachedStarterPreviewURL(for starterIndex: Int) -> URL? {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("DrumbaStarterPreviews", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let url = tmpDir.appendingPathComponent("starter_\(starterIndex).wav")
+        if FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        guard let buf = makeSyntheticSample(for: starterIndex, format: starterFormat) else { return nil }
+        do {
+            let outFile = try AVAudioFile(forWriting: url, settings: starterFormat.settings)
+            try outFile.write(from: buf)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    /// Swaps all layers & slot settings from an inspected kit channel straight into any active channel/slot (MAIN / A / B / C)
+    func swapChannelFromSavedKit(
+        kitState: KitState,
+        sourceChannelIndex: Int,
+        toTargetChannel targetChIdx: Int,
+        targetSlot: AuditionSlot
+    ) {
+        guard targetChIdx >= 0, targetChIdx < channels.count,
+              let savedCh = kitState.channels.first(where: { $0.id == sourceChannelIndex }),
+              let savedSlot = savedCh.auditionSlots.first else {
+            reportError("Could not read channel from '\(kitState.kitName)'.")
+            return
+        }
+
+        stopChannel(targetChIdx)
+        let sIdx = targetSlot.rawValue
+        let oldBuffers = channels[targetChIdx].slots[sIdx].layers.compactMap { $0.rawBuffer }
+
+        var newSlotData = AuditionSlotData.empty()
+        newSlotData.activeLayerIndex = min(max(savedSlot.activeLayerIndex, -1), Self.layerCount - 1)
+        newSlotData.editLayerIndex = min(max(savedSlot.editLayerIndex, 0), Self.layerCount - 1)
+        newSlotData.layerPlayMode = savedSlot.layerPlayMode
+        newSlotData.autoSplitVelocity = savedSlot.autoSplitVelocity
+        newSlotData.velocityToVolume = savedSlot.velocityToVolume
+        newSlotData.testVelocity = min(max(savedSlot.testVelocity, 1), 127)
+        newSlotData.monoRetrigger = savedSlot.monoRetrigger
+
+        for lIdx in 0..<Self.layerCount {
+            guard lIdx < savedSlot.layers.count else { continue }
+            let s = savedSlot.layers[lIdx]
+            var layer = ChannelLayer()
+            layer.sampleName = s.sampleName
+            layer.relativeSampleFile = s.relativeSampleFile
+            layer.syntheticStarterIndex = s.syntheticStarterIndex ?? (s.isSyntheticStarter ? sourceChannelIndex : nil)
+            layer.isEnabled = s.isEnabled
+            layer.isSoloed = s.isSoloed
+            layer.eqEnabled = s.eqEnabled
+            layer.pitchEnabled = s.pitchEnabled
+            layer.trimStart = min(max(s.trimStart, 0.0), 0.97)
+            layer.trimEnd = min(max(s.trimEnd, layer.trimStart + 0.03), 1.0)
+            layer.loopStart = s.loopStart
+            layer.loopEnd = s.loopEnd
+            layer.loopEnabled = s.loopEnabled
+            layer.reverseEnabled = s.reverseEnabled
+            layer.gainTrimDb = min(max(s.gainTrimDb, -24.0), 12.0)
+            layer.pan = min(max(s.pan, -1.0), 1.0)
+            layer.pitchSemitones = min(max(s.pitchSemitones, -12.0), 12.0)
+            layer.steppedPitch = s.steppedPitch
+            layer.oneShotEnabled = s.loopEnabled ? false : s.oneShotEnabled
+            layer.preLoopOneShotEnabled = s.preLoopOneShotEnabled
+            layer.offsetMs = min(max(s.offsetMs, 0.0), DrumbaConstants.maxOffsetMs)
+            layer.velocityMin = min(max(s.velocityMin, 1), 127)
+            layer.velocityMax = min(max(s.velocityMax, layer.velocityMin), 127)
+            layer.lowShelfFreq = min(max(s.lowShelfFreq, 20.0), 18000.0)
+            layer.lowShelfGain = min(max(s.lowShelfGain, -24.0), 12.0)
+            layer.lowShelfQ = min(max(s.lowShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
+            layer.lowShelfHardCut = s.lowShelfHardCut
+            layer.peakFreq = min(max(s.peakFreq, 20.0), 18000.0)
+            layer.peakGain = min(max(s.peakGain, -24.0), 12.0)
+            layer.peakQ = min(max(s.peakQ, 0.3), 4.0)
+            layer.highShelfFreq = min(max(s.highShelfFreq, 40.0), 20000.0)
+            layer.highShelfGain = min(max(s.highShelfGain, -24.0), 12.0)
+            layer.highShelfQ = min(max(s.highShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
+            layer.highShelfHardCut = s.highShelfHardCut
+            layer.lastTouchedEQBand = s.lastTouchedEQBand
+            layer.attackMs = min(max(s.attackMs, 0.0), 500.0)
+            layer.holdMs = min(max(s.holdMs, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
+            if (kitState.schemaVersion < 3 && s.decayMs >= 1995.0)
+                || (kitState.schemaVersion < 7 && s.decayMs >= 59_995.0) {
+                layer.decayMs = ChannelLayer.fullDecaySentinelMs
+            } else {
+                layer.decayMs = min(max(s.decayMs, 5.0), ChannelLayer.fullDecaySentinelMs)
+            }
+
+            if let rel = s.relativeSampleFile {
+                let sampleURL = storage.sampleFileURL(for: rel)
+                if let buf = readAudioFile(at: sampleURL) {
+                    layer.rawBuffer = buf
+                    layer.waveformBins = Self.computeWaveformBins(from: buf, binCount: Self.waveformBinCount)
+                } else {
+                    layer.isEnabled = false
+                }
+            } else if let starterIdx = layer.syntheticStarterIndex {
+                if let buf = makeSyntheticSample(for: starterIdx, format: starterFormat) {
+                    layer.rawBuffer = buf
+                    layer.waveformBins = Self.computeWaveformBins(from: buf, binCount: Self.waveformBinCount)
+                }
+            }
+
+            if layer.rawBuffer == nil { layer.isEnabled = false }
+            Self.clampLoopBounds(&layer)
+            newSlotData.layers[lIdx] = layer
+        }
+
+        channels[targetChIdx].slots[sIdx] = newSlotData
+
+        // When swapping into MAIN, also carry across non-destructive channel ALL shaping (EQ/AHD/Gain)
+        if targetSlot == .main {
+            channels[targetChIdx].allGainDb = min(max(savedCh.allGainDb, -24.0), 12.0)
+            channels[targetChIdx].pan = min(max(savedCh.pan, -1.0), 1.0)
+            channels[targetChIdx].allAttackMs = min(max(savedCh.allAttackMs, 0.0), 5000.0)
+            channels[targetChIdx].allHoldMs = min(max(savedCh.allHoldMs, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
+            channels[targetChIdx].allDecayMs = (kitState.schemaVersion < 7 && savedCh.allDecayMs >= 29_995.0)
+                ? DrumChannel.fullAllDecaySentinelMs
+                : min(max(savedCh.allDecayMs, 5.0), DrumChannel.fullAllDecaySentinelMs)
+            channels[targetChIdx].allEqEnabled = savedCh.allEqEnabled
+            channels[targetChIdx].allLowShelfFreq = min(max(savedCh.allLowShelfFreq, 20.0), 18000.0)
+            channels[targetChIdx].allLowShelfGain = min(max(savedCh.allLowShelfGain, -24.0), 12.0)
+            channels[targetChIdx].allLowShelfQ = min(max(savedCh.allLowShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
+            channels[targetChIdx].allLowShelfHardCut = savedCh.allLowShelfHardCut
+            channels[targetChIdx].allPeakFreq = min(max(savedCh.allPeakFreq, 20.0), 18000.0)
+            channels[targetChIdx].allPeakGain = min(max(savedCh.allPeakGain, -24.0), 12.0)
+            channels[targetChIdx].allPeakQ = min(max(savedCh.allPeakQ, 0.3), 4.0)
+            channels[targetChIdx].allHighShelfFreq = min(max(savedCh.allHighShelfFreq, 40.0), 20000.0)
+            channels[targetChIdx].allHighShelfGain = min(max(savedCh.allHighShelfGain, -24.0), 12.0)
+            channels[targetChIdx].allHighShelfQ = min(max(savedCh.allHighShelfQ, DrumbaConstants.minShelfQ), DrumbaConstants.maxShelfQ)
+            channels[targetChIdx].allHighShelfHardCut = savedCh.allHighShelfHardCut
+        }
+
+        applyMixStates()
+        pushSlotToDSP(channelIndex: targetChIdx, slot: targetSlot)
+        for buf in oldBuffers { retireBuffer(buf) }
+
+        MainActor.assumeIsolated { self.previewBus.stop() }
+        triggerAllLayersInSlot(channelIndex: targetChIdx, slot: targetSlot)
+        showStatus("Swapped \(savedCh.name) → CH\(targetChIdx + 1) [\(targetSlot.label)]")
+        saveSessionImmediateAsync()
     }
 
     func resetToInitKit() {
@@ -1304,11 +1602,31 @@ final class AudioEngine: ObservableObject {
 
     @discardableResult
     private func restoreLastSessionIfAvailable() -> Bool {
+        let sentinelKey = "drumba.crash_sentinel.session_restore_active"
+        let defaults = UserDefaults.standard
+
+        if defaults.bool(forKey: sentinelKey) {
+            defaults.set(false, forKey: sentinelKey)
+            DrumbaCrashReporter.shared.recordSentinelEvent(
+                category: "Session Restore Safe Mode",
+                details: "Detected an unclean exit while restoring the previous kit session. Booted safely into Init Kit to prevent soft-lock."
+            )
+            lastError = "Safe boot: Previous session crashed on load."
+            return false
+        }
+
+        defaults.set(true, forKey: sentinelKey)
+        defer { defaults.set(false, forKey: sentinelKey) }
+
         do {
             guard let state = try storage.loadSessionIfAvailable() else { return false }
             applyKitState(state)
             return true
         } catch {
+            DrumbaCrashReporter.shared.recordSentinelEvent(
+                category: "Session Restore Decode Error",
+                details: error.localizedDescription
+            )
             lastError = "Session restore error: \(error.localizedDescription)"
             return false
         }
@@ -1351,7 +1669,6 @@ final class AudioEngine: ObservableObject {
             rebuilt[chIdx].allAttackMs = min(max(savedCh.allAttackMs, 0.0), 5000.0)
             rebuilt[chIdx].allHoldMs = min(max(savedCh.allHoldMs, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
 
-            // Migrate legacy v1–v6 ALL FULL decay sentinel (30,000 ms) cleanly to v7
             if state.schemaVersion < 7 && savedCh.allDecayMs >= 29_995.0 {
                 rebuilt[chIdx].allDecayMs = DrumChannel.fullAllDecaySentinelMs
             } else {
@@ -1428,7 +1745,6 @@ final class AudioEngine: ObservableObject {
                     layer.attackMs = min(max(s.attackMs, 0.0), 500.0)
                     layer.holdMs = min(max(s.holdMs, 0.0), DrumbaConstants.maxAllEnvelopeSpanMs)
 
-                    // Migrate legacy v1–v6 Layer FULL decay sentinels (2s / 60s) cleanly to v7
                     if (state.schemaVersion < 3 && s.decayMs >= 1995.0)
                         || (state.schemaVersion < 7 && s.decayMs >= 59_995.0) {
                         layer.decayMs = ChannelLayer.fullDecaySentinelMs
@@ -1575,7 +1891,7 @@ final class AudioEngine: ObservableObject {
         pushLayerSampleToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
         pushSlotLayerParamsToDSP(channelIndex: channelIndex, slot: slot)
         retireBuffer(oldBuf)
-        scheduleAutosave()
+        saveSessionImmediateAsync()
     }
 
     func activeLayerIndices(for channelIndex: Int, slot: AuditionSlot) -> [Int] {
@@ -1871,7 +2187,6 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    /// Fires a single specific layer directly (used by the Constellation Browser's L1–L4 layer rows)
     func triggerSpecificLayer(_ layerIndex: Int, channelIndex: Int, slot: AuditionSlot) {
         guard channelIndex >= 0, channelIndex < channels.count,
               layerIndex >= 0, layerIndex < Self.layerCount else { return }
@@ -1890,7 +2205,6 @@ final class AudioEngine: ObservableObject {
         )
     }
 
-    /// Fires all enabled layers in a slot simultaneously (used by the Constellation Browser's ALL trigger)
     func triggerAllLayersInSlot(channelIndex: Int, slot: AuditionSlot) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
         if attachHardwareOutput && !engine.isRunning { startEngineIfNeeded() }
@@ -1910,7 +2224,6 @@ final class AudioEngine: ObservableObject {
         )
     }
 
-    /// Shared release path for touchscreen pad lift and AUv3 MIDI Note-Off (~3 ms anti-click fade on Gate/Loop layers)
     func releaseChannel(_ channelIndex: Int, sampleOffset: Int32 = 0) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
         drumba_dsp_release_channel(dsp, Int32(channelIndex), sampleOffset)
@@ -2063,10 +2376,9 @@ final class AudioEngine: ObservableObject {
 
         lastError = nil
         showStatus("Loaded \(url.lastPathComponent) → [\(slot.label)] L\(lIdx + 1)")
-        scheduleAutosave()
+        saveSessionImmediateAsync()
     }
 
-    /// Loads a sample from the Sound / Constellation Browser with either RAW defaults or active Preview Bus settings
     func loadSampleFromBrowser(
         fileURL: URL,
         toChannel channelIndex: Int,
@@ -2122,7 +2434,6 @@ final class AudioEngine: ObservableObject {
                 channels[channelIndex].slots[sIdx].layers[layerIndex].highShelfHardCut = false
             }
         } else {
-            // RAW load: reset Pitch & Pre-EQ to flat defaults
             channels[channelIndex].slots[sIdx].layers[layerIndex].pitchSemitones = 0.0
             channels[channelIndex].slots[sIdx].layers[layerIndex].pitchEnabled = false
             channels[channelIndex].slots[sIdx].layers[layerIndex].eqEnabled = false
@@ -2138,7 +2449,7 @@ final class AudioEngine: ObservableObject {
         }
 
         pushLayerParamsToDSP(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
-        scheduleAutosave()
+        saveSessionImmediateAsync()
     }
 
     private func makeSyntheticSample(for index: Int, format: AVAudioFormat) -> AVAudioPCMBuffer? {

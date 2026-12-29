@@ -60,8 +60,6 @@ struct WaveformDisplayView: View {
                         let cEndX = CGFloat(layer.trimEnd) * cw
                         let cLoopInX = CGFloat(layer.loopStart) * cw
                         let cLoopOutX = CGFloat(layer.loopEnd) * cw
-                        let startBin = min(max(Int(layer.trimStart * Double(bins.count)), 0), max(0, bins.count - 1))
-                        let endBin = min(max(Int(layer.trimEnd * Double(bins.count)), startBin), max(0, bins.count - 1))
 
                         // Loop Region Shaded Overlay (behind waveform so peaks stay crisp)
                         if layer.loopEnabled && cLoopOutX > cLoopInX {
@@ -84,15 +82,12 @@ struct WaveformDisplayView: View {
                         axis.addLine(to: CGPoint(x: cw, y: cMidY))
                         context.stroke(axis, with: .color(amber.opacity(0.22)), lineWidth: 1)
 
+                        // Always mirror the full waveform in place when Reverse is active (never shifts when dragging START/END)
                         var wavePath = Path()
-                        let stepX = cw / CGFloat(max(1, bins.count - 1))
+                        let lastBinIdx = bins.count - 1
+                        let stepX = cw / CGFloat(max(1, lastBinIdx))
                         for i in 0..<bins.count {
-                            let srcI: Int
-                            if layer.reverseEnabled && i >= startBin && i <= endBin {
-                                srcI = startBin + (endBin - i)
-                            } else {
-                                srcI = i
-                            }
+                            let srcI = layer.reverseEnabled ? (lastBinIdx - i) : i
                             let x = CGFloat(i) * stepX
                             let barH = max(1.5, CGFloat(bins[srcI]) * (ch * 0.42))
                             wavePath.move(to: CGPoint(x: x, y: cMidY - barH))
@@ -359,7 +354,6 @@ struct WaveformDisplayView: View {
 
             let sorted = candidates.sorted { a, b in
                 if abs(a.1 - b.1) < 12 {
-                    // Break ties by vertical region: very top -> START, very bottom -> END, middle -> LOOP handles
                     if loc.y < 20 && (a.0 == .start || b.0 == .start) { return a.0 == .start }
                     if loc.y > h - 20 && (a.0 == .end || b.0 == .end) { return a.0 == .end }
                     let aIsLoop = (a.0 == .loopStart || a.0 == .loopEnd)
