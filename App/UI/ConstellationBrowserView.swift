@@ -25,7 +25,7 @@ struct ConstellationBrowserView: View {
     @Binding var activeTab: BrowserLibraryTab
     let onClose: () -> Void
 
-    @AppStorage("drumba.constellation.viewStyle") private var storedViewStyleRaw: String = ConstellationViewStyle.pixel.rawValue
+    @AppStorage("drumba.constellation.viewStyle.v2") private var storedViewStyleRaw: String = ConstellationViewStyle.hd.rawValue
     @AppStorage("drumba.constellation.gyroEnabled") private var gyroEnabled: Bool = true
 
     // Center navigation & Universe state
@@ -78,7 +78,7 @@ struct ConstellationBrowserView: View {
 
     private var viewStyleBinding: Binding<ConstellationViewStyle> {
         Binding(
-            get: { ConstellationViewStyle(rawValue: storedViewStyleRaw) ?? .pixel },
+            get: { ConstellationViewStyle(rawValue: storedViewStyleRaw) ?? .hd },
             set: { storedViewStyleRaw = $0.rawValue }
         )
     }

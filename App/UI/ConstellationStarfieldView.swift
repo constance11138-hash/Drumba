@@ -15,8 +15,8 @@ private struct ConstellationViewStyleSwitcher: View {
                 .foregroundColor(.white.opacity(0.55))
 
             HStack(spacing: 3) {
-                styleButton(.pixel, activeColor: theme.layerAccent)
                 styleButton(.hd, activeColor: theme.allAccent)
+                styleButton(.pixel, activeColor: theme.layerAccent)
             }
             .padding(3)
             .background(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.90))
@@ -85,7 +85,7 @@ private func drawCompassHorizonArc(in ctx: inout GraphicsContext, canvasSize: CG
     ctx.draw(ctx.resolve(rightLbl), at: CGPoint(x: ox + arcW - 36, y: labelY), anchor: .center)
 }
 
-// MARK: - One-Shots 3D Constellation Starfield (Clusters + UNIVERSE + 4-Line Nebula + 300ms Warp)
+// MARK: - One-Shots 3D Constellation Starfield (Clusters + UNIVERSE + Far E/W Nebula + Soft Gargantua BH)
 
 struct ConstellationStarfieldView: View {
     let samples: [SampleItem]
@@ -113,8 +113,10 @@ struct ConstellationStarfieldView: View {
     @State private var galaxyCounts: [SampleGalaxy: Int] = [:]
     @State private var useEmergencyCanvasFallback: Bool = false
 
+    // Single continuous zoom & pinch tracking (prevents pinch/zoom jumping & orbit fighting)
     @State private var zoomNorm: Double = 0.0
     @State private var pinchBaseNorm: Double = 0.0
+    @State private var isPinching: Bool = false
 
     // Independent magnifier memory for Cluster view vs UNIVERSE view
     @State private var reticleNorm: CGPoint = CGPoint(x: 0.34, y: 0.58)
@@ -297,7 +299,7 @@ struct ConstellationStarfieldView: View {
             .gesture(
                 DragGesture(minimumDistance: 6)
                     .onChanged { drag in
-                        guard !isDraggingReticle else { return }
+                        guard !isDraggingReticle && !isPinching else { return }
                         if !isOrbitingCamera {
                             isOrbitingCamera = true
                             camera.isAnimatingCamera = false
@@ -322,12 +324,19 @@ struct ConstellationStarfieldView: View {
             .simultaneousGesture(
                 MagnificationGesture()
                     .onChanged { value in
-                        let deltaNorm = log(max(Double(value), 0.1)) / log(maxZoomFactor) * 0.65
+                        if !isPinching {
+                            isPinching = true
+                            isOrbitingCamera = false
+                            pinchBaseNorm = zoomNorm
+                        }
+                        let deltaNorm = log(max(Double(value), 0.12)) / log(maxZoomFactor) * 0.65
                         let next = min(max(pinchBaseNorm + deltaNorm, 0.0), 1.0)
                         zoomNorm = next
-                        camera.panOffset = camera.clampedPan(camera.panOffset, zoomNorm: next, size: size)
                     }
-                    .onEnded { _ in pinchBaseNorm = zoomNorm }
+                    .onEnded { _ in
+                        isPinching = false
+                        pinchBaseNorm = zoomNorm
+                    }
             )
             .onChange(of: isUniverseMode) { _, nowUniverse in
                 if nowUniverse {
@@ -337,15 +346,19 @@ struct ConstellationStarfieldView: View {
                     savedUniverseReticleNorm = reticleNorm
                     reticleNorm = savedClusterReticleNorm
                 }
+                isPinching = false
                 zoomNorm = 0.0
                 pinchBaseNorm = 0.0
+                camera.snapZoom(0.0)
                 isPillboxRevealed = false
                 camera.beginUniverseWarp(toUniverse: nowUniverse, focusedGalaxy: focusedGalaxy)
             }
             .onChange(of: focusedGalaxy) { _, newGalaxy in
                 guard !isUniverseMode, !camera.isWarping else { return }
+                isPinching = false
                 zoomNorm = 0.0
                 pinchBaseNorm = 0.0
+                camera.snapZoom(0.0)
                 camera.configureGoal(for: newGalaxy, isUniverse: false, resetAngles: true)
             }
             .onChange(of: sunPulseTrigger) { _, _ in
@@ -383,6 +396,8 @@ struct ConstellationStarfieldView: View {
             checkGraphicsCrashSentinel()
             rebuildGalaxyCounts()
             isPillboxRevealed = false
+            isPinching = false
+            camera.snapZoom(zoomNorm)
             camera.universeBlend = isUniverseMode ? 1.0 : 0.0
             reticleNorm = isUniverseMode ? savedUniverseReticleNorm : savedClusterReticleNorm
             camera.configureGoal(for: focusedGalaxy, isUniverse: isUniverseMode, resetAngles: true)
@@ -535,7 +550,7 @@ struct ConstellationStarfieldView: View {
 
             let sunDepth = sunProj?.depth ?? -999.0
             var sunDrawn = false
-            let refDepth = isShipView ? 0.72 : 2.20
+            let refDepth = isShipView ? 0.72 : (2.20 + 0.85 * camera.universeBlend)
 
             for p in projected {
                 if !sunDrawn, let sp = sunProj, p.depth < sunDepth {
@@ -547,9 +562,9 @@ struct ConstellationStarfieldView: View {
                 let isSelected = (item.id == selectedID)
                 let isDimmed = !p.isInteractive
 
-                let depthRatio = min(max(refDepth / p.depth, 0.45), 1.85)
-                let depthAlpha = min(max(0.34 + 0.66 * (refDepth / p.depth), 0.26), 1.0) * (isDimmed ? 0.28 : 1.0)
-                let dotR = min(max(isSelected ? 4.2 : ((isShipView ? 2.15 : 1.65) * CGFloat(depthRatio) * densityScale), 1.0), 4.6)
+                let depthRatio = min(max(refDepth / p.depth, 0.45), 1.65)
+                let depthAlpha = min(max(0.36 + 0.60 * (refDepth / p.depth), 0.28), 0.96) * (isDimmed ? 0.28 : 1.0)
+                let dotR = min(max(isSelected ? 4.2 : ((isShipView ? 2.15 : 1.65) * CGFloat(depthRatio) * densityScale), 1.0), 4.2)
 
                 let starTint: Color
                 if isUniverseMode {
@@ -583,58 +598,6 @@ struct ConstellationStarfieldView: View {
     ) {
         let clusterLabelOpacity = max(0.0, 1.0 - camera.universeBlend * 1.6)
         let isShipView = (focusedGalaxy != nil) && (camera.universeBlend < 0.5)
-
-        // 0. Optional 4-Line UNIVERSE Nebula Debug Spines (toggleable in Wrench Settings)
-        if nebulaSettings.snapshot.showSpines && camera.universeBlend > 0.05 {
-            let snap = nebulaSettings.snapshot
-            let spineAlpha = min(1.0, camera.universeBlend) * 0.85
-            let segs = 20
-
-            for lineID in UniverseNebulaLineID.allCases {
-                let cfg = snap.config(for: lineID)
-                guard cfg.visible else { continue }
-
-                var path = Path()
-                var started = false
-                var firstPt: CGPoint? = nil
-                var lastPt: CGPoint? = nil
-
-                for k in 0...segs {
-                    let s = (Double(k) / Double(segs)) * 2.0 - 1.0
-                    let p3 = UniverseNebulaGeometry.evalSpinePoint(lineID: lineID, config: cfg, s: s, spread: snap.spread)
-                    if let proj = camera.project(wx: p3.x, wy: p3.y, wz: p3.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: canvasSize) {
-                        if !started {
-                            path.move(to: proj.pt)
-                            firstPt = proj.pt
-                            started = true
-                        } else {
-                            path.addLine(to: proj.pt)
-                        }
-                        lastPt = proj.pt
-                    }
-                }
-
-                if started {
-                    ctx.stroke(
-                        path,
-                        with: .color(lineID.debugColor.opacity(spineAlpha)),
-                        style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round, dash: [5, 4])
-                    )
-                    if let endPt = lastPt {
-                        let tag = Text(lineID.label)
-                            .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
-                            .foregroundColor(lineID.debugColor.opacity(spineAlpha))
-                        ctx.draw(ctx.resolve(tag), at: CGPoint(x: endPt.x, y: endPt.y - 10), anchor: .center)
-                    }
-                    if let startPt = firstPt {
-                        ctx.fill(
-                            Path(ellipseIn: CGRect(x: startPt.x - 2.5, y: startPt.y - 2.5, width: 5, height: 5)),
-                            with: .color(lineID.debugColor.opacity(spineAlpha))
-                        )
-                    }
-                }
-            }
-        }
 
         // 1. Randomizer Flare Pulse Beam
         let flareAge = time - camera.flareStartTime
@@ -929,6 +892,7 @@ struct ConstellationStarfieldView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { drag in
+                            isPinching = false
                             let t = 1.0 - min(max(Double(drag.location.y / h), 0.0), 1.0)
                             zoomNorm = t
                             pinchBaseNorm = t
@@ -936,11 +900,10 @@ struct ConstellationStarfieldView: View {
                         }
                 )
                 .onTapGesture(count: 2) {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        zoomNorm = 0.0
-                        pinchBaseNorm = 0.0
-                        camera.panOffset = .zero
-                    }
+                    isPinching = false
+                    zoomNorm = 0.0
+                    pinchBaseNorm = 0.0
+                    camera.panOffset = .zero
                 }
             }
             .frame(width: 28, height: 132)
@@ -993,7 +956,6 @@ struct ConstellationStarfieldView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.layerAccent.opacity(0.5), lineWidth: 1))
     }
 }
-
 // MARK: - Drum Kits "Milky Way" Clustered Galaxy + 16-Channel Inspect View
 
 struct DrumKitConstellationView: View {
@@ -1016,8 +978,10 @@ struct DrumKitConstellationView: View {
     @State private var camera = StarfieldCameraRig()
     @State private var gyro = GyroParallaxSensor()
 
+    // Single continuous zoom & pinch tracking (zero jump/snap during pinch or orbit)
     @State private var zoomNorm: Double = 0.0
     @State private var pinchBaseNorm: Double = 0.0
+    @State private var isPinching: Bool = false
 
     @State private var reticleNorm: CGPoint = CGPoint(x: 0.48, y: 0.52)
     @State private var isDraggingReticle: Bool = false
@@ -1179,7 +1143,7 @@ struct DrumKitConstellationView: View {
             .gesture(
                 DragGesture(minimumDistance: 6)
                     .onChanged { drag in
-                        guard !isDraggingReticle else { return }
+                        guard !isDraggingReticle && !isPinching else { return }
                         if !isOrbitingCamera {
                             isOrbitingCamera = true
                             camera.isAnimatingCamera = false
@@ -1202,16 +1166,25 @@ struct DrumKitConstellationView: View {
             .simultaneousGesture(
                 MagnificationGesture()
                     .onChanged { value in
-                        let deltaNorm = log(max(Double(value), 0.1)) / log(maxZoomFactor) * 0.65
+                        if !isPinching {
+                            isPinching = true
+                            isOrbitingCamera = false
+                            pinchBaseNorm = zoomNorm
+                        }
+                        let deltaNorm = log(max(Double(value), 0.12)) / log(maxZoomFactor) * 0.65
                         let next = min(max(pinchBaseNorm + deltaNorm, 0.0), 1.0)
                         zoomNorm = next
-                        camera.panOffset = camera.clampedPan(camera.panOffset, zoomNorm: next, size: size)
                     }
-                    .onEnded { _ in pinchBaseNorm = zoomNorm }
+                    .onEnded { _ in
+                        isPinching = false
+                        pinchBaseNorm = zoomNorm
+                    }
             )
             .onChange(of: inspectedKit?.name) { _, newInspectName in
+                isPinching = false
                 zoomNorm = 0.0
                 pinchBaseNorm = 0.0
+                camera.snapZoom(0.0)
                 isPillboxRevealed = false
                 camera.configureDrumKitGoal(isInspecting: newInspectName != nil, resetAngles: true)
             }
@@ -1257,6 +1230,8 @@ struct DrumKitConstellationView: View {
         .clipped()
         .onAppear {
             isPillboxRevealed = false
+            isPinching = false
+            camera.snapZoom(zoomNorm)
             camera.configureDrumKitGoal(isInspecting: inspectedKit != nil, resetAngles: true, immediate: true)
             gyro.setEnabled(gyroEnabled)
         }
@@ -1549,6 +1524,7 @@ struct DrumKitConstellationView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { drag in
+                            isPinching = false
                             let t = 1.0 - min(max(Double(drag.location.y / h), 0.0), 1.0)
                             zoomNorm = t
                             pinchBaseNorm = t
@@ -1556,11 +1532,10 @@ struct DrumKitConstellationView: View {
                         }
                 )
                 .onTapGesture(count: 2) {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        zoomNorm = 0.0
-                        pinchBaseNorm = 0.0
-                        camera.panOffset = .zero
-                    }
+                    isPinching = false
+                    zoomNorm = 0.0
+                    pinchBaseNorm = 0.0
+                    camera.panOffset = .zero
                 }
             }
             .frame(width: 28, height: 132)

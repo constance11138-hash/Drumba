@@ -6,11 +6,11 @@ import simd
 import CoreMotion
 import os
 
-// MARK: - User-Facing Constellation View Style (PIXEL Main Default | HD Secondary — Metal GPU)
+// MARK: - User-Facing Constellation View Style (HD Main Default | PIXEL Secondary — Metal GPU)
 
 enum ConstellationViewStyle: String, CaseIterable, Identifiable, Sendable {
-    case pixel = "PIXEL"
     case hd = "HD"
+    case pixel = "PIXEL"
 
     var id: String { rawValue }
 }
@@ -38,20 +38,21 @@ enum MilkyWayPalette {
     }
 }
 
-// MARK: - Universe Stellar Palette (Distinct from Cluster Reds/Purples — Twinkly High-Contrast Stars)
+// MARK: - Universe Stellar Palette (Calm Sandbox-Style Stars · Wide Upper-Axis Spread · Clear BH Center)
 
 enum UniversePalette {
     static let starRGB: [(Float, Float, Float)] = [
-        (0.97, 0.99, 1.00), // Diamond White
-        (0.58, 0.82, 1.00), // Glacier Sapphire
-        (1.00, 0.95, 0.82), // Champagne Ivory
-        (0.74, 0.98, 0.91), // Seafoam Pearl
-        (0.76, 0.86, 1.00), // Periwinkle Ice
-        (1.00, 0.87, 0.64), // Warm Honey Gold
-        (0.46, 0.74, 0.99)  // Deep Ice Blue
+        (0.96, 0.98, 1.00), // Soft Star White
+        (0.76, 0.87, 1.00), // Pale Ice Blue
+        (1.00, 0.94, 0.84), // Warm Ivory
+        (0.85, 0.95, 0.98), // Cool Mist Pearl
+        (0.98, 0.88, 0.72), // Soft Champagne Gold
+        (0.70, 0.83, 0.99), // Distant Sapphire
+        (0.94, 0.95, 0.98)  // Silver Starlight
     ]
 
-    /// Deterministic hash -> stable 3D Universe coordinate & distinct star color per SampleItem UUID
+    /// Deterministic hash -> wider 3D Universe field with organic upper-axis population
+    /// and a clear framing window around the head-on Black Hole centerpiece.
     static func traits(for id: UUID) -> (x: Double, y: Double, z: Double, rgb: (Float, Float, Float), twinkleSeed: Int) {
         var b = id.uuid
         let h1: UInt64 = withUnsafeBytes(of: &b) { raw in
@@ -69,11 +70,36 @@ enum UniversePalette {
             return Double((s >> 11) & 0x1FFFFF) / Double(0x1FFFFF)
         }
 
-        let angle = nextUnit() * Double.pi * 2.0
-        let radius = 0.14 + sqrt(nextUnit()) * 1.12
-        let x = cos(angle) * radius * 1.12
-        let z = sin(angle) * radius * 0.88
-        let y = (nextUnit() - 0.5) * 0.82
+        // Expanded organic 3D dome (zoomed-out breathing room, not a tight box)
+        let theta = nextUnit() * Double.pi * 2.0
+        let radial = 0.28 + pow(nextUnit(), 0.62) * 1.98
+        var x = cos(theta) * radial * 1.24
+        var z = sin(theta) * radial * 0.92 - 0.18
+
+        // Bias vertical distribution organically into the upper axis above the Black Hole
+        let yRaw = nextUnit()
+        var y = (pow(yRaw, 0.78) - 0.34) * 2.15 + (nextUnit() - 0.5) * 0.24
+
+        // Clear the center face of the Black Hole on head-on view (keep ~7% subtle depth stars)
+        let keepAcrossCenter = (nextUnit() < 0.07)
+        if !keepAcrossCenter {
+            let bhCenterY = -0.26
+            let nx = x / 0.86
+            let ny = (y - bhCenterY) / 0.68
+            let ellipR = hypot(nx, ny)
+            if ellipR < 1.0 {
+                let push = (1.06 + nextUnit() * 0.52) / max(ellipR, 0.08)
+                x = nx * push * 0.86
+                // Prefer arching upward above the Black Hole when pushing out of center
+                let pushedY = bhCenterY + ny * push * 0.68
+                y = (ny >= -0.25) ? max(pushedY, 0.34 + nextUnit() * 0.55) : pushedY
+                z += (nextUnit() - 0.5) * 0.35
+            }
+        } else {
+            // Subtle foreground depth star passing softly in front
+            z = 0.35 + nextUnit() * 0.85
+        }
+
         let colorIdx = Int((s >> 24) % UInt64(starRGB.count))
         let twinkleSeed = Int((s >> 40) & 0xFF)
         return (x, y, z, starRGB[colorIdx], twinkleSeed)
@@ -184,6 +210,9 @@ final class StarfieldCameraRig {
     var galaxyInflation: Double = 0.0
     var panOffset: CGSize = .zero
 
+    // Single continuous zoom state (prevents zoom jumps/snaps during pinch & slider interaction)
+    var smoothedZoomNorm: Double = 0.0
+
     var goalTargetX: Double = 0
     var goalTargetY: Double = 0
     var goalTargetZ: Double = 0
@@ -215,6 +244,7 @@ final class StarfieldCameraRig {
     var lastProjectedKitNodes: [ProjectedKitNode] = []
     var lastSunProj: (pt: CGPoint, depth: Double, scale: Double)? = nil
     var lastBlackHoleScreenPt: CGPoint = .zero
+    var lastBlackHoleRadiusPts: Double = 140.0
     var lastEffYaw: Double = 0
     var lastEffPitch: Double = 0.56
 
@@ -229,16 +259,16 @@ final class StarfieldCameraRig {
             seed = seed &* 6364136223846793005 &+ 1442695040888963407
             return Double((seed >> 11) & 0x1FFFFF) / Double(0x1FFFFF)
         }
-        for _ in 0..<125 {
+        for _ in 0..<135 {
             let theta = nextUnit() * Double.pi * 2.0
             let phi = (nextUnit() - 0.5) * Double.pi * 0.85
-            let r = 2.6 + nextUnit() * 1.9
+            let r = 3.2 + nextUnit() * 2.4
             list.append(BackgroundDustStar(
                 x: cos(theta) * cos(phi) * r,
-                y: sin(phi) * r * 0.72,
+                y: sin(phi) * r * 0.78,
                 z: sin(theta) * cos(phi) * r,
-                radius: CGFloat(0.75 + nextUnit() * 1.1),
-                alpha: 0.14 + nextUnit() * 0.30
+                radius: CGFloat(0.65 + nextUnit() * 0.95),
+                alpha: 0.12 + nextUnit() * 0.24
             ))
         }
         return list
@@ -253,16 +283,21 @@ final class StarfieldCameraRig {
         return computed
     }
 
+    func snapZoom(_ value: Double) {
+        smoothedZoomNorm = min(max(value, 0.0), 1.0)
+    }
+
     func configureGoal(for galaxy: SampleGalaxy?, isUniverse: Bool = false, resetAngles: Bool = true) {
         if isUniverse {
+            // Zoomed-out, head-on Interstellar framing with comfortable starfield breathing room
             goalTargetX = 0.0
-            goalTargetY = 0.0
+            goalTargetY = 0.16
             goalTargetZ = 0.0
-            goalCamDist = 1.95
+            goalCamDist = 3.05
             goalInflation = 0.0
             if resetAngles {
                 goalYaw = 0.0
-                goalPitch = 0.32
+                goalPitch = 0.06
             }
         } else if let g = galaxy {
             let a = g.anchor3D
@@ -322,8 +357,17 @@ final class StarfieldCameraRig {
     }
 
     func step(now: TimeInterval, zoomNorm: Double, isDraggingReticle: Bool, reticleNorm: CGPoint, canvasSize: CGSize) -> Bool {
-        let dt = lastTickTime > 0 ? min(max(now - lastTickTime, 0.001), 0.1) : 0.016
+        let dt = lastTickTime > 0 ? min(max(now - lastTickTime, 0.001), 0.08) : 0.016
         lastTickTime = now
+
+        // Continuous damped zoom prevents pinching / slider snaps
+        let clampedGoalZoom = min(max(zoomNorm, 0.0), 1.0)
+        let zoomK = 1.0 - exp(-dt * 18.0)
+        smoothedZoomNorm += (clampedGoalZoom - smoothedZoomNorm) * zoomK
+        if abs(clampedGoalZoom - smoothedZoomNorm) < 0.0004 {
+            smoothedZoomNorm = clampedGoalZoom
+        }
+        panOffset = clampedPan(panOffset, zoomNorm: smoothedZoomNorm, size: canvasSize)
 
         if isWarping {
             let rawT = min(max((now - warpStartTime) / warpDuration, 0.0), 1.0)
@@ -350,7 +394,7 @@ final class StarfieldCameraRig {
             camDist += (goalCamDist - camDist) * k
             galaxyInflation += (goalInflation - galaxyInflation) * k
 
-            let rem = abs(goalTargetX - targetX) + abs(goalTargetZ - targetZ)
+            let rem = abs(goalTargetX - targetX) + abs(goalTargetY - targetY) + abs(goalTargetZ - targetZ)
                 + abs(goalYaw - yaw) + abs(goalPitch - pitch)
                 + abs(goalCamDist - camDist) + abs(goalInflation - galaxyInflation)
             if rem < 0.0015 {
@@ -362,7 +406,7 @@ final class StarfieldCameraRig {
         }
 
         var didPan = false
-        if isDraggingReticle && zoomNorm > 0.015 && canvasSize.width > 1 && canvasSize.height > 1 {
+        if isDraggingReticle && smoothedZoomNorm > 0.015 && canvasSize.width > 1 && canvasSize.height > 1 {
             let margin: CGFloat = 0.14
             var vx: CGFloat = 0
             var vy: CGFloat = 0
@@ -375,7 +419,7 @@ final class StarfieldCameraRig {
             if vx != 0 || vy != 0 {
                 let maxSpeed: CGFloat = 185.0
                 let proposed = CGSize(width: panOffset.width + vx * maxSpeed * CGFloat(dt), height: panOffset.height + vy * maxSpeed * CGFloat(dt))
-                let clamped = clampedPan(proposed, zoomNorm: zoomNorm, size: canvasSize)
+                let clamped = clampedPan(proposed, zoomNorm: smoothedZoomNorm, size: canvasSize)
                 if abs(clamped.width - panOffset.width) > 0.1 || abs(clamped.height - panOffset.height) > 0.1 {
                     panOffset = clamped
                     didPan = true
@@ -393,20 +437,20 @@ final class StarfieldCameraRig {
     }
 
     func effectiveFocalAndDist(zoomNorm: Double, size: CGSize) -> (focal: Double, dist: Double) {
-        let baseFocal = Double(size.width) * 0.60
+        let z = smoothedZoomNorm
+        let baseFocal = Double(size.width) * 0.58
         let warpFOVBoost = 1.0 + warpIntensity * 0.24
         if galaxyInflation > 0.5 && universeBlend < 0.5 {
-            let dolly = camDist * (1.0 - 0.55 * zoomNorm)
-            let focal = baseFocal * (1.0 + 0.95 * zoomNorm) * warpFOVBoost
+            let dolly = camDist * (1.0 - 0.55 * z)
+            let focal = baseFocal * (1.0 + 0.95 * z) * warpFOVBoost
             return (focal, max(0.24, dolly))
         } else {
-            let dist = camDist * (1.0 - 0.24 * zoomNorm)
-            let focal = baseFocal * pow(4.6, zoomNorm) * warpFOVBoost
-            return (focal, max(0.65, dist))
+            let dist = camDist * (1.0 - 0.22 * z)
+            let focal = baseFocal * pow(4.2, z) * warpFOVBoost
+            return (focal, max(0.75, dist))
         }
     }
 
-    /// Exact world-space camera position matching `project(...)` for grazing-angle fade calculations
     @inline(__always)
     func cameraWorldPosition(effYaw: Double, effPitch: Double, effDist: Double) -> SIMD3<Double> {
         let cosP = cos(effPitch)
@@ -447,11 +491,26 @@ final class StarfieldCameraRig {
         return (ix, iy, iz)
     }
 
+    /// Separate Cluster BH anchor (untouched) vs. UNIVERSE Gargantua centerpiece anchor
+    func clusterBlackHoleWorldAnchor() -> (x: Double, y: Double, z: Double) {
+        (0.0, -0.95, -1.55)
+    }
+
+    func universeBlackHoleWorldAnchor() -> (x: Double, y: Double, z: Double) {
+        // Calibrated to heightTopPeek = 1.35 & depthZ = -2.40 so BH sits centered with top peeking cleanly
+        let bhY = -0.34 + (UniverseBlackHoleBaseline.heightTopPeek - 1.35) * 0.45
+        return (0.0, bhY, UniverseBlackHoleBaseline.depthZ)
+    }
+
     func blackHoleWorldAnchor() -> (x: Double, y: Double, z: Double) {
+        let c = clusterBlackHoleWorldAnchor()
+        let u = universeBlackHoleWorldAnchor()
         let ub = universeBlend
-        let y = -0.95 + (-0.74 - (-0.95)) * ub
-        let z = -1.55 + (-1.78 - (-1.55)) * ub
-        return (0.0, y, z)
+        return (
+            c.x + (u.x - c.x) * ub,
+            c.y + (u.y - c.y) * ub,
+            c.z + (u.z - c.z) * ub
+        )
     }
 
     static func clusterPosition3D(for kit: SavedKitSummary) -> (x: Double, y: Double, z: Double) {
@@ -496,6 +555,52 @@ final class StarfieldCameraRig {
         return (CGPoint(x: sx, y: sy), depth, s)
     }
 
+    /// Projection-time depth-weighted opposite-side gravitational stretch + horizon lens bend (UNIVERSE stars only).
+    /// Foreground stars near the user stay grounded; distant stars behind/near the Black Hole warp smoothly.
+    @inline(__always)
+    func applyUniverseGravityStretch(
+        screenPt: CGPoint,
+        depth: Double,
+        bhPt: CGPoint,
+        bhRadiusPts: Double,
+        effYaw: Double,
+        viewSize: CGSize,
+        blend: Double
+    ) -> CGPoint {
+        guard blend > 0.01, !isWarping, viewSize.width > 1, viewSize.height > 1 else { return screenPt }
+
+        // 1. Depth weight: close foreground stars (~1.2–2.0) barely move; deep stars (~3.5–6.0) bend strongly
+        let depthNorm = min(max((depth - 1.75) / 3.45, 0.0), 1.0)
+        let depthWeight = pow(depthNorm, UniverseBlackHoleBaseline.depthFalloff) * blend
+        if depthWeight <= 0.002 { return screenPt }
+
+        let vx = Double(screenPt.x - bhPt.x)
+        let vy = Double(screenPt.y - bhPt.y)
+        let dist = hypot(vx, vy)
+        let invDist = 1.0 / max(dist, 1.0)
+
+        // 2. Opposite-side tidal stretch proportional to viewing angle yaw
+        let yawSignal = sin(effYaw)
+        let sideSign: Double = (yawSignal >= 0.0) ? -1.0 : 1.0
+        let relX = (Double(screenPt.x) - Double(viewSize.width) * 0.5) / max(Double(viewSize.width) * 0.5, 1.0)
+        let sideAffinity = min(max(0.5 + 0.5 * relX * sideSign, 0.0), 1.0)
+        let pullMag = abs(yawSignal) * UniverseBlackHoleBaseline.oppositeSidePull * depthWeight * (0.28 + 0.72 * sideAffinity)
+        let radialStretch = pullMag * Double(viewSize.width) * 0.12
+
+        // 3. Horizon Einstein-ring deflection around the Black Hole silhouette
+        let lensZone = max(bhRadiusPts * 1.95, 60.0)
+        var lensPush: Double = 0.0
+        if dist < lensZone * 2.4 {
+            let rNorm = max(dist / lensZone, 0.22)
+            lensPush = (UniverseBlackHoleBaseline.horizonLensBend * bhRadiusPts * 0.34 * depthWeight) / (rNorm * rNorm + 0.35)
+        }
+
+        let totalRadial = radialStretch + lensPush
+        let nx = Double(screenPt.x) + vx * invDist * totalRadial
+        let ny = Double(screenPt.y) + vy * invDist * (totalRadial * 0.86)
+        return CGPoint(x: nx, y: ny)
+    }
+
     func projectAll(
         samples: [SampleItem],
         focusedGalaxy: SampleGalaxy?,
@@ -507,7 +612,18 @@ final class StarfieldCameraRig {
         lastEffYaw = effYaw
         lastEffPitch = effPitch
         let (focal, effDist) = effectiveFocalAndDist(zoomNorm: zoomNorm, size: size)
-        let inUniverse = universeBlend > 0.5
+        let ub = universeBlend
+        let inUniverse = ub > 0.5
+
+        // Project Black Hole first so depth-weighted star lensing shares its exact screen anchor
+        let bhW = blackHoleWorldAnchor()
+        if let bhP = project(wx: bhW.x, wy: bhW.y, wz: bhW.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size) {
+            lastBlackHoleScreenPt = bhP.pt
+            lastBlackHoleRadiusPts = min(max(bhP.scale * Double(UniverseBlackHoleBaseline.scaleSize) * 1.18, 95.0), Double(max(size.width, size.height)) * 0.82)
+        } else {
+            lastBlackHoleScreenPt = CGPoint(x: size.width * 0.5, y: size.height * 0.56)
+            lastBlackHoleRadiusPts = Double(min(size.width, size.height)) * 0.36
+        }
 
         var projected: [ProjectedStar] = []
         projected.reserveCapacity(samples.count)
@@ -516,21 +632,27 @@ final class StarfieldCameraRig {
             let item = samples[idx]
             let w = worldPosition(for: item, focusedGalaxy: focusedGalaxy)
             guard let p = project(wx: w.x, wy: w.y, wz: w.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size) else { continue }
-            if p.pt.x < -36 || p.pt.x > size.width + 36 || p.pt.y < -36 || p.pt.y > size.height + 36 { continue }
+
+            let finalPt = (ub > 0.01)
+                ? applyUniverseGravityStretch(
+                    screenPt: p.pt,
+                    depth: p.depth,
+                    bhPt: lastBlackHoleScreenPt,
+                    bhRadiusPts: lastBlackHoleRadiusPts,
+                    effYaw: effYaw,
+                    viewSize: size,
+                    blend: ub
+                )
+                : p.pt
+
+            if finalPt.x < -36 || finalPt.x > size.width + 36 || finalPt.y < -36 || finalPt.y > size.height + 36 { continue }
             let isInteractive = inUniverse || (focusedGalaxy == nil) || (focusedGalaxy == item.galaxy)
-            projected.append(ProjectedStar(sampleIndex: idx, screenPt: p.pt, depth: p.depth, scale: p.scale, isInteractive: isInteractive))
+            projected.append(ProjectedStar(sampleIndex: idx, screenPt: finalPt, depth: p.depth, scale: p.scale, isInteractive: isInteractive))
         }
 
         projected.sort { $0.depth > $1.depth }
         lastProjectedStars = projected
         lastSunProj = project(wx: 0, wy: 0, wz: 0, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size)
-
-        let bhW = blackHoleWorldAnchor()
-        if let bhP = project(wx: bhW.x, wy: bhW.y, wz: bhW.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size) {
-            lastBlackHoleScreenPt = bhP.pt
-        } else {
-            lastBlackHoleScreenPt = CGPoint(x: size.width * 0.5, y: size.height * 0.58)
-        }
     }
 
     func projectDrumKits(
@@ -573,21 +695,29 @@ final class StarfieldCameraRig {
     }
 }
 
-// MARK: - Metal Vertex Layouts & Dual-Pipeline Shaders (Points + Lightweight 3D Multi-Plane Quads)
+// MARK: - Metal Vertex Layouts, Uniforms & Shaders
+// (Point Sprites + Far E/W Nebula Quads + Offscreen Soft Analytic Gargantua BH + Optical Bloom Composite)
 
-private struct MetalPointVertex {
+struct MetalPointVertex {
     var positionNDC: SIMD2<Float>
     var pointSizePx: Float
-    var styleKind: Float    // 0=star, 1=cluster nebula, 2=sun, 3=Milky Way, 4=Gargantua BH, 5=N64 Curved BH, 7=Warp Streak
+    var styleKind: Float    // 0=star, 1=cluster nebula, 2=sun, 3=Milky Way, 4=Cluster Gargantua BH, 5=N64 Curved BH, 7=Warp Streak
     var color: SIMD4<Float>
     var extra: SIMD4<Float>
 }
 
-/// 16-byte aligned quad vertex for the 4-line 3D cross-hatch UNIVERSE nebula (exact Swift/Metal layout match)
-private struct MetalNebulaQuadVertex {
-    var clipPos: SIMD4<Float>      // (ndcX * depth, ndcY * depth, 0.0, depth) -> true perspective-correct UVs
+struct MetalNebulaQuadVertex {
+    var clipPos: SIMD4<Float>      // (ndcX * depth, ndcY * depth, 0.0, depth)
     var uvParams: SIMD4<Float>     // (u, v, seedOffset, uvAngle)
     var styleParams: SIMD4<Float>  // (tintMix, dustCut, precomputedPlaneAlpha, octaves)
+}
+
+/// Strictly 16-byte aligned uniform block shared by Swift and MSL
+struct MetalGargantuaUniforms {
+    var centerRadiusAspect: SIMD4<Float> // (bhCenterNDC.x, bhCenterNDC.y, bhRadiusNDC_Y, aspect)
+    var anglesTimeOpacity: SIMD4<Float>  // (effYaw, effPitch, time, opacity)
+    var styleParams: SIMD4<Float>        // (diskTilt, plasmaIntensity, gasBreakup, warpFlash)
+    var compositeParams: SIMD4<Float>    // (bloomStrength, texelSizeX, texelSizeY, grainPhase)
 }
 
 private let drumbaMetalShaderSource = """
@@ -595,7 +725,7 @@ private let drumbaMetalShaderSource = """
 using namespace metal;
 
 // -------------------------------------------------------------------------
-// 1. Point Sprite Pipeline (Stars, Cluster Nebulae, Sun, Milky Way, Black Holes, Warp Streaks)
+// 1. Point Sprite Pipeline (Stars, Cluster Nebulae, Sun, Milky Way, Cluster BH, N64 BH, Warp Streaks)
 // -------------------------------------------------------------------------
 
 struct PointVertex {
@@ -659,7 +789,7 @@ fragment float4 drumbaStarFragment(
         return float4(col * a, a);
     }
 
-    // 5: N64/PS1 Camera-Facing Curved-Rim Hollow Spherical Black Hole (Drum Kits Inspect Centerpiece)
+    // 5: N64/PS1 Camera-Facing Curved-Rim Hollow Spherical Black Hole (Drum Kits Inspect)
     if (in.styleKind > 4.5) {
         float yaw = in.extra.x;
         float pitch = in.extra.y;
@@ -703,7 +833,7 @@ fragment float4 drumbaStarFragment(
         return float4(finalCol * totalAlpha, totalAlpha);
     }
 
-    // 4: Interstellar Gargantua Black Hole (Background centerpiece)
+    // 4: Cluster Mode Background Gargantua Black Hole (Preserved Untouched)
     if (in.styleKind > 3.5) {
         float ca = cos(in.extra.x);
         float sa = sin(in.extra.x);
@@ -825,54 +955,26 @@ fragment float4 drumbaStarFragment(
         return float4(in.color.rgb * a, a);
     }
 
-    // 0: Crisp Star + Halo + Optional 4-Point Diffraction Glint
-    float halo = exp(-r * r * 6.8) * in.extra.y;
-    float body = smoothstep(0.36, 0.16, r);
-    float innerWhite = smoothstep(0.20, 0.04, r) * in.extra.x;
+    // 0: Calm, Crisp Sandbox-Character Star + Soft Halo + Restrained Optional Glint
+    float halo = exp(-r * r * 7.6) * in.extra.y;
+    float body = smoothstep(0.35, 0.14, r);
+    float innerWhite = smoothstep(0.22, 0.04, r) * in.extra.x;
 
     float glint = 0.0;
     if (in.extra.z > 0.01) {
-        float ax = exp(-abs(d.y) * 16.0) * smoothstep(1.0, 0.05, abs(d.x));
-        float ay = exp(-abs(d.x) * 16.0) * smoothstep(1.0, 0.05, abs(d.y));
+        float ax = exp(-abs(d.y) * 18.0) * smoothstep(1.0, 0.08, abs(d.x));
+        float ay = exp(-abs(d.x) * 18.0) * smoothstep(1.0, 0.08, abs(d.y));
         glint = max(ax, ay) * in.extra.z;
     }
 
-    float3 col = mix(in.color.rgb, float3(1.0, 1.0, 1.0), clamp(innerWhite + glint, 0.0, 1.0));
-    float a = clamp(max(body, halo) + glint * 0.85, 0.0, 1.0) * in.color.a;
+    float3 col = mix(in.color.rgb, float3(1.0, 1.0, 1.0), clamp(innerWhite + glint * 0.85, 0.0, 1.0));
+    float a = clamp(max(body, halo) + glint * 0.72, 0.0, 1.0) * in.color.a;
     return float4(col * a, a);
 }
 
 // -------------------------------------------------------------------------
-// 2. UNIVERSE 4-Line 3D Multi-Plane Nebula Quad Pipeline (Non-Whirlpool FBM + Dust Cut)
-//    Optimized for weaker iPads: early radial discard, FP32 hash stability + FP16 color/blend,
-//    CPU-precomputed grazing & distance fade, and adaptive 2/3-octave thermal scaling.
+// 2. Shared Noise Helpers + Far-Background E/W Nebula Quad Pipeline
 // -------------------------------------------------------------------------
-
-struct NebulaQuadVertex {
-    float4 clipPos;
-    float4 uvParams;
-    float4 styleParams;
-};
-
-struct NebulaQuadOut {
-    float4 position [[position]];
-    float2 uv;
-    float2 seedAngle;
-    half4 styleParams;
-};
-
-vertex NebulaQuadOut drumbaNebulaVertex(
-    const device NebulaQuadVertex* verts [[buffer(0)]],
-    uint vid [[vertex_id]]
-) {
-    NebulaQuadVertex v = verts[vid];
-    NebulaQuadOut out;
-    out.position = v.clipPos;
-    out.uv = v.uvParams.xy;
-    out.seedAngle = v.uvParams.zw;
-    out.styleParams = half4(v.styleParams);
-    return out;
-}
 
 inline float nebHash21(float2 p) {
     p = fract(p * float2(234.34, 435.345));
@@ -913,8 +1015,33 @@ inline float nebRidged2(float2 p) {
     return 0.60 * (r0 * r0) + 0.30 * (r1 * r1);
 }
 
+struct NebulaQuadVertex {
+    float4 clipPos;
+    float4 uvParams;
+    float4 styleParams;
+};
+
+struct NebulaQuadOut {
+    float4 position [[position]];
+    float2 uv;
+    float2 seedAngle;
+    half4 styleParams;
+};
+
+vertex NebulaQuadOut drumbaNebulaVertex(
+    const device NebulaQuadVertex* verts [[buffer(0)]],
+    uint vid [[vertex_id]]
+) {
+    NebulaQuadVertex v = verts[vid];
+    NebulaQuadOut out;
+    out.position = v.clipPos;
+    out.uv = v.uvParams.xy;
+    out.seedAngle = v.uvParams.zw;
+    out.styleParams = half4(v.styleParams);
+    return out;
+}
+
 fragment half4 drumbaNebulaFragment(NebulaQuadOut in [[stage_in]]) {
-    // 1. Fast early-out radial ellipse discard (skips ~25% of quad pixels before any noise)
     half2 p = half2(in.uv) * 2.0h - 1.0h;
     half r2 = dot(p, p);
     if (r2 >= 0.96h) { discard_fragment(); }
@@ -934,7 +1061,6 @@ fragment half4 drumbaNebulaFragment(NebulaQuadOut in [[stage_in]]) {
     float seed = in.seedAngle.x;
     float2 uv = rotP * 1.45 + float2(seed * 0.13, seed * 0.09);
 
-    // 2. Non-whirlpool FBM domain warp
     float2 warp = float2(
         nebFbm(uv * 1.25, octaves),
         nebFbm(uv * 1.25 + float2(5.2, 1.3), octaves)
@@ -943,7 +1069,6 @@ fragment half4 drumbaNebulaFragment(NebulaQuadOut in [[stage_in]]) {
     half cloudMask = smoothstep(0.24h, 0.86h, gas) * softEdge;
     if (cloudMask <= 0.008h) { discard_fragment(); }
 
-    // 3. Dark dust lanes carved through emission clouds
     half dustRaw = half(nebRidged2(uv * 2.45 - warp * 0.90));
     half dustLane = smoothstep(dustCut, dustCut + 0.30h, dustRaw);
     half density = max(cloudMask * (1.0h - dustLane * 0.90h), 0.0h);
@@ -951,33 +1076,241 @@ fragment half4 drumbaNebulaFragment(NebulaQuadOut in [[stage_in]]) {
     half alpha = clamp(density * planeAlpha, 0.0h, 1.0h);
     if (alpha <= 0.006h) { discard_fragment(); }
 
-    // 4. NASA-style slate-teal & warm-amber dust palette (FP16)
-    half3 coolCol = mix(half3(0.05h, 0.10h, 0.26h), half3(0.12h, 0.44h, 0.58h), smoothstep(0.20h, 0.85h, density));
-    half3 warmCol = mix(half3(0.22h, 0.09h, 0.17h), half3(0.88h, 0.54h, 0.28h), smoothstep(0.24h, 0.92h, density));
+    half3 coolCol = mix(half3(0.04h, 0.09h, 0.24h), half3(0.10h, 0.38h, 0.52h), smoothstep(0.20h, 0.85h, density));
+    half3 warmCol = mix(half3(0.20h, 0.08h, 0.15h), half3(0.78h, 0.46h, 0.24h), smoothstep(0.24h, 0.92h, density));
     half3 col = mix(coolCol, warmCol, tintMix);
-    col *= mix(1.0h, 0.12h, dustLane * smoothstep(0.12h, 0.72h, cloudMask));
+    col *= mix(1.0h, 0.14h, dustLane * smoothstep(0.12h, 0.72h, cloudMask));
 
     return half4(col * alpha, alpha);
 }
-"""
 
-private struct DrumbaMetalPipelines {
-    let point: MTLRenderPipelineState
-    let nebula: MTLRenderPipelineState
+// -------------------------------------------------------------------------
+// 3. UNIVERSE Offscreen Soft Analytic Gargantua Black Hole (0 Loops, Full-Screen Tri)
+//    Renders into a soft-scaled MTLTexture (0.73 Tier 2 / 0.56 Tier 1 / 0.40 Tier 0),
+//    avoiding the 511px point-size shrink bug while keeping the filmic smoky look.
+// -------------------------------------------------------------------------
+
+struct GargantuaUniforms {
+    float4 centerRadiusAspect; // (centerNDC.x, centerNDC.y, radiusNDC_Y, aspect)
+    float4 anglesTimeOpacity;  // (effYaw, effPitch, time, opacity)
+    float4 styleParams;        // (diskTilt, plasmaIntensity, gasBreakup, warpFlash)
+    float4 compositeParams;    // (bloomStrength, texelSizeX, texelSizeY, grainPhase)
+};
+
+struct FullscreenOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex FullscreenOut drumbaFullscreenTriVertex(uint vid [[vertex_id]]) {
+    FullscreenOut out;
+    float2 pos = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+    out.position = float4(pos, 0.0, 1.0);
+    out.uv = float2((pos.x + 1.0) * 0.5, (1.0 - pos.y) * 0.5);
+    return out;
 }
 
-private func configureMetalDrawableScale(_ uiView: MTKView, viewStyle: ConstellationViewStyle) {
+fragment float4 drumbaGargantuaFragment(
+    FullscreenOut in [[stage_in]],
+    constant GargantuaUniforms& u [[buffer(0)]]
+) {
+    float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+    float2 rel = ndc - u.centerRadiusAspect.xy;
+    float radiusY = max(u.centerRadiusAspect.z, 0.04);
+    float aspect = u.centerRadiusAspect.w;
+
+    float2 p = float2(rel.x * aspect, rel.y) / radiusY;
+    float r = length(p);
+    if (r > 2.45) { discard_fragment(); }
+
+    float yaw = u.anglesTimeOpacity.x;
+    float pitch = u.anglesTimeOpacity.y;
+    float t = u.anglesTimeOpacity.z;
+    float masterOpacity = u.anglesTimeOpacity.w;
+
+    float diskTilt = u.styleParams.x;
+    float plasmaInt = u.styleParams.y;
+    float gasBreakup = u.styleParams.z;
+    float warpFlash = u.styleParams.w;
+
+    // Subtle 3D roll & plane perspective coupled to user orbit angle
+    float roll = -0.045 - yaw * 0.11;
+    float cr = cos(roll), sr = sin(roll);
+    float2 q = float2(p.x * cr - p.y * sr, p.x * sr + p.y * cr);
+    float rq = length(q);
+    float ang = atan2(q.y, q.x);
+
+    // Event Horizon shadow
+    float rH = 0.415;
+    float shadow = 1.0 - smoothstep(rH - 0.014, rH + 0.018, rq);
+    float outsideVoid = 1.0 - shadow;
+
+    // Smoky domain-warped Keplerian plasma turbulence (loop-free 2-octave FBM)
+    float shear = log(max(rq, 0.18)) * 4.4;
+    float2 archNoiseUV = float2(ang * 1.9 - t * 0.38 - shear * 0.35, rq * 5.8 - t * 0.22);
+    float n1 = nebFbm(archNoiseUV, 2.0h);
+    float n2 = nebVnoise(archNoiseUV * 2.15 + float2(n1 * 1.4, -t * 0.45));
+    float smokyMod = mix(1.0, 0.52 + 0.86 * (n1 * 0.65 + n2 * 0.35), gasBreakup);
+    float dustRift = smoothstep(0.56, 0.88, n2) * gasBreakup * 0.42;
+
+    // Subtle pulsing flow along both inner arches and tapering side arms
+    float sidePulse = 0.88 + 0.12 * sin(rq * 9.0 - t * 1.65 - abs(q.x) * 3.2 + n1 * 2.4);
+
+    // 1. Blazing inner photon ring hugging the black void
+    float pDist = (rq - (rH + 0.022)) / 0.027;
+    float photonRing = exp(-pDist * pDist) * (1.28 + 0.24 * warpFlash) * outsideVoid;
+
+    // 2. Seamless upper & lower gravitational lensing arches (Interstellar silhouette)
+    float effTilt = clamp(diskTilt + pitch * 0.36, -0.52, 0.52);
+    float archEllip = length(float2(q.x * 0.90, q.y * (1.02 - 0.08 * abs(effTilt))));
+
+    // Upper arch rises gracefully over top; lower arch wraps tighter underneath
+    float uWidth = 0.115 + 0.035 * smoothstep(0.0, 0.65, q.y);
+    float uArch = exp(-pow((archEllip - (rH + 0.165)) / uWidth, 2.0)) * smoothstep(-0.22, 0.26, q.y);
+    float lWidth = 0.092 + 0.028 * smoothstep(0.0, 0.65, -q.y);
+    float lArch = exp(-pow((archEllip - (rH + 0.145)) / lWidth, 2.0)) * smoothstep(0.22, -0.26, q.y) * 0.88;
+
+    float archStriations = 0.78 + 0.22 * sin(archEllip * 28.0 - t * 1.05 + n1 * 3.1);
+    float lensingArches = (uArch + lArch) * archStriations * smokyMod * sidePulse * (1.0 - dustRift) * outsideVoid;
+
+    // 3. 3D-tilted front accretion disk crossing in front of shadow & tapering into side arms
+    float frontBow = -effTilt * 0.22 * sqrt(max(0.0, 1.0 - clamp((q.x / 1.45) * (q.x / 1.45), 0.0, 1.0)));
+    float diskY = q.y - frontBow;
+
+    // Pinch smoothly where the arches meet the horizontal wings
+    float wingSpread = smoothstep(0.35, 1.55, abs(q.x));
+    float diskThick = mix(0.044, 0.095, wingSpread) + 0.018 * abs(effTilt);
+    float dRatio = diskY / diskThick;
+    float diskXFade = smoothstep(2.28, 0.42, abs(q.x));
+
+    float2 diskNoiseUV = float2(q.x * 2.1 - t * 0.42, diskY * 11.5 + sin(q.x * 2.6 - t * 0.55) * 0.45);
+    float dn = nebFbm(diskNoiseUV, 2.0h);
+    float diskBreakup = mix(1.0, 0.48 + 0.92 * dn, gasBreakup);
+    float diskRibs = 0.76 + 0.24 * sin(abs(q.x) * 16.0 - t * 1.35 + dn * 2.8);
+
+    // Subtle dark equatorial dust lane across the foreground belt for 3D thickness
+    float frontDustCut = 1.0 - 0.34 * exp(-pow((diskY - 0.012) / 0.018, 2.0)) * smoothstep(0.95, 0.15, abs(q.x)) * gasBreakup;
+    float frontDisk = exp(-dRatio * dRatio) * diskXFade * diskBreakup * diskRibs * sidePulse * frontDustCut * 1.18;
+
+    // 4. Velvety outer atmospheric haze (eroded softly by noise so edges feel organic)
+    float outerHaze = exp(-rq * rq * 1.85) * mix(1.0, 0.72 + 0.45 * n1, gasBreakup * 0.75) * (0.24 + 0.12 * warpFlash) * outsideVoid;
+    float boundaryFade = smoothstep(2.42, 1.45, rq);
+
+    // 5. Relativistic Doppler beaming (approaching left glows hotter; receding right tapers warmer ember)
+    float dopplerAxis = clamp(0.56 - (q.x + yaw * 0.28) * 0.34, 0.18, 0.96);
+    float energy = (photonRing + lensingArches * 0.94 + frontDisk + outerHaze) * plasmaInt * boundaryFade;
+    float heat = clamp(dopplerAxis * 0.58 + energy * 0.42, 0.0, 1.0);
+
+    float3 deepEmber = float3(0.58, 0.16, 0.03);
+    float3 warmAmber = float3(0.98, 0.52, 0.13);
+    float3 paleGold  = float3(1.00, 0.85, 0.48);
+    float3 hotIvory  = float3(1.00, 0.97, 0.89);
+
+    float3 plasmaCol = mix(deepEmber, warmAmber, smoothstep(0.05, 0.55, heat));
+    plasmaCol = mix(plasmaCol, paleGold, smoothstep(0.45, 0.88, energy * 0.78 + dopplerAxis * 0.25));
+    plasmaCol = mix(plasmaCol, hotIvory, clamp(photonRing * 0.82 + frontDisk * 0.32 * dopplerAxis + warpFlash * 0.22, 0.0, 1.0));
+
+    // Composite front disk over shadow cleanly; keep pure black event horizon core intact
+    float lightAlpha = clamp(energy, 0.0, 1.0);
+    float shadowMask = shadow * (1.0 - clamp(frontDisk * 0.92, 0.0, 0.96));
+    float totalAlpha = clamp(max(shadowMask * 0.985, lightAlpha) * masterOpacity, 0.0, 1.0);
+
+    float3 voidBlack = float3(0.006, 0.007, 0.011);
+    float3 finalCol = mix(voidBlack, plasmaCol, clamp(lightAlpha / max(totalAlpha / max(masterOpacity, 0.001), 0.001), 0.0, 1.0));
+    // Re-darken pure shadow interior where front disk is absent
+    finalCol = mix(finalCol, voidBlack, shadowMask * 0.92);
+
+    return float4(finalCol * totalAlpha, totalAlpha);
+}
+
+// -------------------------------------------------------------------------
+// 4. Soft Black Hole Optical Bloom + Micro Film Grain Composite Pass
+//    Single-pass hardware bilinear upscale; 0 extra blur taps on Tier 0 Legacy!
+// -------------------------------------------------------------------------
+
+fragment float4 drumbaBHCompositeFragment(
+    FullscreenOut in [[stage_in]],
+    texture2d<float, access::sample> bhTex [[texture(0)]],
+    constant GargantuaUniforms& u [[buffer(0)]]
+) {
+    constexpr sampler linSamp(coord::normalized, address::clamp_to_edge, filter::linear);
+
+    float2 uv = in.uv;
+    float4 base = bhTex.sample(linSamp, uv);
+    float bloomAmt = u.compositeParams.x;
+
+    if (bloomAmt <= 0.01) {
+        if (base.a <= 0.002) { discard_fragment(); }
+        return base;
+    }
+
+    float2 px = u.compositeParams.yz;
+
+    // Tight 4-tap diagonal core softening
+    float2 o1 = px * 2.2;
+    float4 bTight = (
+        bhTex.sample(linSamp, uv + float2( o1.x,  o1.y)) +
+        bhTex.sample(linSamp, uv + float2(-o1.x,  o1.y)) +
+        bhTex.sample(linSamp, uv + float2( o1.x, -o1.y)) +
+        bhTex.sample(linSamp, uv + float2(-o1.x, -o1.y))
+    ) * 0.25;
+
+    // Wider 4-tap slightly anamorphic optical haze (horizontal reach > vertical)
+    float2 o2 = float2(px.x * 7.5, px.y * 5.2);
+    float4 bWide = (
+        bhTex.sample(linSamp, uv + float2( o2.x,  0.0)) +
+        bhTex.sample(linSamp, uv + float2(-o2.x,  0.0)) +
+        bhTex.sample(linSamp, uv + float2( 0.0,  o2.y)) +
+        bhTex.sample(linSamp, uv + float2( 0.0, -o2.y))
+    ) * 0.25;
+
+    // Subtle filmic bloom lift (only bright plasma blooms, preserving pure black shadow)
+    float3 bloomRGB = (bTight.rgb * 0.55 + bWide.rgb * 0.45) * bloomAmt * 0.58;
+    float bloomA = clamp((bTight.a * 0.45 + bWide.a * 0.35) * bloomAmt * 0.42, 0.0, 1.0);
+
+    float3 outRGB = base.rgb + bloomRGB * (1.0 - base.a * 0.35);
+    float outA = clamp(max(base.a, bloomA), 0.0, 1.0);
+    if (outA <= 0.002) { discard_fragment(); }
+
+    // Micro 70mm film grain prevents 8-bit orange gradient banding
+    float grain = (nebHash21(floor(in.position.xy) + float2(u.compositeParams.w * 17.0, 3.1)) - 0.5) * 0.014;
+    outRGB = max(float3(0.0), outRGB + grain * outA);
+
+    return float4(outRGB, outA);
+}
+"""
+
+struct DrumbaMetalPipelines {
+    let point: MTLRenderPipelineState
+    let nebula: MTLRenderPipelineState
+    let gargantua: MTLRenderPipelineState
+    let bhComposite: MTLRenderPipelineState
+}
+
+func configureMetalDrawableScale(_ uiView: MTKView, viewStyle: ConstellationViewStyle) {
     let thermal = ProcessInfo.processInfo.thermalState
     let isHot = (thermal == .serious || thermal == .critical)
 
     let scale: CGFloat
-    if viewStyle == .pixel || isHot {
+    if viewStyle == .pixel {
         scale = 0.42
         uiView.layer.magnificationFilter = .nearest
         uiView.layer.minificationFilter = .nearest
+    } else if isHot {
+        // Thermal relief stays smooth linear in HD rather than jarring into pixel blocks
+        scale = max(1.0, UIScreen.main.scale * 0.62)
+        uiView.layer.magnificationFilter = .linear
+        uiView.layer.minificationFilter = .linear
     } else {
-        let mem = ProcessInfo.processInfo.physicalMemory
-        scale = mem >= 7_500_000_000 ? UIScreen.main.scale : max(1.0, UIScreen.main.scale * 0.72)
+        let tier = DrumbaDeviceTierDetector.baseTier
+        switch tier {
+        case .tier0Legacy:
+            scale = max(1.0, UIScreen.main.scale * 0.65)
+        case .tier1Mid:
+            scale = max(1.0, UIScreen.main.scale * 0.80)
+        case .tier2Modern:
+            scale = UIScreen.main.scale
+        }
         uiView.layer.magnificationFilter = .linear
         uiView.layer.minificationFilter = .linear
     }
@@ -992,44 +1325,51 @@ private func configureMetalDrawableScale(_ uiView: MTKView, viewStyle: Constella
     }
 }
 
-private func buildDrumbaMetalPipelines(device: MTLDevice, pixelFormat: MTLPixelFormat) -> DrumbaMetalPipelines? {
+func buildDrumbaMetalPipelines(device: MTLDevice, pixelFormat: MTLPixelFormat) -> DrumbaMetalPipelines? {
     guard let library = try? device.makeLibrary(source: drumbaMetalShaderSource, options: nil),
           let starV = library.makeFunction(name: "drumbaStarVertex"),
           let starF = library.makeFunction(name: "drumbaStarFragment"),
           let nebV = library.makeFunction(name: "drumbaNebulaVertex"),
-          let nebF = library.makeFunction(name: "drumbaNebulaFragment") else {
+          let nebF = library.makeFunction(name: "drumbaNebulaFragment"),
+          let fsTriV = library.makeFunction(name: "drumbaFullscreenTriVertex"),
+          let gargF = library.makeFunction(name: "drumbaGargantuaFragment"),
+          let compF = library.makeFunction(name: "drumbaBHCompositeFragment") else {
         return nil
     }
 
-    func makePremulPipeline(v: MTLFunction, f: MTLFunction) -> MTLRenderPipelineState? {
+    func makePremulPipeline(v: MTLFunction, f: MTLFunction, blending: Bool = true) -> MTLRenderPipelineState? {
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = v
         desc.fragmentFunction = f
         desc.colorAttachments[0].pixelFormat = pixelFormat
-        desc.colorAttachments[0].isBlendingEnabled = true
-        desc.colorAttachments[0].rgbBlendOperation = .add
-        desc.colorAttachments[0].alphaBlendOperation = .add
-        desc.colorAttachments[0].sourceRGBBlendFactor = .one
-        desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        desc.colorAttachments[0].sourceAlphaBlendFactor = .one
-        desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        desc.colorAttachments[0].isBlendingEnabled = blending
+        if blending {
+            desc.colorAttachments[0].rgbBlendOperation = .add
+            desc.colorAttachments[0].alphaBlendOperation = .add
+            desc.colorAttachments[0].sourceRGBBlendFactor = .one
+            desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+            desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        }
         return try? device.makeRenderPipelineState(descriptor: desc)
     }
 
-    guard let pointPS = makePremulPipeline(v: starV, f: starF),
-          let nebPS = makePremulPipeline(v: nebV, f: nebF) else {
+    guard let pointPS = makePremulPipeline(v: starV, f: starF, blending: true),
+          let nebPS = makePremulPipeline(v: nebV, f: nebF, blending: true),
+          let gargPS = makePremulPipeline(v: fsTriV, f: gargF, blending: false),
+          let compPS = makePremulPipeline(v: fsTriV, f: compF, blending: true) else {
         return nil
     }
-    return DrumbaMetalPipelines(point: pointPS, nebula: nebPS)
+    return DrumbaMetalPipelines(point: pointPS, nebula: nebPS, gargantua: gargPS, bhComposite: compPS)
 }
 
 @inline(__always)
-private func cpuSmoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+func cpuSmoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
     let t = min(max((x - edge0) / max(edge1 - edge0, 1e-6), 0.0), 1.0)
     return t * t * (3.0 - 2.0 * t)
 }
-
-// MARK: - One-Shots Metal GPU Renderer (Cluster Galaxies + 4-Line 3D UNIVERSE Nebula + 300ms Warp + Black Hole)
+// MARK: - One-Shots Metal GPU Renderer
+// (Cluster Galaxies + Far E/W UNIVERSE Nebulae + Offscreen Soft Gargantua BH + Calm Sandbox Stars)
 
 struct ConstellationMetalCanvas: UIViewRepresentable {
     let camera: StarfieldCameraRig
@@ -1060,7 +1400,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
         view.autoResizeDrawable = false
         view.enableSetNeedsDisplay = false
         view.isPaused = false
-        view.preferredFramesPerSecond = 60
+        view.preferredFramesPerSecond = 24
 
         UserDefaults.standard.set(true, forKey: "drumba.crash_sentinel.metal_init_active")
 
@@ -1105,7 +1445,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
         var selectedSampleID: UUID? = nil
         var focusedGalaxy: SampleGalaxy? = nil
         var isUniverseMode: Bool = false
-        var viewStyle: ConstellationViewStyle = .pixel
+        var viewStyle: ConstellationViewStyle = .hd
         var zoomNorm: Double = 0
         var isDraggingReticle: Bool = false
         var reticleNorm: CGPoint = CGPoint(x: 0.34, y: 0.58)
@@ -1117,18 +1457,21 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
         private var commandQueue: MTLCommandQueue?
         private var pipelines: DrumbaMetalPipelines?
 
+        // Offscreen soft-scaled texture for UNIVERSE Gargantua Black Hole (hardware bilinear upscaled)
+        private var bhOffscreenTexture: MTLTexture?
+        private var bhTexWidth: Int = 0
+        private var bhTexHeight: Int = 0
+
         // Reusable shared Metal buffers (zero per-frame allocations)
         private var pointBuffer: MTLBuffer?
         private var pointCapacity: Int = 0
         private var bgPointVerts: [MetalPointVertex] = []
         private var starPointVerts: [MetalPointVertex] = []
-        private var starDepths: [Double] = []
 
         private var nebulaBuffer: MTLBuffer?
         private var nebulaCapacity: Int = 0
         private var builtPlanes: [BuiltNebulaPlane] = []
         private var nebulaQuadVerts: [MetalNebulaQuadVertex] = []
-        private var nebulaPlaneDepths: [Double] = []
 
         private var cleanFrameCount: Int = 0
 
@@ -1155,14 +1498,39 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             }
         }
 
+        private func ensureBHOffscreenTexture(device: MTLDevice, pixelFormat: MTLPixelFormat, width: Int, height: Int) -> MTLTexture? {
+            let safeW = max(64, width)
+            let safeH = max(64, height)
+            if let existing = bhOffscreenTexture, bhTexWidth == safeW, bhTexHeight == safeH {
+                return existing
+            }
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: pixelFormat,
+                width: safeW,
+                height: safeH,
+                mipmapped: false
+            )
+            desc.usage = [.renderTarget, .shaderRead]
+            desc.storageMode = .private
+            let tex = device.makeTexture(descriptor: desc)
+            bhOffscreenTexture = tex
+            bhTexWidth = safeW
+            bhTexHeight = safeH
+            return tex
+        }
+
         func updateTargetFps(on view: MTKView) {
+            let profile = DrumbaDeviceTierDetector.effectiveProfile(
+                requestedEco24Fps: nebulaSnapshot.use24FpsEco,
+                requestedPlanesPerSide: nebulaSnapshot.planesPerSide
+            )
             let thermal = ProcessInfo.processInfo.thermalState
             let desiredFps: Int
             if camera.isWarping {
-                desiredFps = 60
-            } else if isUniverseMode && nebulaSnapshot.use24FpsEco {
-                desiredFps = 24
-            } else if thermal == .serious || thermal == .critical {
+                desiredFps = (profile.tier == .tier0Legacy) ? 30 : 60
+            } else if isUniverseMode || camera.universeBlend > 0.05 {
+                desiredFps = profile.targetFPS
+            } else if profile.tier == .tier0Legacy || thermal == .serious || thermal == .critical {
                 desiredFps = 30
             } else {
                 desiredFps = 60
@@ -1188,7 +1556,13 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                   let drawable = view.currentDrawable,
                   let passDesc = view.currentRenderPassDescriptor else { return }
 
+            let profile = DrumbaDeviceTierDetector.effectiveProfile(
+                requestedEco24Fps: nebulaSnapshot.use24FpsEco,
+                requestedPlanesPerSide: nebulaSnapshot.planesPerSide
+            )
+
             let drawableW = Float(view.drawableSize.width)
+            let drawableH = Float(view.drawableSize.height)
             let drawableScale = Float(view.drawableSize.width / max(viewSize.width, 1))
             let now = Date().timeIntervalSinceReferenceDate
 
@@ -1241,22 +1615,20 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
 
             bgPointVerts.removeAll(keepingCapacity: true)
             starPointVerts.removeAll(keepingCapacity: true)
-            starDepths.removeAll(keepingCapacity: true)
             builtPlanes.removeAll(keepingCapacity: true)
             nebulaQuadVerts.removeAll(keepingCapacity: true)
-            nebulaPlaneDepths.removeAll(keepingCapacity: true)
 
             let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: viewSize)
-            let camWorldPos = camera.cameraWorldPosition(effYaw: effYaw, effPitch: effPitch, effDist: effDist)
             let isShipView = (focusedGalaxy != nil) && (camera.universeBlend < 0.5)
             let isPixel = (viewStyle == .pixel)
             let ub = Float(camera.universeBlend)
+            let clusterWeight = 1.0 - ub
             let warp = Float(camera.warpIntensity)
             let warpDir = camera.warpDirection
             let bhPt = camera.lastBlackHoleScreenPt
             let slowDrift = Float(now.truncatingRemainder(dividingBy: 628.0) * 0.55)
 
-            // 1. Deep-space background dust stars
+            // 1. Deep-space background dust stars (calm & subtly stretched in UNIVERSE)
             for dust in camera.dustStars {
                 if let dp = camera.project(
                     wx: dust.x, wy: dust.y, wz: dust.z,
@@ -1264,60 +1636,69 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     focal: focal * 0.72, effDist: effDist + 1.2,
                     size: viewSize
                 ) {
-                    if dp.pt.x < -14 || dp.pt.x > viewSize.width + 14 || dp.pt.y < -14 || dp.pt.y > viewSize.height + 14 { continue }
+                    let dustPt = (ub > 0.01 && warp <= 0.04)
+                        ? camera.applyUniverseGravityStretch(
+                            screenPt: dp.pt,
+                            depth: dp.depth + 0.8,
+                            bhPt: bhPt,
+                            bhRadiusPts: camera.lastBlackHoleRadiusPts,
+                            effYaw: effYaw,
+                            viewSize: viewSize,
+                            blend: Double(ub) * 0.55
+                        )
+                        : dp.pt
+
+                    if dustPt.x < -14 || dustPt.x > viewSize.width + 14 || dustPt.y < -14 || dustPt.y > viewSize.height + 14 { continue }
                     if warp > 0.04 {
-                        let dx = Float(dp.pt.x - bhPt.x)
-                        let dy = Float(dp.pt.y - bhPt.y)
+                        let dx = Float(dustPt.x - bhPt.x)
+                        let dy = Float(dustPt.y - bhPt.y)
                         let distNorm = min(hypot(dx, dy) / max(Float(viewSize.width) * 0.45, 1.0), 1.4)
                         let streakAng = atan2(dy, dx)
                         let streakPx = min(max((12.0 + 48.0 * warp * (0.45 + distNorm)) * drawableScale, 8.0), 160.0)
                         bgPointVerts.append(MetalPointVertex(
-                            positionNDC: toNDC(dp.pt),
+                            positionNDC: toNDC(dustPt),
                             pointSizePx: streakPx,
                             styleKind: 7,
                             color: SIMD4<Float>(0.88, 0.94, 1.0, Float(dust.alpha) * (1.0 + warp * 0.9)),
                             extra: SIMD4<Float>(streakAng, warp, 0.75, warpDir)
                         ))
                     } else {
-                        let px = max(isPixel ? 1.5 : 2.0, Float(dust.radius * 3.0) * drawableScale)
+                        let px = max(isPixel ? 1.5 : 2.0, Float(dust.radius * 2.8) * drawableScale)
                         bgPointVerts.append(MetalPointVertex(
-                            positionNDC: toNDC(dp.pt),
+                            positionNDC: toNDC(dustPt),
                             pointSizePx: px,
                             styleKind: 0,
-                            color: SIMD4<Float>(1, 1, 1, Float(dust.alpha)),
-                            extra: SIMD4<Float>(0.9, 0.0, 0.0, 0)
+                            color: SIMD4<Float>(0.92, 0.95, 1.0, Float(dust.alpha) * (1.0 - 0.15 * ub)),
+                            extra: SIMD4<Float>(0.75, 0.05, 0.0, 0)
                         ))
                     }
                 }
             }
 
-            // 2. Interstellar Gargantua Black Hole — ALWAYS behind all clouds & stars
-            let bhWorld = camera.blackHoleWorldAnchor()
-            if let bhProj = camera.project(
-                wx: bhWorld.x, wy: bhWorld.y, wz: bhWorld.z,
-                effYaw: effYaw, effPitch: effPitch,
-                focal: focal, effDist: effDist,
-                size: viewSize
-            ) {
-                let clusterPts = Float(min(max(bhProj.scale * 0.88, 92.0), 106.0))
-                let universePts = Float(min(max(bhProj.scale * 1.18, 124.0), 144.0))
-                let bhRadiusPts = clusterPts + (universePts - clusterPts) * ub + warp * 12.0
-                let bhPx = min(bhRadiusPts * 2.0 * drawableScale, 508.0)
+            // 2. Cluster Mode Background Gargantua Black Hole (Preserved Untouched — Fades Out Into UNIVERSE)
+            if clusterWeight > 0.01 {
+                let cBH = camera.clusterBlackHoleWorldAnchor()
+                if let bhProj = camera.project(
+                    wx: cBH.x, wy: cBH.y, wz: cBH.z,
+                    effYaw: effYaw, effPitch: effPitch,
+                    focal: focal, effDist: effDist,
+                    size: viewSize
+                ) {
+                    let clusterPts = Float(min(max(bhProj.scale * 0.88, 92.0), 106.0))
+                    let bhPx = min((clusterPts + warp * 10.0) * 2.0 * drawableScale, 508.0)
+                    let clusterAlpha: Float = (isShipView ? 0.34 : 0.86) * clusterWeight
 
-                let clusterAlpha: Float = isShipView ? 0.34 : 0.86
-                let bhAlpha: Float = clusterAlpha + (0.94 - clusterAlpha) * ub
-
-                bgPointVerts.append(MetalPointVertex(
-                    positionNDC: toNDC(bhProj.pt),
-                    pointSizePx: max(bhPx, 36.0),
-                    styleKind: 4,
-                    color: SIMD4<Float>(1.0, 0.72, 0.32, bhAlpha),
-                    extra: SIMD4<Float>(-0.05, ub, warp, slowDrift)
-                ))
+                    bgPointVerts.append(MetalPointVertex(
+                        positionNDC: toNDC(bhProj.pt),
+                        pointSizePx: max(bhPx, 36.0),
+                        styleKind: 4,
+                        color: SIMD4<Float>(1.0, 0.72, 0.32, clusterAlpha),
+                        extra: SIMD4<Float>(-0.05, 0.0, warp, slowDrift)
+                    ))
+                }
             }
 
-            // 3A. Cluster Mode Galaxy Nebula Gas Clouds (unchanged for Cluster mode)
-            let clusterWeight = 1.0 - ub
+            // 3A. Cluster Mode Galaxy Nebula Gas Clouds (Unchanged)
             if clusterWeight > 0.01 {
                 for galaxy in SampleGalaxy.allCases {
                     let a = galaxy.anchor3D
@@ -1354,82 +1735,46 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            // 3B. UNIVERSE Mode 4-Line 3D Cross-Hatch Multi-Plane Nebula Quads
-            //     With CPU grazing-angle & frustum culling + live thermal/low-RAM octave & cap adaptation
+            // 3B. UNIVERSE Far-Background East & West Flanking Nebula Clouds
+            //     Strictly way in the back, clear center behind Black Hole, NEVER bent by gravity.
             if ub > 0.01 {
-                let thermal = ProcessInfo.processInfo.thermalState
-                let memGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
-                let isHot = (thermal == .serious || thermal == .critical)
-                let isWarmOrLowMem = isHot || thermal == .fair || memGB < 3.8
-
-                let octaves: Float = isWarmOrLowMem ? 2.0 : 3.0
-                let maxAllowedPerLine = isHot ? 6 : (isPixel ? 14 : UniverseNebulaGeometry.maxPlanesPerLine)
-                let planesPerLine = min(max(nebulaSnapshot.planesPerLine, 3), maxAllowedPerLine)
-                let spread = nebulaSnapshot.spread
+                let planesPerSide = profile.nebulaPlanesPerSide
+                let octaves = profile.nebulaOctaves
                 let dustCut = Float(nebulaSnapshot.dustCut)
-                let baseOpacity = nebulaSnapshot.opacity
-                let cloudFade = Double(ub * (1.0 - warp * 0.55))
+                let sizeScale = nebulaSnapshot.cloudScale
+                let baseOpacity = nebulaSnapshot.opacity * profile.nebulaOpacityScale
+                let cloudFade = Double(ub * (1.0 - warp * 0.65))
 
-                for lineID in UniverseNebulaLineID.allCases {
-                    let cfg = nebulaSnapshot.config(for: lineID)
-                    guard cfg.visible, let slots = UniverseNebulaGeometry.slotsByLine[lineID] else { continue }
+                let cosY = cos(effYaw), sinY = sin(effYaw)
+                let cosP = cos(effPitch), sinP = sin(effPitch)
+                let camRight = SIMD3<Double>(cosY, 0.0, sinY)
+                let camUp = SIMD3<Double>(sinY * sinP, cosP, -cosY * sinP)
 
-                    let dir = lineID.dir
-                    let perp = lineID.perp
-                    let perpJitterScale = 0.55 + cfg.depthVolume * 0.22
-                    let sizeSpreadScale = 0.78 + spread * 0.25
+                for side in UniverseNebulaSide.allCases {
+                    guard nebulaSnapshot.isVisible(side),
+                          let slots = UniverseNebulaGeometry.slotsBySide[side] else { continue }
 
-                    for pi in 0..<planesPerLine {
-                        let slot = slots[pi]
-                        let sBase = planesPerLine == 1 ? 0.0 : (Double(pi) / Double(planesPerLine - 1)) * 2.0 - 1.0
-                        let s = min(max(sBase + slot.jitterAlong, -1.0), 1.0)
-                        let spine = UniverseNebulaGeometry.evalSpinePoint(lineID: lineID, config: cfg, s: s, spread: spread)
+                    let count = min(planesPerSide, slots.count)
+                    for i in 0..<count {
+                        let slot = slots[i]
+                        let center = SIMD3<Double>(slot.centerX, slot.centerY, slot.centerZ)
 
-                        let center = SIMD3<Double>(
-                            spine.x + perp.x * slot.jitterPerp * perpJitterScale,
-                            spine.y + perp.y * slot.jitterPerp * perpJitterScale,
-                            spine.z + slot.jitterZ * cfg.depthVolume
-                        )
+                        let planeAlpha = baseOpacity * Double(slot.alphaWeight) * cloudFade
+                        if planeAlpha <= 0.006 { continue }
 
-                        // 3D orientation (Euler Z * Y * X) matching sandbox Card Tilt + 3D U-bend depth slope
-                        let curveSlope = atan(s * cfg.bend * 0.85)
-                        let rx = slot.rotX * cfg.cardTilt + curveSlope * dir.y * 0.55
-                        let ry = slot.rotY * cfg.cardTilt - curveSlope * dir.x * 0.55
-                        let rz = slot.rotZ
+                        let cr = cos(slot.rollZ), sr = sin(slot.rollZ)
+                        let axisX = camRight * cr + camUp * sr
+                        let axisY = camUp * cr - camRight * sr
 
-                        let cx = cos(rx), sx = sin(rx)
-                        let cy = cos(ry), sy = sin(ry)
-                        let cz = cos(rz), sz = sin(rz)
-
-                        let axisX = SIMD3<Double>(cy * cz, cy * sz, -sy)
-                        let axisY = SIMD3<Double>(cz * sx * sy - cx * sz, cx * cz + sx * sy * sz, cy * sx)
-                        let normal = SIMD3<Double>(cx * cz * sy + sx * sz, -cz * sx + cx * sy * sz, cx * cy)
-
-                        // CPU Early-Out 1: Grazing-angle fade (skip edge-on planes completely)
-                        let toCam = camWorldPos - center
-                        let camDist = simd_length(toCam)
-                        guard camDist > 0.16 else { continue }
-                        let facing = abs(simd_dot(normal, toCam / camDist))
-                        let grazingFade = cpuSmoothstep(0.08, 0.56, facing)
-                        if grazingFade <= 0.01 { continue }
-
-                        // CPU Early-Out 2: Near/Far distance fade into pure black
-                        let halfW = slot.scaleX * sizeSpreadScale * 0.5
-                        let halfH = slot.scaleY * sizeSpreadScale * 0.5
-                        let halfDiag = hypot(halfW, halfH)
-                        let nearMin = max(0.20, halfDiag * 0.55)
-                        let nearFade = cpuSmoothstep(nearMin, nearMin + 0.36, camDist)
-                        let farFade = 1.0 - cpuSmoothstep(6.2, 11.2, camDist)
-                        let planeAlpha = grazingFade * nearFade * farFade * baseOpacity * Double(slot.alphaWeight) * cloudFade
-                        if planeAlpha <= 0.008 { continue }
-
-                        // Project 4 tilted 3D corners into perspective-correct clip coordinates
+                        let halfW = slot.width * sizeScale * 0.5
+                        let halfH = slot.height * sizeScale * 0.5
                         let offX = axisX * halfW
                         let offY = axisY * halfH
-                        let c0 = center - offX - offY // UV (0, 0)
-                        let c1 = center + offX - offY // UV (1, 0)
-                        let c2 = center - offX + offY // UV (0, 1)
-                        let c3 = center + offX + offY // UV (1, 1)
+
+                        let c0 = center - offX - offY
+                        let c1 = center + offX - offY
+                        let c2 = center - offX + offY
+                        let c3 = center + offX + offY
 
                         guard let p0 = camera.project(wx: c0.x, wy: c0.y, wz: c0.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: viewSize),
                               let p1 = camera.project(wx: c1.x, wy: c1.y, wz: c1.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: viewSize),
@@ -1438,7 +1783,6 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                             continue
                         }
 
-                        // CPU Early-Out 3: Screen-space bounding-box frustum cull
                         let minX = min(min(p0.pt.x, p1.pt.x), min(p2.pt.x, p3.pt.x))
                         let maxX = max(max(p0.pt.x, p1.pt.x), max(p2.pt.x, p3.pt.x))
                         let minY = min(min(p0.pt.y, p1.pt.y), min(p2.pt.y, p3.pt.y))
@@ -1471,12 +1815,9 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     }
                 }
 
-                // Back-to-front depth sort (farthest first)
                 builtPlanes.sort { $0.depth > $1.depth }
                 nebulaQuadVerts.reserveCapacity(builtPlanes.count * 6)
-                nebulaPlaneDepths.reserveCapacity(builtPlanes.count)
                 for bp in builtPlanes {
-                    nebulaPlaneDepths.append(bp.depth)
                     nebulaQuadVerts.append(bp.v0)
                     nebulaQuadVerts.append(bp.v1)
                     nebulaQuadVerts.append(bp.v2)
@@ -1486,12 +1827,12 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            // 4. Depth-Sorted Sample Stars & Central Sun
+            // 4. Depth-Sorted Sample Stars & Central Sun (Calm Sandbox Character in UNIVERSE Mode)
             let sunProj = (clusterWeight > 0.02) ? camera.lastSunProj : nil
             let sunDepth = sunProj?.depth ?? -999.0
             var sunDrawn = false
-            let densityScale: Float = samples.count > 1200 ? 0.78 : (samples.count > 500 ? 0.90 : 1.0)
-            let refDepth = isShipView ? 0.72 : (2.20 - 0.25 * Double(ub))
+            let densityScale: Float = samples.count > 1200 ? 0.80 : (samples.count > 500 ? 0.90 : 1.0)
+            let refDepth = isShipView ? 0.72 : (2.20 + 0.85 * Double(ub))
 
             func appendSun(_ sp: (pt: CGPoint, depth: Double, scale: Double)) {
                 let sunAlpha = clusterWeight
@@ -1508,7 +1849,6 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                         color: SIMD4<Float>(1.0, 0.86, 0.48, sunAlpha),
                         extra: SIMD4<Float>(streakAng, warp, 0.95, warpDir)
                     ))
-                    starDepths.append(sp.depth)
                 } else {
                     let pulse = Float(1.0 + 0.045 * sin(now * 1.9))
                     let coreR = min(max(Float(sp.scale * 0.068) * pulse, isShipView ? 9.0 : 14.0), 24.0)
@@ -1520,7 +1860,6 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                         color: SIMD4<Float>(1.0, 0.78, 0.34, sunAlpha),
                         extra: .zero
                     ))
-                    starDepths.append(sp.depth)
                 }
             }
 
@@ -1534,12 +1873,16 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 let isSelected = (item.id == selectedSampleID)
                 let isDimmed = !p.isInteractive
 
-                let depthRatio = Float(min(max(refDepth / p.depth, 0.45), 1.85))
-                let depthAlpha = Float(min(max(0.36 + 0.64 * (refDepth / p.depth), 0.30), 1.0)) * (isDimmed ? 0.28 : 1.0)
+                let depthRatio = Float(min(max(refDepth / p.depth, 0.48), 1.55))
+                let rawDepthAlpha = Float(min(max(0.38 + 0.58 * (refDepth / p.depth), 0.30), 0.96))
+                let uTraits = camera.universeTraits(for: item)
+
+                // Slow, subtle breathing (replaces rapid firefly blinking in UNIVERSE)
+                let calmBreath = Float(0.94 + 0.06 * sin(now * 0.85 + Double(uTraits.twinkleSeed) * 0.37))
+                let depthAlpha = rawDepthAlpha * (isDimmed ? 0.28 : (1.0 - ub + ub * calmBreath))
 
                 let w = item.traditionalWildScore
                 let cRgb = w < 0.35 ? item.galaxy.coreRGB : (w < 0.70 ? item.galaxy.midRGB : item.galaxy.outerRGB)
-                let uTraits = camera.universeTraits(for: item)
                 let uRgb = uTraits.rgb
                 let rgb: (Float, Float, Float) = (
                     cRgb.0 + (uRgb.0 - cRgb.0) * ub,
@@ -1561,40 +1904,41 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                         color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, min(1.0, depthAlpha * (1.0 + warp * 0.5))),
                         extra: SIMD4<Float>(streakAng, warp, 0.70, warpDir)
                     ))
-                    starDepths.append(p.depth)
                     continue
                 }
 
+                // Restrained, grounded star sizing matching the sandbox reference feel
                 let baseDot: Float = isSelected
-                    ? 4.4
-                    : ((isShipView ? 2.2 : (1.7 + 0.35 * ub)) * depthRatio * densityScale)
-                let dotR = min(max(baseDot, 1.0), isSelected ? 4.8 : 4.4)
+                    ? 4.2
+                    : ((isShipView ? 2.2 : (1.70 + 0.12 * ub)) * depthRatio * densityScale)
+                let dotR = min(max(baseDot, 1.05), isSelected ? 4.6 : 3.6)
 
-                let glintWave = sin(now * 2.6 + Double(p.sampleIndex) * 2.17 + Double(uTraits.twinkleSeed) * 0.13)
+                // Ultra-subtle occasional shimmer (only ~1 in 29 stars gently glints in UNIVERSE)
                 let glintStrength: Float = {
-                    if isSelected { return 0.95 }
+                    if isSelected { return 0.88 }
                     if isDimmed { return 0.0 }
                     if ub > 0.45 {
-                        if uTraits.twinkleSeed % 6 == 0 {
-                            let pulse = Float(0.45 + 0.55 * (glintWave * 0.5 + 0.5))
-                            return pulse * (isPixel ? 0.62 : 0.92) * ub
+                        if !isPixel && uTraits.twinkleSeed % 29 == 0 {
+                            let slowWave = sin(now * 0.72 + Double(uTraits.twinkleSeed) * 0.41)
+                            if slowWave > 0.68 {
+                                return Float((slowWave - 0.68) / 0.32) * 0.34 * ub
+                            }
                         }
-                        if !isPixel && uTraits.twinkleSeed % 11 == 0 && glintWave > 0.35 {
-                            return Float((glintWave - 0.35) / 0.65) * 0.72 * ub
-                        }
+                        return 0.0
                     }
-                    if !isPixel && p.sampleIndex % 17 == 0 && glintWave > 0.78 {
-                        return Float((glintWave - 0.78) / 0.22) * 0.82
+                    let clusterWave = sin(now * 1.6 + Double(p.sampleIndex) * 2.17)
+                    if !isPixel && p.sampleIndex % 23 == 0 && clusterWave > 0.82 {
+                        return Float((clusterWave - 0.82) / 0.18) * 0.58 * clusterWeight
                     }
                     return 0.0
                 }()
 
                 let spriteRadiusPts = isSelected
-                    ? 15.0
-                    : (glintStrength > 0.05 ? max(dotR * 3.6, 9.5 + 3.0 * ub) : dotR * 2.6)
-                let spritePx = min(max(spriteRadiusPts * 2.0 * drawableScale, isPixel ? 2.0 : 3.0), min(drawableW * 0.25, 160.0))
-                let whiteMix: Float = isSelected ? 0.95 : (ub > 0.5 ? 0.72 : (dotR >= 2.2 && !isDimmed ? 0.65 : 0.15))
-                let haloAmt: Float = isSelected ? 0.62 : (isPixel ? 0.20 : (0.28 + 0.14 * ub))
+                    ? 13.5
+                    : (glintStrength > 0.04 ? max(dotR * 3.1, 7.5) : dotR * 2.35)
+                let spritePx = min(max(spriteRadiusPts * 2.0 * drawableScale, isPixel ? 2.0 : 3.0), min(drawableW * 0.22, 140.0))
+                let whiteMix: Float = isSelected ? 0.92 : (ub > 0.5 ? 0.62 : (dotR >= 2.2 && !isDimmed ? 0.62 : 0.18))
+                let haloAmt: Float = isSelected ? 0.56 : (isPixel ? 0.16 : (ub > 0.5 ? 0.22 : 0.26))
 
                 starPointVerts.append(MetalPointVertex(
                     positionNDC: toNDC(p.screenPt),
@@ -1603,7 +1947,6 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, depthAlpha),
                     extra: SIMD4<Float>(whiteMix, haloAmt, glintStrength, 0)
                 ))
-                starDepths.append(p.depth)
             }
 
             if !sunDrawn, let sp = sunProj {
@@ -1640,11 +1983,11 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            // Upload nebula quad buffer
+            // Upload far-background E/W nebula quad buffer
             let totalNebVerts = nebulaQuadVerts.count
             if totalNebVerts > 0 {
                 if nebulaBuffer == nil || nebulaCapacity < totalNebVerts {
-                    let allocCount = max(totalNebVerts, 512)
+                    let allocCount = max(totalNebVerts, 256)
                     nebulaBuffer = device.makeBuffer(length: allocCount * MemoryLayout<MetalNebulaQuadVertex>.stride, options: .storageModeShared)
                     nebulaCapacity = allocCount
                 }
@@ -1657,65 +2000,106 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            guard let cmdBuf = queue.makeCommandBuffer(),
-                  let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else { return }
+            guard let cmdBuf = queue.makeCommandBuffer() else { return }
 
-            // Pass A: Background dust, Gargantua Black Hole, and Cluster mode soft clouds
+            // Pass 0 (UNIVERSE Only): Render Analytic Interstellar Gargantua BH into Soft-Scaled Offscreen Texture
+            var renderedBHTex: MTLTexture? = nil
+            var bhUniforms = MetalGargantuaUniforms(
+                centerRadiusAspect: .zero,
+                anglesTimeOpacity: .zero,
+                styleParams: .zero,
+                compositeParams: .zero
+            )
+
+            if ub > 0.01 {
+                let uBH = camera.universeBlackHoleWorldAnchor()
+                if let bhProj = camera.project(
+                    wx: uBH.x, wy: uBH.y, wz: uBH.z,
+                    effYaw: effYaw, effPitch: effPitch,
+                    focal: focal, effDist: effDist,
+                    size: viewSize
+                ) {
+                    let bhNDC = toNDC(bhProj.pt)
+                    let bhRadiusPts = min(
+                        max(bhProj.scale * Double(UniverseBlackHoleBaseline.scaleSize) * 1.18, 92.0),
+                        Double(max(viewSize.width, viewSize.height)) * 1.85
+                    )
+                    let bhRadiusNDC_Y = Float(bhRadiusPts * 2.0 / max(viewSize.height, 1.0))
+                    let aspect = Float(viewSize.width / max(viewSize.height, 1.0))
+
+                    let effectiveSoftScale = isPixel ? min(profile.bhSoftScale, 0.55) : profile.bhSoftScale
+                    let offW = max(64, Int(round(drawableW * effectiveSoftScale)))
+                    let offH = max(64, Int(round(drawableH * effectiveSoftScale)))
+
+                    if let offTex = ensureBHOffscreenTexture(device: device, pixelFormat: view.colorPixelFormat, width: offW, height: offH) {
+                        let bhTime = Float(now.truncatingRemainder(dividingBy: 3600.0))
+                        let bhOpacity = ub * 0.98
+                        let bloomAmt = isPixel ? min(profile.bloomStrength, 0.35) : profile.bloomStrength
+
+                        bhUniforms = MetalGargantuaUniforms(
+                            centerRadiusAspect: SIMD4<Float>(bhNDC.x, bhNDC.y, bhRadiusNDC_Y, aspect),
+                            anglesTimeOpacity: SIMD4<Float>(Float(effYaw), Float(effPitch), bhTime, bhOpacity),
+                            styleParams: SIMD4<Float>(
+                                UniverseBlackHoleBaseline.diskTilt3D,
+                                UniverseBlackHoleBaseline.plasmaIntensity,
+                                UniverseBlackHoleBaseline.gasBreakupMist,
+                                warp
+                            ),
+                            compositeParams: SIMD4<Float>(
+                                bloomAmt,
+                                1.0 / Float(offW),
+                                1.0 / Float(offH),
+                                Float(now.truncatingRemainder(dividingBy: 100.0))
+                            )
+                        )
+
+                        let offPass = MTLRenderPassDescriptor()
+                        offPass.colorAttachments[0].texture = offTex
+                        offPass.colorAttachments[0].loadAction = .clear
+                        offPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+                        offPass.colorAttachments[0].storeAction = .store
+
+                        if let bhEnc = cmdBuf.makeRenderCommandEncoder(descriptor: offPass) {
+                            bhEnc.setRenderPipelineState(pipelines.gargantua)
+                            bhEnc.setFragmentBytes(&bhUniforms, length: MemoryLayout<MetalGargantuaUniforms>.stride, index: 0)
+                            bhEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                            bhEnc.endEncoding()
+                            renderedBHTex = offTex
+                        }
+                    }
+                }
+            }
+
+            // Pass 1: Main Screen Composite
+            guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else { return }
+
+            // 1A. Background dust, Cluster BH, and Cluster galaxy clouds
             if bgCount > 0, let pb = pointBuffer {
                 encoder.setRenderPipelineState(pipelines.point)
                 encoder.setVertexBuffer(pb, offset: 0, index: 0)
                 encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: bgCount)
             }
 
-            // Pass B: True 3D depth-interleaved Sample Stars & 4-Line UNIVERSE Nebula Quads
-            //         Bucketed into up to 6 depth slices so clouds physically pass in front of / behind
-            //         stars as you adjust Front/Back & 3D U-Bend with minimal pipeline switches.
-            let planeCount = nebulaPlaneDepths.count
-            if planeCount == 0 {
-                if starCount > 0, let pb = pointBuffer {
-                    encoder.setRenderPipelineState(pipelines.point)
-                    encoder.setVertexBuffer(pb, offset: 0, index: 0)
-                    encoder.drawPrimitives(type: .point, vertexStart: bgCount, vertexCount: starCount)
-                }
-            } else if let nb = nebulaBuffer {
-                let sliceCount = min(6, planeCount)
-                var starCursor = 0
-                var planeCursor = 0
+            // 1B. Far-Background East & West Flanking Nebulae (strictly behind BH & stars)
+            if totalNebVerts > 0, let nb = nebulaBuffer {
+                encoder.setRenderPipelineState(pipelines.nebula)
+                encoder.setVertexBuffer(nb, offset: 0, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: totalNebVerts)
+            }
 
-                for slice in 0..<sliceCount {
-                    let nextPlaneEnd = (slice == sliceCount - 1)
-                        ? planeCount
-                        : ((slice + 1) * planeCount) / sliceCount
-                    guard nextPlaneEnd > planeCursor else { continue }
+            // 1C. Soft UNIVERSE Gargantua Black Hole + Optical Bloom Composite (behind all stars)
+            if let bhTex = renderedBHTex {
+                encoder.setRenderPipelineState(pipelines.bhComposite)
+                encoder.setFragmentTexture(bhTex, index: 0)
+                encoder.setFragmentBytes(&bhUniforms, length: MemoryLayout<MetalGargantuaUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
 
-                    let thresholdDepth = nebulaPlaneDepths[planeCursor]
-
-                    // Draw stars deeper than this nebula slice
-                    let starBatchStart = starCursor
-                    while starCursor < starCount && starDepths[starCursor] >= thresholdDepth {
-                        starCursor += 1
-                    }
-                    let starBatchLen = starCursor - starBatchStart
-                    if starBatchLen > 0, let pb = pointBuffer {
-                        encoder.setRenderPipelineState(pipelines.point)
-                        encoder.setVertexBuffer(pb, offset: 0, index: 0)
-                        encoder.drawPrimitives(type: .point, vertexStart: bgCount + starBatchStart, vertexCount: starBatchLen)
-                    }
-
-                    // Draw this back-to-front nebula quad slice
-                    let planeBatchLen = nextPlaneEnd - planeCursor
-                    encoder.setRenderPipelineState(pipelines.nebula)
-                    encoder.setVertexBuffer(nb, offset: 0, index: 0)
-                    encoder.drawPrimitives(type: .triangle, vertexStart: planeCursor * 6, vertexCount: planeBatchLen * 6)
-                    planeCursor = nextPlaneEnd
-                }
-
-                // Draw remaining foreground stars closer than all nebula planes
-                if starCursor < starCount, let pb = pointBuffer {
-                    encoder.setRenderPipelineState(pipelines.point)
-                    encoder.setVertexBuffer(pb, offset: 0, index: 0)
-                    encoder.drawPrimitives(type: .point, vertexStart: bgCount + starCursor, vertexCount: starCount - starCursor)
-                }
+            // 1D. Crisp Full-Resolution Sample Stars & Central Sun
+            if starCount > 0, let pb = pointBuffer {
+                encoder.setRenderPipelineState(pipelines.point)
+                encoder.setVertexBuffer(pb, offset: 0, index: 0)
+                encoder.drawPrimitives(type: .point, vertexStart: bgCount, vertexCount: starCount)
             }
 
             encoder.endEncoding()
@@ -1795,7 +2179,7 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
         var selectedKitName: String? = nil
         var inspectedKit: SavedKitSummary? = nil
         var selectedInspectChannel: Int = 0
-        var viewStyle: ConstellationViewStyle = .pixel
+        var viewStyle: ConstellationViewStyle = .hd
         var zoomNorm: Double = 0
         var isDraggingReticle: Bool = false
         var reticleNorm: CGPoint = CGPoint(x: 0.48, y: 0.52)
