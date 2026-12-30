@@ -7,6 +7,7 @@ struct ContentView: View {
     @ObservedObject var audio: AudioEngine
     @State private var showSaveKitSheet = false
     @State private var showSoundBrowser = false
+    @State private var showWrenchSettings = false
     @State private var browserTab: BrowserLibraryTab = .oneShots
 
     // Temporary test-reference performance bar (flip to false or remove for final release)
@@ -166,36 +167,30 @@ struct ContentView: View {
                     .cornerRadius(6)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
 
-                Menu {
-                    Button {
-                        showSaveKitSheet = true
-                    } label: {
-                        Label("Save Drum Kit...", systemImage: "square.and.arrow.down")
-                    }
-
-                    Button {
-                        browserTab = .drumKits
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            showSoundBrowser = true
-                        }
-                    } label: {
-                        Label("Load Drum Kit...", systemImage: "sparkles")
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        audio.resetToInitKit()
-                    } label: {
-                        Label("Reset to Init Kit", systemImage: "arrow.counterclockwise")
-                    }
+                // Wrench Settings Popover (Save/Load Drum Kit removed; houses live UNIVERSE Nebula controls)
+                Button {
+                    showWrenchSettings.toggle()
                 } label: {
                     Image(systemName: "wrench.and.screwdriver")
-                        .foregroundColor(.gray)
+                        .foregroundColor(showWrenchSettings ? amber : .gray)
                         .frame(width: 32, height: 32)
-                        .background(cardDark)
+                        .background(showWrenchSettings ? Color(red: 0.20, green: 0.15, blue: 0.09) : cardDark)
                         .cornerRadius(6)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(showWrenchSettings ? amber.opacity(0.8) : borderDark, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showWrenchSettings, arrowEdge: .top) {
+                    UniverseNebulaControlsView(
+                        onResetInitKit: {
+                            showWrenchSettings = false
+                            audio.resetToInitKit()
+                        }
+                    )
+                    .frame(width: 332, height: 540)
+                    .preferredColorScheme(.dark)
                 }
             }
             .frame(maxWidth: .infinity)
