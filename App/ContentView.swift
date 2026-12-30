@@ -167,7 +167,7 @@ struct ContentView: View {
                     .cornerRadius(6)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
 
-                // Wrench Settings Popover (Save/Load Drum Kit removed; houses live UNIVERSE Nebula controls)
+                // Wrench Settings Popover (UNIVERSE Far E/W Backdrop Controls + Tier Badge + Init Kit Reset)
                 Button {
                     showWrenchSettings.toggle()
                 } label: {
@@ -189,7 +189,7 @@ struct ContentView: View {
                             audio.resetToInitKit()
                         }
                     )
-                    .frame(width: 332, height: 540)
+                    .frame(width: 332, height: 430)
                     .preferredColorScheme(.dark)
                 }
             }
