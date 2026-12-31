@@ -64,7 +64,7 @@ final class DrumbaGPUMeter: ObservableObject {
     }
 }
 
-// MARK: - User-Facing Constellation View Style (HD Main Default | PIXEL Secondary — Metal GPU)
+// MARK: - User-Facing Constellation View Style (Preserved for UI Compatibility — Pixel Engine Active)
 
 enum ConstellationViewStyle: String, CaseIterable, Identifiable, Sendable {
     case hd = "HD"
@@ -96,7 +96,7 @@ enum MilkyWayPalette {
     }
 }
 
-// MARK: - Universe Stellar Palette
+// MARK: - Universe Stellar Palette (Restored Wide East-to-West Star Spread)
 
 enum UniversePalette {
     static let starRGB: [(Float, Float, Float)] = [
@@ -128,7 +128,8 @@ enum UniversePalette {
 
         let theta = nextUnit() * Double.pi * 2.0
         let radial = 0.28 + pow(nextUnit(), 0.62) * 1.98
-        var x = cos(theta) * radial * 1.24
+        // Restored generous East-to-West horizontal spread (1.42x) so dense banks breathe cleanly
+        var x = cos(theta) * radial * 1.42
         var z = sin(theta) * radial * 0.92 - 0.18
 
         let yRaw = nextUnit()
@@ -252,7 +253,6 @@ struct ProjectedKitNode {
 }
 
 final class StarfieldCameraRig {
-    /// Exact unit conversion mapping Drumba's UNIVERSE camera distance (3.05) to the sandbox camera distance (8.80)
     static let sandboxUnitScale: Double = 8.80 / 3.05
 
     var targetX: Double = 0
@@ -264,7 +264,6 @@ final class StarfieldCameraRig {
     var galaxyInflation: Double = 0.0
     var panOffset: CGSize = .zero
 
-    // Single continuous zoom state (prevents zoom jumps/snaps during pinch & slider interaction)
     var smoothedZoomNorm: Double = 0.0
 
     var goalTargetX: Double = 0
@@ -286,7 +285,7 @@ final class StarfieldCameraRig {
     var isWarping: Bool = false
     private let warpDuration: TimeInterval = 0.30
 
-    // Velocity-coupled subtle plasma pulse phase + idle detection for thermal FPS pacing
+    // Velocity-coupled pulse phase + idle detection for thermal FPS pacing
     var prevEffYaw: Double = 0.0
     var prevEffPitch: Double = 0.56
     var prevCamDist: Double = 2.25
@@ -334,7 +333,7 @@ final class StarfieldCameraRig {
                 y: sin(phi) * r * 0.78,
                 z: sin(theta) * cos(phi) * r,
                 radius: CGFloat(0.65 + nextUnit() * 0.95),
-                alpha: 0.12 + nextUnit() * 0.24
+                alpha: 0.16 + nextUnit() * 0.24
             ))
         }
         return list
@@ -805,7 +804,7 @@ final class StarfieldCameraRig {
     }
 }
 
-// MARK: - Metal Vertex Layouts, Uniforms & Noise-LUT Gargantua Shaders (Original Short In-Place Taper)
+// MARK: - Metal Vertex Layouts, Uniforms & Pixel-Only Shaders (No HD Path, No Gas Nebula Math)
 
 struct MetalPointVertex {
     var positionNDC: SIMD2<Float>
@@ -813,12 +812,6 @@ struct MetalPointVertex {
     var styleKind: Float
     var color: SIMD4<Float>
     var extra: SIMD4<Float>
-}
-
-struct MetalNebulaQuadVertex {
-    var clipPos: SIMD4<Float>
-    var uvParams: SIMD4<Float>
-    var styleParams: SIMD4<Float>
 }
 
 struct MetalGargantuaUniforms {
@@ -839,7 +832,7 @@ private let drumbaMetalShaderSource = """
 using namespace metal;
 
 // -------------------------------------------------------------------------
-// 1. Point Sprite Pipeline
+// 1. Point Sprite Pipeline (Pixel-Safe Star Floor — Fades Without Vanishing)
 // -------------------------------------------------------------------------
 
 struct PointVertex {
@@ -878,6 +871,14 @@ fragment float4 drumbaStarFragment(
 ) {
     float2 d = (pc - float2(0.5)) * 2.0;
     float r = length(d);
+
+    // 1px exact-center pinpoint dust stars (never clipped or discarded)
+    if (in.styleKind < 0.5 && in.pointSize <= 1.5) {
+        float a = clamp(in.color.a, 0.14, 1.0);
+        float3 col = mix(in.color.rgb, float3(1.0), in.extra.x * 0.55);
+        return float4(col * a, a);
+    }
+
     if (r > 1.0) { discard_fragment(); }
 
     if (in.styleKind > 6.5) {
@@ -959,7 +960,7 @@ fragment float4 drumbaStarFragment(
         float outsideVoid = smoothstep(eventR - 0.012, eventR + 0.018, rr);
         float insideVoid = 1.0 - smoothstep(eventR - 0.014, eventR + 0.008, rr);
 
-        float pWidth = mix(0.020, 0.017, closeness);
+        float pWidth = mix(0.024, 0.020, closeness);
         float pDist = (rr - (eventR + 0.014)) / pWidth;
         float photonRing = exp(-pDist * pDist) * (1.15 + 0.16 * closeness + 0.22 * warpFlash) * outsideVoid;
 
@@ -969,17 +970,17 @@ fragment float4 drumbaStarFragment(
         float upperArch = exp(-uDist * uDist) * (1.0 - smoothstep(-0.28, 0.14, rot.y)) * outsideVoid;
         float lowerArch = exp(-lDist * lDist) * smoothstep(-0.14, 0.30, rot.y) * 0.84 * outsideVoid;
 
-        float archFreq = mix(34.0, 44.0, closeness);
+        float archFreq = mix(22.0, 28.0, closeness);
         float archStriations = 0.78 + 0.22 * sin(archR * archFreq - drift * 1.1 + cos(angle * 2.0) * 1.4);
         float lensingGlow = (upperArch + lowerArch) * archStriations;
 
         float curveOffset = 0.038 * (1.0 - clamp(rot.x * rot.x * 1.35, 0.0, 1.0));
         float diskY = rot.y - curveOffset;
-        float diskThick = 0.050 + 0.032 * abs(rot.x);
+        float diskThick = 0.056 + 0.034 * abs(rot.x);
         float dRatio = diskY / diskThick;
         float diskMask = exp(-dRatio * dRatio) * (1.0 - smoothstep(0.22, 1.0, abs(rot.x)));
-        float ringFreq = mix(26.0, 36.0, closeness);
-        float diskRings = 0.72 + 0.28 * sin(abs(rot.x) * ringFreq - drift * 1.45 + rot.y * 10.0);
+        float ringFreq = mix(18.0, 24.0, closeness);
+        float diskRings = 0.72 + 0.28 * sin(abs(rot.x) * ringFreq - drift * 1.45 + rot.y * 8.0);
         float frontDisk = diskMask * diskRings * (1.12 + 0.12 * closeness);
 
         float outerHalo = exp(-rr * rr * 4.2) * (0.22 + 0.08 * closeness + 0.14 * warpFlash) * outsideVoid;
@@ -1063,14 +1064,16 @@ fragment float4 drumbaStarFragment(
         return float4(in.color.rgb * a, a);
     }
 
-    float halo = exp(-r * r * 7.6) * in.extra.y;
-    float body = 1.0 - smoothstep(0.14, 0.35, r);
-    float innerWhite = (1.0 - smoothstep(0.04, 0.22, r)) * in.extra.x;
+    // Pixel-safe star core: guarantees the center pixel always renders cleanly at 3px+
+    // while outer pixels taper smoothly so far stars fade without disappearing
+    float halo = exp(-r * r * 5.6) * in.extra.y;
+    float body = 1.0 - smoothstep(0.28, 0.68, r);
+    float innerWhite = (1.0 - smoothstep(0.08, 0.38, r)) * in.extra.x;
 
     float glint = 0.0;
     if (in.extra.z > 0.01) {
-        float ax = exp(-abs(d.y) * 18.0) * (1.0 - smoothstep(0.08, 1.0, abs(d.x)));
-        float ay = exp(-abs(d.x) * 18.0) * (1.0 - smoothstep(0.08, 1.0, abs(d.y)));
+        float ax = exp(-abs(d.y) * 14.0) * (1.0 - smoothstep(0.08, 1.0, abs(d.x)));
+        float ay = exp(-abs(d.x) * 14.0) * (1.0 - smoothstep(0.08, 1.0, abs(d.y)));
         glint = max(ax, ay) * in.extra.z;
     }
 
@@ -1080,119 +1083,8 @@ fragment float4 drumbaStarFragment(
 }
 
 // -------------------------------------------------------------------------
-// 2. Shared Noise Helpers + Far-Background E/W Nebula Quad Pipeline
-// -------------------------------------------------------------------------
-
-inline float nebHash21(float2 p) {
-    p = fract(p * float2(234.34, 435.345));
-    p += dot(p, p + 34.23);
-    return fract(p.x * p.y);
-}
-
-inline float nebVnoise(float2 p) {
-    float2 i = floor(p);
-    float2 f = fract(p);
-    float2 u = f * f * (3.0 - 2.0 * f);
-    float a = nebHash21(i);
-    float b = nebHash21(i + float2(1.0, 0.0));
-    float c = nebHash21(i + float2(0.0, 1.0));
-    float d = nebHash21(i + float2(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-inline float nebFbm(float2 p, half octaves) {
-    float sum = 0.55 * nebVnoise(p);
-    const float2x2 rot = float2x2(float2(0.80, 0.60), float2(-0.60, 0.80));
-    p = rot * p * 2.06 + float2(11.3, 5.7);
-    sum += 0.275 * nebVnoise(p);
-    if (octaves > 2.5h) {
-        p = rot * p * 2.06 + float2(11.3, 5.7);
-        sum += 0.1375 * nebVnoise(p);
-    }
-    return sum;
-}
-
-inline float nebRidged2(float2 p) {
-    float n0 = nebVnoise(p);
-    float r0 = 1.0 - abs(n0 * 2.0 - 1.0);
-    const float2x2 rot = float2x2(float2(0.86, -0.50), float2(0.50, 0.86));
-    float2 p1 = rot * p * 2.15 + float2(4.1, 8.9);
-    float n1 = nebVnoise(p1);
-    float r1 = 1.0 - abs(n1 * 2.0 - 1.0);
-    return 0.60 * (r0 * r0) + 0.30 * (r1 * r1);
-}
-
-struct NebulaQuadVertex {
-    float4 clipPos;
-    float4 uvParams;
-    float4 styleParams;
-};
-
-struct NebulaQuadOut {
-    float4 position [[position]];
-    float2 uv;
-    float2 seedAngle;
-    half4 styleParams;
-};
-
-vertex NebulaQuadOut drumbaNebulaVertex(
-    const device NebulaQuadVertex* verts [[buffer(0)]],
-    uint vid [[vertex_id]]
-) {
-    NebulaQuadVertex v = verts[vid];
-    NebulaQuadOut out;
-    out.position = v.clipPos;
-    out.uv = v.uvParams.xy;
-    out.seedAngle = v.uvParams.zw;
-    out.styleParams = half4(v.styleParams);
-    return out;
-}
-
-fragment half4 drumbaNebulaFragment(NebulaQuadOut in [[stage_in]]) {
-    half2 p = half2(in.uv) * 2.0h - 1.0h;
-    half r2 = dot(p, p);
-    if (r2 >= 0.96h) { discard_fragment(); }
-    half softEdge = 1.0h - smoothstep(0.14h, 0.98h, sqrt(r2));
-    if (softEdge <= 0.01h) { discard_fragment(); }
-
-    half tintMix = in.styleParams.x;
-    half dustCut = in.styleParams.y;
-    half planeAlpha = in.styleParams.z;
-    half octaves = in.styleParams.w;
-
-    float ang = in.seedAngle.y;
-    float ca = cos(ang);
-    float sa = sin(ang);
-    float2 pf = float2(p);
-    float2 rotP = float2(pf.x * ca - pf.y * sa, pf.x * sa + pf.y * ca);
-    float seed = in.seedAngle.x;
-    float2 uv = rotP * 1.45 + float2(seed * 0.13, seed * 0.09);
-
-    float2 warp = float2(
-        nebFbm(uv * 1.25, octaves),
-        nebFbm(uv * 1.25 + float2(5.2, 1.3), octaves)
-    );
-    half gas = half(nebFbm(uv * 1.65 + warp * 1.30, octaves));
-    half cloudMask = smoothstep(0.24h, 0.86h, gas) * softEdge;
-    if (cloudMask <= 0.008h) { discard_fragment(); }
-
-    half dustRaw = half(nebRidged2(uv * 2.45 - warp * 0.90));
-    half dustLane = smoothstep(dustCut, dustCut + 0.30h, dustRaw);
-    half density = max(cloudMask * (1.0h - dustLane * 0.90h), 0.0h);
-
-    half alpha = clamp(density * planeAlpha, 0.0h, 1.0h);
-    if (alpha <= 0.006h) { discard_fragment(); }
-
-    half3 coolCol = mix(half3(0.04h, 0.09h, 0.24h), half3(0.10h, 0.38h, 0.52h), smoothstep(0.20h, 0.85h, density));
-    half3 warmCol = mix(half3(0.20h, 0.08h, 0.15h), half3(0.78h, 0.46h, 0.24h), smoothstep(0.24h, 0.92h, density));
-    half3 col = mix(coolCol, warmCol, tintMix);
-    col *= mix(1.0h, 0.14h, dustLane * smoothstep(0.12h, 0.72h, cloudMask));
-
-    return half4(col * alpha, alpha);
-}
-
-// -------------------------------------------------------------------------
-// 3. Hardware Noise-LUT 3D Gargantua Black Hole + Short In-Place Tapered Beam
+// 2. Pixel-Native 3D Gargantua Black Hole + Columnar Mirage Engine
+//    (Rigid Flat Disc Geometry + Pixel-Resolved Wave Columns + Short Taper)
 // -------------------------------------------------------------------------
 
 struct GargantuaUniforms {
@@ -1237,7 +1129,7 @@ inline float bhFbm2Tex(texture2d<half, access::sample> noiseTex, sampler s, floa
     return sum;
 }
 
-inline half4 bhSampleDisk(
+inline half4 bhSampleDiskPixelMirage(
     texture2d<half, access::sample> noiseTex,
     sampler noiseSamp,
     float2 xz,
@@ -1254,52 +1146,59 @@ inline half4 bhSampleDisk(
     float omega = 1.38 / pow(max(r, 0.92), 1.22);
     float shearedAng = ang - uTime * omega;
 
-    float tw1 = shearedAng + r * 1.18;
-    float tw2 = shearedAng * 2.0 - r * 1.92 + 1.4;
-    float cloud1 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw1), sin(tw1)) * (1.22 + r * 0.54) * 1.55);
-    float cloud2 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw2), sin(tw2)) * (1.78 + r * 0.44) * 1.90 + float2(cloud1 * 1.35, -cloud1 * 1.15));
+    // Lower-frequency sheared noise so pockets stay crisp at 0.42x pixel resolution
+    float tw1 = shearedAng + r * 0.95;
+    float tw2 = shearedAng * 2.0 - r * 1.48 + 1.4;
+    float cloud1 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw1), sin(tw1)) * (1.05 + r * 0.42) * 1.35);
+    float cloud2 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw2), sin(tw2)) * (1.42 + r * 0.34) * 1.55 + float2(cloud1 * 1.10, -cloud1 * 0.95));
     float turb = cloud1 * 0.58 + cloud2 * 0.42;
 
     float brk = clamp(uBreakup, 0.0, 1.4);
-    float innerEdgeR = 1.12 + (cloud2 - 0.5) * (0.16 * brk);
-    float outerEdgeR = 4.65 - (1.0 - cloud1) * (0.95 * brk);
+    float innerEdgeR = 1.12 + (cloud2 - 0.5) * (0.14 * brk);
+    float outerEdgeR = 4.65 - (1.0 - cloud1) * (0.85 * brk);
     float radialT = clamp((r - innerEdgeR) / max(outerEdgeR - innerEdgeR, 0.5), 0.0, 1.0);
 
     float innerMask = smoothstep(innerEdgeR, innerEdgeR + 0.36, r);
     float outerFade = 1.0 - smoothstep(outerEdgeR - 1.15, outerEdgeR + 0.25, r);
-    float env = innerMask * pow(1.0 - radialT, 1.95) * outerFade;
+    float env = innerMask * pow(1.0 - radialT, 1.92) * outerFade;
     if (env <= 0.002) { return half4(0.0h); }
 
-    float warpAmt = mix(0.14, 0.64, min(brk, 1.0)) + max(0.0, brk - 1.0) * 0.35;
-    float rWarped = r + (cloud1 - 0.5) * warpAmt + (cloud2 - 0.5) * warpAmt * 0.55;
+    // Subtle internal wave warp (never bends the disc silhouette — only shapes internal lanes)
+    float warpAmt = mix(0.10, 0.44, min(brk, 1.0)) + max(0.0, brk - 1.0) * 0.24;
+    float rWarped = r + (cloud1 - 0.5) * warpAmt + (cloud2 - 0.5) * warpAmt * 0.45;
 
-    float streamA = 0.5 + 0.5 * sin(rWarped * 10.2 - uTime * 0.26 + cloud1 * 2.2);
-    float streamB = 0.5 + 0.5 * sin(rWarped * 20.5 + cloud2 * 4.4);
-    float cleanStreams = pow(streamA, 1.35) * 0.56 + pow(streamB, 1.70) * 0.34;
+    // Pixel-calibrated columnar radial wave bands:
+    // Top-down / tilted view -> clean concentric wave columns gliding across the disc
+    // Sideways / edge-on view -> columns stack into shimmering center-to-wing mirage haze
+    float waveA = 0.5 + 0.5 * sin(rWarped * 5.8 - uTime * 0.58 + cloud1 * 1.55);
+    float waveB = 0.5 + 0.5 * sin(rWarped * 11.2 - uTime * 0.96 + cloud2 * 2.25);
+    float colA = smoothstep(0.16, 0.88, waveA);
+    float colB = pow(waveB, 1.45);
+    float cleanStreams = colA * 0.64 + colB * 0.34;
 
     float pocket = smoothstep(0.16, 0.88, cloud1 * 0.60 + cloud2 * 0.55);
-    float wispyGas = cleanStreams * (0.34 + 0.96 * pocket) + pow(cloud2, 1.35) * 0.56;
+    float wispyGas = cleanStreams * (0.38 + 0.92 * pocket) + pow(cloud2, 1.35) * 0.48;
     float filaments = mix(cleanStreams, wispyGas, clamp(brk, 0.0, 1.0));
     if (brk > 1.0) {
-        filaments = mix(filaments, pow(turb, 1.2) * 1.15, (brk - 1.0) * 0.75);
+        filaments = mix(filaments, pow(turb, 1.2) * 1.15, (brk - 1.0) * 0.72);
     }
 
-    float dustWave = cloud2 * (0.52 + 0.48 * (1.0 - streamA));
-    float dustCut = smoothstep(0.46, 0.88, dustWave) * smoothstep(1.38, 2.75, r) * (0.44 + 0.22 * min(brk, 1.0));
-    float innerHot = exp(-pow((r - 1.38) / 0.29, 2.0)) * (0.76 + 0.52 * cloud1);
-    float softVeil = env * (0.16 + 0.12 * cloud1);
-    half density = half(max(env * (0.24 + 1.02 * filaments - dustCut) + innerHot * innerMask * 0.60 + softVeil, 0.0));
+    float dustWave = cloud2 * (0.50 + 0.50 * (1.0 - colA));
+    float dustCut = smoothstep(0.44, 0.86, dustWave) * smoothstep(1.38, 2.75, r) * (0.46 + 0.22 * min(brk, 1.0));
+    float innerHot = exp(-pow((r - 1.38) / 0.30, 2.0)) * (0.78 + 0.50 * cloud1);
+    float softVeil = env * (0.14 + 0.12 * cloud1);
+    half density = half(max(env * (0.20 + 1.10 * filaments - dustCut) + innerHot * innerMask * 0.60 + softVeil, 0.0));
 
     float2 velDir = normalize(float2(xz.y, -xz.x));
     float2 toViewerXZ = normalize(-rayDirLocal.xz + float2(0.0, 0.0001));
     half doppler = half(clamp(1.0 + dot(velDir, toViewerXZ) * 0.54 / sqrt(max(r - 0.55, 0.55)), 0.40, 1.88));
 
-    half heat = half(clamp(pow(1.0 - radialT, 1.08) * 0.58 + filaments * 0.34 + innerHot * 0.42, 0.0, 1.45)) * (0.72h + 0.36h * doppler);
+    half heat = half(clamp(pow(1.0 - radialT, 1.06) * 0.56 + filaments * 0.38 + innerHot * 0.42, 0.0, 1.48)) * (0.72h + 0.36h * doppler);
     half3 col = mix(half3(0.36h, 0.09h, 0.03h), half3(0.94h, 0.41h, 0.11h), smoothstep(0.06h, 0.52h, heat));
-    col = mix(col, half3(1.00h, 0.78h, 0.42h), smoothstep(0.46h, 0.98h, heat));
-    col = mix(col, half3(1.00h, 0.96h, 0.88h), smoothstep(0.90h, 1.52h, heat));
+    col = mix(col, half3(1.00h, 0.78h, 0.42h), smoothstep(0.46h, 0.96h, heat));
+    col = mix(col, half3(1.00h, 0.96h, 0.88h), smoothstep(0.88h, 1.48h, heat));
 
-    return half4(col * density * doppler * half(uGlow) * 1.12h, clamp(density * (0.72h + 0.32h * doppler), 0.0h, 1.0h));
+    return half4(col * density * doppler * half(uGlow) * 1.14h, clamp(density * (0.72h + 0.32h * doppler), 0.0h, 1.0h));
 }
 
 fragment half4 drumbaGargantuaFragment(
@@ -1340,13 +1239,13 @@ fragment half4 drumbaGargantuaFragment(
     if (tClosest <= 0.0) { discard_fragment(); }
     float3 closestPt = o + d * tClosest;
     float bSq = dot(closestPt, closestPt);
-    if (bSq > 24.5025) { discard_fragment(); } // 4.95^2 (same tight GPU envelope)
+    if (bSq > 24.5025) { discard_fragment(); } // 4.95^2 tight envelope
     float b = sqrt(bSq);
 
     half coreMask = half(1.0 - smoothstep(0.955, 1.032, b));
     half outsideShadow = half(smoothstep(0.965, 1.045, b));
 
-    // 1. Lensed Back Disk (Upper & Lower Gravitational Arches)
+    // 1. Lensed Back Disk (Upper & Lower Gravitational Arches — Same Columnar Waves)
     half3 backCol = half3(0.0h);
     half backAlpha = 0.0h;
     if (b > 0.95) {
@@ -1357,7 +1256,7 @@ fragment half4 drumbaGargantuaFragment(
         if (abs(dBent.y) > 0.0025) {
             float tBack = -closestPt.y / dBent.y;
             if (tBack > 0.0) {
-                half4 diskB = bhSampleDisk(noiseTex, noiseSamp, (closestPt + dBent * tBack).xz, dBent, uTime, uGlow, uBreakup);
+                half4 diskB = bhSampleDiskPixelMirage(noiseTex, noiseSamp, (closestPt + dBent * tBack).xz, dBent, uTime, uGlow, uBreakup);
                 half archBoost = half(1.0 + 0.34 * exp(-pow((b - 1.30) / 0.48, 2.0)));
                 backCol = diskB.rgb * archBoost * outsideShadow;
                 backAlpha = diskB.a * outsideShadow;
@@ -1365,14 +1264,14 @@ fragment half4 drumbaGargantuaFragment(
         }
     }
 
-    // 2. Layered Photon Ring (Gated Noise-LUT Shimmer)
+    // 2. Layered Photon Ring (Pixel-Safe Width & Shimmer)
     half photonCore = 0.0h;
-    if (abs(b - 1.015) < 0.16) {
+    if (abs(b - 1.015) < 0.18) {
         float2 ringDir = closestPt.xy / max(b, 0.001);
-        float ringShimmer = mix(1.0, 0.78 + 0.36 * bhFbm2Tex(noiseTex, noiseSamp, ringDir * 3.2 + float2(uTime * 0.11, -uTime * 0.07)), clamp(uBreakup, 0.0, 1.0));
-        photonCore = half(exp(-pow((b - 1.015) / 0.032, 2.0)) * 1.42 * ringShimmer);
+        float ringShimmer = mix(1.0, 0.78 + 0.36 * bhFbm2Tex(noiseTex, noiseSamp, ringDir * 2.6 + float2(uTime * 0.14, -uTime * 0.09)), clamp(uBreakup, 0.0, 1.0));
+        photonCore = half(exp(-pow((b - 1.015) / 0.038, 2.0)) * 1.42 * ringShimmer);
     }
-    half photonMist = half(exp(-pow((b - 1.055) / 0.115, 2.0)) * 0.56) * (0.35h + 0.65h * outsideShadow);
+    half photonMist = half(exp(-pow((b - 1.055) / 0.125, 2.0)) * 0.56) * (0.35h + 0.65h * outsideShadow);
     half outerCorona = half(exp(-pow(max(b - 0.90, 0.0) / 1.75, 2.0)) * 0.22) * outsideShadow;
     half ringSide = half(clamp(1.0 - (closestPt.x / max(b, 0.01)) * 0.30, 0.68, 1.36));
     half3 photonCol = (
@@ -1381,8 +1280,8 @@ fragment half4 drumbaGargantuaFragment(
         half3(0.82h, 0.34h, 0.10h) * outerCorona
     ) * ringSide * half(uGlow);
 
-    // Yaw-invariant horizontal beam coordinates (computed only near edge-on alignment)
-    float edgeOnWeight = 1.0 - smoothstep(0.0, 0.19, abs(d.y));
+    // Yaw-invariant horizontal beam coordinates
+    float edgeOnWeight = 1.0 - smoothstep(0.0, 0.20, abs(d.y));
     float2 toCamXZ = float2(0.0, 1.0);
     float2 sideAxisXZ = float2(1.0, 0.0);
     float sideSigned = 0.0;
@@ -1394,13 +1293,13 @@ fragment half4 drumbaGargantuaFragment(
         sAbs = abs(sideSigned);
     }
 
-    // 3A. Direct Front Accretion Disk (sculpts outer wings gently only when edge-on so no stub pokes behind needle)
+    // 3A. Direct Front Accretion Disk (Rigid Flat Plane)
     half3 frontCol = half3(0.0h);
     half frontAlpha = 0.0h;
     if (abs(d.y) > 0.002) {
         float tFront = -o.y / d.y;
         if (tFront > 0.0 && tFront < tClosest) {
-            half4 diskF = bhSampleDisk(noiseTex, noiseSamp, (o + d * tFront).xz, d, uTime, uGlow, uBreakup);
+            half4 diskF = bhSampleDiskPixelMirage(noiseTex, noiseSamp, (o + d * tFront).xz, d, uTime, uGlow, uBreakup);
             float wingSculpt = (edgeOnWeight > 0.005)
                 ? (1.0 - edgeOnWeight * smoothstep(1.65, 4.40, sAbs) * 0.82)
                 : 1.0;
@@ -1409,34 +1308,41 @@ fragment half4 drumbaGargantuaFragment(
         }
     }
 
-    // 3B. Short In-Place Needle-Tapered Equatorial Beam (Pre-2.7x Working Taper, Zero Brick Wall)
-    if (edgeOnWeight > 0.005 && sAbs < 4.75 && abs(closestPt.y) < 0.38) {
+    // 3B. Short In-Place Needle-Tapered Equatorial Beam + Columnar Edge-On Mirage Culmination
+    //     (Straight horizon — never wavy — with pixel-resolved mirage columns across center & wings)
+    if (edgeOnWeight > 0.005 && sAbs < 4.75 && abs(closestPt.y) < 0.42) {
         float rEff = max(sAbs, 1.28);
         float taperT = clamp((sAbs - 1.65) / (4.70 - 1.65), 0.0, 1.0);
 
-        float beamNoise = bhFbm2Tex(noiseTex, noiseSamp, float2(sideSigned * 1.15 - uTime * 0.35, closestPt.y * 5.2));
+        float beamNoise = bhFbm2Tex(noiseTex, noiseSamp, float2(sideSigned * 0.95 - uTime * 0.42, closestPt.y * 3.8));
 
-        // Full pulsing thickness near the ring, pinching smoothly down to a razor-thin tip by 4.70
-        float baseH = mix(0.072, 0.105, smoothstep(1.05, 1.85, sAbs)) * (0.85 + 0.35 * beamNoise);
-        float pinch = pow(1.0 - taperT, 1.55);
-        float slabH = max(0.006, baseH * mix(0.08, 1.0, pinch));
+        // Pixel-readable beam thickness near the center, pinching smoothly to a clean needle tip by 4.70
+        float baseH = mix(0.088, 0.118, smoothstep(1.05, 1.85, sAbs)) * (0.86 + 0.30 * beamNoise);
+        float pinch = pow(1.0 - taperT, 1.50);
+        float slabH = max(0.016, baseH * mix(0.14, 1.0, pinch));
 
-        // Dissolve halo slightly earlier than the needle core so bloom never smears a wall at the tip
+        // Columnar mirage shimmer stacked along the line of sight (strongest across center & mid-beam)
+        float centerFocus = 1.0 - smoothstep(1.80, 4.10, sAbs);
+        float colWave1 = 0.5 + 0.5 * sin(sAbs * 5.8 - uTime * 0.68 + beamNoise * 1.9);
+        float colWave2 = 0.5 + 0.5 * sin(sideSigned * 8.4 - uTime * 1.05 + beamNoise * 2.4);
+        float mirageCol = mix(1.0, 0.66 + 0.64 * (colWave1 * 0.62 + colWave2 * 0.38), 0.35 + 0.55 * centerFocus);
+
+        // Dissolve halo slightly earlier than the needle core so the tip never forms a wall
         float tailFade = pow(1.0 - taperT, 1.45) * (1.0 - smoothstep(4.15, 4.75, sAbs));
-        float haloFade = pow(1.0 - taperT, 2.35) * (1.0 - smoothstep(3.55, 4.45, sAbs));
+        float haloFade = pow(1.0 - taperT, 2.25) * (1.0 - smoothstep(3.55, 4.45, sAbs));
 
-        float slabProf = exp(-pow(closestPt.y / slabH, 2.0)) * tailFade;
-        float slabHalo = exp(-pow(closestPt.y / (slabH * 2.2), 2.0)) * 0.22 * haloFade;
+        float slabProf = exp(-pow(closestPt.y / slabH, 2.0)) * tailFade * mirageCol;
+        float slabHalo = exp(-pow(closestPt.y / (slabH * 2.35), 2.0)) * (0.24 + 0.14 * centerFocus) * haloFade * mirageCol;
 
         float zApprox = sqrt(max(0.05, rEff * rEff - min(sAbs * sAbs, rEff * rEff - 0.05)));
         float2 beamXZ = sideAxisXZ * sideSigned + toCamXZ * (zApprox + 0.35);
 
-        half4 slabDisk = bhSampleDisk(noiseTex, noiseSamp, beamXZ, d, uTime, uGlow, uBreakup);
-        half blendSlab = half(edgeOnWeight * clamp(slabProf + slabHalo, 0.0, 1.0));
+        half4 slabDisk = bhSampleDiskPixelMirage(noiseTex, noiseSamp, beamXZ, d, uTime, uGlow, uBreakup);
+        half blendSlab = half(edgeOnWeight * clamp(slabProf + slabHalo, 0.0, 1.15));
         half3 tipTint = mix(half3(1.0h), half3(0.95h, 0.42h, 0.14h), half(taperT * taperT * 0.72));
 
-        frontCol = max(frontCol, slabDisk.rgb * tipTint * blendSlab * 1.10h);
-        frontAlpha = max(frontAlpha, slabDisk.a * blendSlab);
+        frontCol = max(frontCol, slabDisk.rgb * tipTint * blendSlab * 1.12h);
+        frontAlpha = max(frontAlpha, clamp(slabDisk.a * blendSlab, 0.0h, 1.0h));
     }
 
     half3 behindAndRing = backCol + photonCol;
@@ -1451,84 +1357,45 @@ fragment half4 drumbaGargantuaFragment(
 }
 
 // -------------------------------------------------------------------------
-// 4. Lean 9-Tap Cinematic Anamorphic Bloom Composite + Film Grain
+// 3. Lean Pixel-Only Composite (4-Tap Pixel Mirage Halo — Zero HD Bloom)
 // -------------------------------------------------------------------------
-
-inline half bhFilmGrain(float2 uv, float t) {
-    float2 p = fract(uv * float2(821.3, 617.7) + fract(t * 7.13));
-    p += dot(p, p + 19.19);
-    return half(fract(p.x * p.y));
-}
 
 fragment half4 drumbaBHCompositeFragment(
     FullscreenOut in [[stage_in]],
     texture2d<half, access::sample> bhTex [[texture(0)]],
     constant GargantuaUniforms& u [[buffer(0)]]
 ) {
-    constexpr sampler linSamp(coord::normalized, address::clamp_to_edge, filter::linear);
     constexpr sampler nearSamp(coord::normalized, address::clamp_to_edge, filter::nearest);
 
     float2 uv = in.uv;
     half uBloom = half(u.compositeParams.x);
     float2 uTexel = u.compositeParams.yz;
-    float uTime = u.compositeParams.w;
-    float uIsPixel = u.diskFwdAndIsPixel.w;
     half uOpacity = half(u.camFwdAndOpacity.w);
 
-    if (uIsPixel > 0.5) {
-        half4 c0 = bhTex.sample(nearSamp, uv);
-        if (uBloom <= 0.01h) {
-            if (c0.a < 0.004h) { discard_fragment(); }
-            return half4(c0.rgb * uOpacity, c0.a * uOpacity);
-        }
-        float2 o = uTexel * 1.4;
-        half3 bAvg = 0.25h * (
-            bhTex.sample(nearSamp, uv + float2( o.x,  o.y)).rgb +
-            bhTex.sample(nearSamp, uv + float2(-o.x,  o.y)).rgb +
-            bhTex.sample(nearSamp, uv + float2( o.x, -o.y)).rgb +
-            bhTex.sample(nearSamp, uv + float2(-o.x, -o.y)).rgb
-        );
-        half3 outRgb = c0.rgb + max(bAvg - 0.14h, 0.0h) * (uBloom * 0.45h);
-        if (c0.a < 0.004h && dot(outRgb, half3(1.0h)) < 0.006h) { discard_fragment(); }
-        return half4(outRgb * uOpacity, c0.a * uOpacity);
-    }
-
-    half4 c0 = bhTex.sample(linSamp, uv);
+    half4 c0 = bhTex.sample(nearSamp, uv);
     if (uBloom <= 0.01h) {
         if (c0.a < 0.004h) { discard_fragment(); }
         return half4(c0.rgb * uOpacity, c0.a * uOpacity);
     }
 
-    float2 wOff = float2(uTexel.x * 4.2, uTexel.y * 2.4);
-    half4 wideAvg = 0.25h * (
-        bhTex.sample(linSamp, uv + float2( wOff.x,  wOff.y)) +
-        bhTex.sample(linSamp, uv + float2(-wOff.x,  wOff.y)) +
-        bhTex.sample(linSamp, uv + float2( wOff.x, -wOff.y)) +
-        bhTex.sample(linSamp, uv + float2(-wOff.x, -wOff.y))
-    );
-    float2 fOff = float2(uTexel.x * 10.5, uTexel.y * 4.8);
-    half3 farAvg = 0.25h * (
-        bhTex.sample(linSamp, uv + float2( fOff.x,  0.0)).rgb +
-        bhTex.sample(linSamp, uv + float2(-fOff.x,  0.0)).rgb +
-        bhTex.sample(linSamp, uv + float2( 0.0,  fOff.y)).rgb +
-        bhTex.sample(linSamp, uv + float2( 0.0, -fOff.y)).rgb
+    // Tight 4-tap pixel-locked halo so bright mirage columns carry a clean heat-haze glow
+    float2 o = uTexel * 1.35;
+    half4 bAvg = 0.25h * (
+        bhTex.sample(nearSamp, uv + float2( o.x,  o.y)) +
+        bhTex.sample(nearSamp, uv + float2(-o.x,  o.y)) +
+        bhTex.sample(nearSamp, uv + float2( o.x, -o.y)) +
+        bhTex.sample(nearSamp, uv + float2(-o.x, -o.y))
     );
 
-    half3 coreRgb = mix(c0.rgb, wideAvg.rgb, clamp(0.10h + uBloom * 0.10h, 0.0h, 0.24h));
-    half3 outRgb = coreRgb + (max(wideAvg.rgb - 0.08h, 0.0h) * 0.58h + max(farAvg - 0.04h, 0.0h) * 0.44h) * uBloom;
-    half outAlpha = clamp(mix(c0.a, wideAvg.a, 0.18h), 0.0h, 1.0h);
-    if (outAlpha < 0.004h && dot(outRgb, half3(1.0h)) < 0.005h) { discard_fragment(); }
-
-    half lum = dot(outRgb, half3(0.299h, 0.587h, 0.114h));
-    half g = (bhFilmGrain(uv, uTime) - 0.5h) * 0.016h * smoothstep(0.02h, 0.45h, lum);
-    half3 finalRgb = max(outRgb + g, half3(0.0h)) * uOpacity;
-    return half4(finalRgb, outAlpha * uOpacity);
+    half3 outRgb = c0.rgb + max(bAvg.rgb - 0.11h, 0.0h) * (uBloom * 0.56h);
+    half outAlpha = clamp(max(c0.a, bAvg.a * 0.42h), 0.0h, 1.0h);
+    if (outAlpha < 0.004h && dot(outRgb, half3(1.0h)) < 0.006h) { discard_fragment(); }
+    return half4(outRgb * uOpacity, outAlpha * uOpacity);
 }
 """
 
 struct DrumbaMetalPipelines {
     let point: MTLRenderPipelineState
-    let nebula: MTLRenderPipelineState
     let gargantua: MTLRenderPipelineState
     let bhComposite: MTLRenderPipelineState
 }
@@ -1560,36 +1427,11 @@ func buildDrumbaNoiseTexture(device: MTLDevice) -> MTLTexture? {
     return tex
 }
 
+// Locked Pixel-Only Drawable Scale (0.42x Nearest-Neighbor — HD Engine Removed)
 func configureMetalDrawableScale(_ uiView: MTKView, viewStyle: ConstellationViewStyle) {
-    let thermal = ProcessInfo.processInfo.thermalState
-    let isHot = (thermal == .serious || thermal == .critical)
-    let isWarm = (thermal == .fair)
-
-    let scale: CGFloat
-    if viewStyle == .pixel {
-        scale = 0.42
-        uiView.layer.magnificationFilter = .nearest
-        uiView.layer.minificationFilter = .nearest
-    } else if isHot {
-        scale = max(1.0, UIScreen.main.scale * 0.62)
-        uiView.layer.magnificationFilter = .linear
-        uiView.layer.minificationFilter = .linear
-    } else {
-        let tier = DrumbaDeviceTierDetector.baseTier
-        let baseScale: CGFloat
-        switch tier {
-        case .tier0Legacy:
-            baseScale = max(1.0, UIScreen.main.scale * 0.65)
-        case .tier1Mid:
-            baseScale = max(1.0, UIScreen.main.scale * 0.80)
-        case .tier2Modern:
-            baseScale = UIScreen.main.scale
-        }
-        // Step down gently at .fair thermal state so older iPads never climb into .serious
-        scale = isWarm ? max(1.0, baseScale * 0.82) : baseScale
-        uiView.layer.magnificationFilter = .linear
-        uiView.layer.minificationFilter = .linear
-    }
+    let scale: CGFloat = 0.42
+    uiView.layer.magnificationFilter = .nearest
+    uiView.layer.minificationFilter = .nearest
 
     let bounds = uiView.bounds.size
     if bounds.width > 1 && bounds.height > 1 {
@@ -1605,8 +1447,6 @@ func buildDrumbaMetalPipelines(device: MTLDevice, pixelFormat: MTLPixelFormat) -
     guard let library = try? device.makeLibrary(source: drumbaMetalShaderSource, options: nil),
           let starV = library.makeFunction(name: "drumbaStarVertex"),
           let starF = library.makeFunction(name: "drumbaStarFragment"),
-          let nebV = library.makeFunction(name: "drumbaNebulaVertex"),
-          let nebF = library.makeFunction(name: "drumbaNebulaFragment"),
           let fsTriV = library.makeFunction(name: "drumbaFullscreenTriVertex"),
           let gargF = library.makeFunction(name: "drumbaGargantuaFragment"),
           let compF = library.makeFunction(name: "drumbaBHCompositeFragment") else {
@@ -1631,12 +1471,11 @@ func buildDrumbaMetalPipelines(device: MTLDevice, pixelFormat: MTLPixelFormat) -
     }
 
     guard let pointPS = makePremulPipeline(v: starV, f: starF, blending: true),
-          let nebPS = makePremulPipeline(v: nebV, f: nebF, blending: true),
           let gargPS = makePremulPipeline(v: fsTriV, f: gargF, blending: false),
           let compPS = makePremulPipeline(v: fsTriV, f: compF, blending: true) else {
         return nil
     }
-    return DrumbaMetalPipelines(point: pointPS, nebula: nebPS, gargantua: gargPS, bhComposite: compPS)
+    return DrumbaMetalPipelines(point: pointPS, gargantua: gargPS, bhComposite: compPS)
 }
 
 @inline(__always)
@@ -1644,8 +1483,9 @@ func cpuSmoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
     let t = min(max((x - edge0) / max(edge1 - edge0, 1e-6), 0.0), 1.0)
     return t * t * (3.0 - 2.0 * t)
 }
-// MARK: - One-Shots Metal GPU Renderer
-// (Opaque Direct-to-Display + Early .fair Thermal Conservation + Tight 5.55x Scissor Noise-LUT BH)
+
+// MARK: - One-Shots Pixel-Only Metal GPU Renderer
+// (Opaque Direct-to-Display + Pixel Star Floor + No Gas Nebula Math + Pixel Columnar Mirage BH)
 
 struct ConstellationMetalCanvas: UIViewRepresentable {
     let camera: StarfieldCameraRig
@@ -1708,21 +1548,13 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
-        private struct BuiltNebulaPlane {
-            let depth: Double
-            let v0: MetalNebulaQuadVertex
-            let v1: MetalNebulaQuadVertex
-            let v2: MetalNebulaQuadVertex
-            let v3: MetalNebulaQuadVertex
-        }
-
         let camera: StarfieldCameraRig
         let gyro: GyroParallaxSensor
         var samples: [SampleItem] = []
         var selectedSampleID: UUID? = nil
         var focusedGalaxy: SampleGalaxy? = nil
         var isUniverseMode: Bool = false
-        var viewStyle: ConstellationViewStyle = .hd
+        var viewStyle: ConstellationViewStyle = .pixel
         var zoomNorm: Double = 0
         var isDraggingReticle: Bool = false
         var reticleNorm: CGPoint = CGPoint(x: 0.34, y: 0.58)
@@ -1737,21 +1569,16 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
         // Pre-baked 256x256 tileable noise LUT (64 KB, created once at startup)
         private var noiseTexture: MTLTexture?
 
-        // Single locked offscreen texture (prevents resolution popping between still & orbit)
+        // 1:1 Pixel-locked offscreen BH texture (matches 0.42x drawable size directly)
         private var bhOffscreenTexture: MTLTexture?
         private var bhTexSize: (w: Int, h: Int) = (0, 0)
 
-        // Reusable shared Metal buffers (zero per-frame allocations)
+        // Reusable shared Metal point buffer (zero per-frame allocations)
         private var pointBuffer: MTLBuffer?
         private var pointCapacity: Int = 0
         private var bgPointVerts: [MetalPointVertex] = []
         private var starPointVerts: [MetalPointVertex] = []
         private var starDepths: [Double] = []
-
-        private var nebulaBuffer: MTLBuffer?
-        private var nebulaCapacity: Int = 0
-        private var builtPlanes: [BuiltNebulaPlane] = []
-        private var nebulaQuadVerts: [MetalNebulaQuadVertex] = []
 
         private var cleanFrameCount: Int = 0
 
@@ -1835,7 +1662,6 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             let isWarmOrHot = (thermal == .fair || thermal == .serious || thermal == .critical)
             let isActive = camera.isRecentlyActive || isDraggingReticle
 
-            // All rates divide evenly into 120 Hz ProMotion (60 / 30 / 24) to avoid awkward compositor wakes
             let desiredFps: Int
             if camera.isWarping {
                 desiredFps = (profile.tier == .tier0Legacy || thermal == .serious || thermal == .critical) ? 30 : 60
@@ -1873,7 +1699,6 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 requestedEco24Fps: nebulaSnapshot.use24FpsEco,
                 requestedPlanesPerSide: nebulaSnapshot.planesPerSide
             )
-            let thermal = ProcessInfo.processInfo.thermalState
 
             let drawableW = Float(view.drawableSize.width)
             let drawableH = Float(view.drawableSize.height)
@@ -1931,15 +1756,20 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 SIMD2<Float>(Float(pt.x) * invW - 1.0, 1.0 - Float(pt.y) * invH)
             }
 
+            // Exact pixel-center snap guarantees odd-sized stars always hit r = 0.0 and never blink out
+            @inline(__always)
+            func toPixelSnappedNDC(_ pt: CGPoint) -> SIMD2<Float> {
+                let px = floor(Float(pt.x) * drawableScale) + 0.5
+                let py = floor(Float(pt.y) * drawableScale) + 0.5
+                return SIMD2<Float>((px / drawableW) * 2.0 - 1.0, 1.0 - (py / drawableH) * 2.0)
+            }
+
             bgPointVerts.removeAll(keepingCapacity: true)
             starPointVerts.removeAll(keepingCapacity: true)
             starDepths.removeAll(keepingCapacity: true)
-            builtPlanes.removeAll(keepingCapacity: true)
-            nebulaQuadVerts.removeAll(keepingCapacity: true)
 
             let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: viewSize)
             let isShipView = (focusedGalaxy != nil) && (camera.universeBlend < 0.5)
-            let isPixel = (viewStyle == .pixel)
             let ub = Float(camera.universeBlend)
             let clusterWeight = 1.0 - ub
             let warp = Float(camera.warpIntensity)
@@ -1957,7 +1787,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             )
             let uBHDepth = uBHProj?.depth ?? 3.85
 
-            // 1. Deep-space background dust stars
+            // 1. Deep-space background dust stars (exact 1px pixel-snapped pinpoints)
             for dust in camera.dustStars {
                 if let dp = camera.project(
                     wx: dust.x, wy: dust.y, wz: dust.z,
@@ -1994,19 +1824,18 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                             extra: SIMD4<Float>(streakAng, warp, 0.75, warpDir)
                         ))
                     } else {
-                        let px = max(isPixel ? 1.5 : 2.0, Float(dust.radius * 2.8) * drawableScale)
                         bgPointVerts.append(MetalPointVertex(
-                            positionNDC: toNDC(dustPt),
-                            pointSizePx: px,
+                            positionNDC: toPixelSnappedNDC(dustPt),
+                            pointSizePx: 1.0,
                             styleKind: 0,
-                            color: SIMD4<Float>(0.92, 0.95, 1.0, Float(dust.alpha) * (1.0 - 0.15 * ub)),
-                            extra: SIMD4<Float>(0.75, 0.05, 0.0, 0)
+                            color: SIMD4<Float>(0.92, 0.95, 1.0, max(Float(dust.alpha) * (1.0 - 0.15 * ub), 0.14)),
+                            extra: SIMD4<Float>(0.75, 0.05, 0.0, 1.0)
                         ))
                     }
                 }
             }
 
-            // 2. Cluster Mode Background Gargantua Black Hole (Preserved Untouched)
+            // 2. Cluster Mode Background Gargantua Black Hole
             if clusterWeight > 0.01 {
                 let cBH = camera.clusterBlackHoleWorldAnchor()
                 if let bhProj = camera.project(
@@ -2029,7 +1858,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            // 3A. Cluster Mode Galaxy Nebula Gas Clouds
+            // 3. Cluster Mode Galaxy Soft Glow Markers (UNIVERSE Gas Nebula Math Removed)
             if clusterWeight > 0.01 {
                 for galaxy in SampleGalaxy.allCases {
                     let a = galaxy.anchor3D
@@ -2043,7 +1872,6 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     let isDimmed = isShipView && (focusedGalaxy != galaxy)
                     let nebR = min(max(Float(gp.scale * 0.36), 54), 220)
                     let outer = galaxy.outerRGB
-                    let mid = galaxy.midRGB
 
                     bgPointVerts.append(MetalPointVertex(
                         positionNDC: toNDC(gp.pt),
@@ -2052,112 +1880,10 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                         color: SIMD4<Float>(outer.0, outer.1, outer.2, (isDimmed ? 0.025 : 0.13) * clusterWeight),
                         extra: .zero
                     ))
-
-                    if !isPixel {
-                        let offPt = CGPoint(x: gp.pt.x + gp.scale * 0.05, y: gp.pt.y - gp.scale * 0.025)
-                        bgPointVerts.append(MetalPointVertex(
-                            positionNDC: toNDC(offPt),
-                            pointSizePx: min(nebR * 1.35 * drawableScale, 360.0),
-                            styleKind: 1,
-                            color: SIMD4<Float>(mid.0, mid.1, mid.2, (isDimmed ? 0.02 : 0.15) * clusterWeight),
-                            extra: .zero
-                        ))
-                    }
                 }
             }
 
-            // 3B. UNIVERSE Far-Background East & West Flanking Nebula Clouds (Early Thermal Step-Down)
-            if ub > 0.01 {
-                let thermalPlaneDrop = (thermal == .serious || thermal == .critical) ? 2 : (thermal == .fair ? 1 : 0)
-                let planesPerSide = max(1, profile.nebulaPlanesPerSide - thermalPlaneDrop)
-                let octaves = (thermal == .fair || thermal == .serious || thermal == .critical)
-                    ? min(profile.nebulaOctaves, 2.0)
-                    : profile.nebulaOctaves
-                let dustCut = Float(nebulaSnapshot.dustCut)
-                let sizeScale = nebulaSnapshot.cloudScale
-                let baseOpacity = nebulaSnapshot.opacity * profile.nebulaOpacityScale
-                let cloudFade = Double(ub * (1.0 - warp * 0.65))
-
-                let basis = camera.cameraBasis(effYaw: effYaw, effPitch: effPitch, effDist: effDist)
-
-                for side in UniverseNebulaSide.allCases {
-                    guard nebulaSnapshot.isVisible(side),
-                          let slots = UniverseNebulaGeometry.slotsBySide[side] else { continue }
-
-                    let count = min(planesPerSide, slots.count)
-                    for i in 0..<count {
-                        let slot = slots[i]
-                        let center = SIMD3<Double>(slot.centerX, slot.centerY, slot.centerZ)
-
-                        let planeAlpha = baseOpacity * Double(slot.alphaWeight) * cloudFade
-                        if planeAlpha <= 0.006 { continue }
-
-                        let cr = cos(slot.rollZ), sr = sin(slot.rollZ)
-                        let axisX = basis.right * cr + basis.up * sr
-                        let axisY = basis.up * cr - basis.right * sr
-
-                        let halfW = slot.width * sizeScale * 0.5
-                        let halfH = slot.height * sizeScale * 0.5
-                        let offX = axisX * halfW
-                        let offY = axisY * halfH
-
-                        let c0 = center - offX - offY
-                        let c1 = center + offX - offY
-                        let c2 = center - offX + offY
-                        let c3 = center + offX + offY
-
-                        guard let p0 = camera.project(wx: c0.x, wy: c0.y, wz: c0.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: viewSize),
-                              let p1 = camera.project(wx: c1.x, wy: c1.y, wz: c1.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: viewSize),
-                              let p2 = camera.project(wx: c2.x, wy: c2.y, wz: c2.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: viewSize),
-                              let p3 = camera.project(wx: c3.x, wy: c3.y, wz: c3.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: viewSize) else {
-                            continue
-                        }
-
-                        let minX = min(min(p0.pt.x, p1.pt.x), min(p2.pt.x, p3.pt.x))
-                        let maxX = max(max(p0.pt.x, p1.pt.x), max(p2.pt.x, p3.pt.x))
-                        let minY = min(min(p0.pt.y, p1.pt.y), min(p2.pt.y, p3.pt.y))
-                        let maxY = max(max(p0.pt.y, p1.pt.y), max(p2.pt.y, p3.pt.y))
-                        if maxX < 0 || minX > viewSize.width || maxY < 0 || minY > viewSize.height {
-                            continue
-                        }
-
-                        let centerDepth = (p0.depth + p1.depth + p2.depth + p3.depth) * 0.25
-                        let style = SIMD4<Float>(slot.tintMix, dustCut, Float(planeAlpha), octaves)
-
-                        @inline(__always)
-                        func makeCorner(_ proj: (pt: CGPoint, depth: Double, scale: Double), _ u: Float, _ v: Float) -> MetalNebulaQuadVertex {
-                            let ndc = toNDC(proj.pt)
-                            let w = Float(proj.depth)
-                            return MetalNebulaQuadVertex(
-                                clipPos: SIMD4<Float>(ndc.x * w, ndc.y * w, 0.0, w),
-                                uvParams: SIMD4<Float>(u, v, slot.seedOffset, slot.uvAngle),
-                                styleParams: style
-                            )
-                        }
-
-                        builtPlanes.append(BuiltNebulaPlane(
-                            depth: centerDepth,
-                            v0: makeCorner(p0, 0.0, 0.0),
-                            v1: makeCorner(p1, 1.0, 0.0),
-                            v2: makeCorner(p2, 0.0, 1.0),
-                            v3: makeCorner(p3, 1.0, 1.0)
-                        ))
-                    }
-                }
-
-                builtPlanes.sort { $0.depth > $1.depth }
-                nebulaQuadVerts.reserveCapacity(builtPlanes.count * 6)
-                for bp in builtPlanes {
-                    nebulaQuadVerts.append(bp.v0)
-                    nebulaQuadVerts.append(bp.v1)
-                    nebulaQuadVerts.append(bp.v2)
-                    nebulaQuadVerts.append(bp.v2)
-                    nebulaQuadVerts.append(bp.v1)
-                    nebulaQuadVerts.append(bp.v3)
-                }
-            }
-
-            // 4. Depth-Sorted Sample Stars & Central Sun (Split Around BH Depth)
+            // 4. Depth-Sorted Sample Stars & Central Sun (Pixel-Snapped Floor — Fades Smoothly, Never Disappears)
             let sunProj = (clusterWeight > 0.02) ? camera.lastSunProj : nil
             let sunDepth = sunProj?.depth ?? -999.0
             var sunDrawn = false
@@ -2206,11 +1932,13 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 let isDimmed = !p.isInteractive
 
                 let depthRatio = Float(min(max(refDepth / p.depth, 0.48), 1.55))
-                let rawDepthAlpha = Float(min(max(0.38 + 0.58 * (refDepth / p.depth), 0.30), 0.96))
+                let rawDepthAlpha = Float(min(max(0.38 + 0.58 * (refDepth / p.depth), 0.24), 0.96))
                 let uTraits = camera.universeTraits(for: item)
 
                 let calmBreath = Float(0.94 + 0.06 * sin(now * 0.85 + Double(uTraits.twinkleSeed) * 0.37))
-                let depthAlpha = rawDepthAlpha * (isDimmed ? 0.28 : (1.0 - ub + ub * calmBreath))
+                // Guaranteed fade floor: stars dim naturally with distance but never vanish completely
+                let minAlphaFloor: Float = isDimmed ? 0.14 : 0.22
+                let depthAlpha = max(rawDepthAlpha * (isDimmed ? 0.28 : (1.0 - ub + ub * calmBreath)), minAlphaFloor)
 
                 let w = item.traditionalWildScore
                 let cRgb = w < 0.35 ? item.galaxy.coreRGB : (w < 0.70 ? item.galaxy.midRGB : item.galaxy.outerRGB)
@@ -2242,40 +1970,25 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 let baseDot: Float = isSelected
                     ? 4.2
                     : ((isShipView ? 2.2 : (1.70 + 0.12 * ub)) * depthRatio * densityScale)
-                let dotR = min(max(baseDot, 1.05), isSelected ? 4.6 : 3.6)
+                let dotR = min(max(baseDot, 1.15), isSelected ? 4.6 : 3.6)
 
-                let glintStrength: Float = {
-                    if isSelected { return 0.88 }
-                    if isDimmed { return 0.0 }
-                    if ub > 0.45 {
-                        if !isPixel && uTraits.twinkleSeed % 29 == 0 {
-                            let slowWave = sin(now * 0.72 + Double(uTraits.twinkleSeed) * 0.41)
-                            if slowWave > 0.68 {
-                                return Float((slowWave - 0.68) / 0.32) * 0.34 * ub
-                            }
-                        }
-                        return 0.0
-                    }
-                    let clusterWave = sin(now * 1.6 + Double(p.sampleIndex) * 2.17)
-                    if !isPixel && p.sampleIndex % 23 == 0 && clusterWave > 0.82 {
-                        return Float((clusterWave - 0.82) / 0.18) * 0.58 * clusterWeight
-                    }
-                    return 0.0
-                }()
+                let glintStrength: Float = isSelected ? 0.88 : 0.0
+                let spriteRadiusPts = isSelected ? 13.5 : (dotR * 2.35)
+                let rawPx = min(spriteRadiusPts * 2.0 * drawableScale, min(drawableW * 0.22, 140.0))
+                // Odd-integer pixel floor (3.0, 5.0, 7.0...) aligned with pixel center prevents blink-out
+                let spritePx: Float = isSelected
+                    ? max(rawPx, 9.0)
+                    : max(3.0, floor(rawPx * 0.5) * 2.0 + 1.0)
 
-                let spriteRadiusPts = isSelected
-                    ? 13.5
-                    : (glintStrength > 0.04 ? max(dotR * 3.1, 7.5) : dotR * 2.35)
-                let spritePx = min(max(spriteRadiusPts * 2.0 * drawableScale, isPixel ? 2.0 : 3.0), min(drawableW * 0.22, 140.0))
-                let whiteMix: Float = isSelected ? 0.92 : (ub > 0.5 ? 0.62 : (dotR >= 2.2 && !isDimmed ? 0.62 : 0.18))
-                let haloAmt: Float = isSelected ? 0.56 : (isPixel ? 0.16 : (ub > 0.5 ? 0.22 : 0.26))
+                let whiteMix: Float = isSelected ? 0.92 : (ub > 0.5 ? 0.62 : (dotR >= 2.2 && !isDimmed ? 0.62 : 0.22))
+                let haloAmt: Float = isSelected ? 0.56 : 0.20
 
                 starPointVerts.append(MetalPointVertex(
-                    positionNDC: toNDC(p.screenPt),
+                    positionNDC: toPixelSnappedNDC(p.screenPt),
                     pointSizePx: spritePx,
                     styleKind: 0,
                     color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, depthAlpha),
-                    extra: SIMD4<Float>(whiteMix, haloAmt, glintStrength, 0)
+                    extra: SIMD4<Float>(whiteMix, haloAmt, glintStrength, 1.0)
                 ))
                 starDepths.append(p.depth)
             }
@@ -2319,26 +2032,9 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            // Upload far-background E/W nebula quad buffer
-            let totalNebVerts = nebulaQuadVerts.count
-            if totalNebVerts > 0 {
-                if nebulaBuffer == nil || nebulaCapacity < totalNebVerts {
-                    let allocCount = max(totalNebVerts, 256)
-                    nebulaBuffer = device.makeBuffer(length: allocCount * MemoryLayout<MetalNebulaQuadVertex>.stride, options: .storageModeShared)
-                    nebulaCapacity = allocCount
-                }
-                if let nb = nebulaBuffer {
-                    nebulaQuadVerts.withUnsafeBytes { raw in
-                        if let base = raw.baseAddress {
-                            memcpy(nb.contents(), base, raw.count)
-                        }
-                    }
-                }
-            }
-
             guard let cmdBuf = queue.makeCommandBuffer() else { return }
 
-            // Pass 0 (UNIVERSE Only): Hardware Noise-LUT Tight-Scissor 3D Gargantua BH
+            // Pass 0 (UNIVERSE Only): Pixel-Native Tight-Scissor 3D Gargantua BH + Columnar Mirage
             var renderedBHTex: MTLTexture? = nil
             var bhCompositeScissor: MTLScissorRect? = nil
             var bhUniforms = MetalGargantuaUniforms(
@@ -2355,11 +2051,9 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             )
 
             if ub > 0.01, let noiseTex = noiseTexture {
-                // Locked scale (no still-vs-orbit popping), with gentle early .fair thermal protection
-                let thermalSoftMult: Float = (thermal == .serious || thermal == .critical) ? 0.78 : (thermal == .fair ? 0.88 : 1.0)
-                let effectiveSoftScale: Float = isPixel ? 1.0 : max(0.32, profile.bhSoftScale * thermalSoftMult)
-                let offW = max(64, Int(round(drawableW * effectiveSoftScale)))
-                let offH = max(64, Int(round(drawableH * effectiveSoftScale)))
+                // 1:1 with the 0.42x Pixel drawable (zero downscale mismatch or resolution popping)
+                let offW = max(64, drawableWInt)
+                let offH = max(64, drawableHInt)
 
                 // Tight 5.55x bounding box matching the 4.95x accretion + short-taper envelope
                 let bhCenterNormX = Double(bhPt.x / viewSize.width)
@@ -2436,7 +2130,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                         ),
                         diskFwdAndIsPixel: SIMD4<Float>(
                             -sr * st, cr * st, ct,
-                            isPixel ? 1.0 : 0.0
+                            1.0
                         ),
                         viewSizeAndPan: SIMD4<Float>(
                             Float(viewSize.width), Float(viewSize.height),
@@ -2472,19 +2166,14 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             // Pass 1: Main Screen Composite
             guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else { return }
 
-            // 1A. Background dust, Cluster BH, and Cluster galaxy clouds
+            // 1A. Background dust, Cluster BH, and Cluster markers
             if bgCount > 0, let pb = pointBuffer {
                 encoder.setRenderPipelineState(pipelines.point)
                 encoder.setVertexBuffer(pb, offset: 0, index: 0)
                 encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: bgCount)
             }
 
-            // 1B. Far-Background East & West Flanking Nebulae
-            if totalNebVerts > 0, let nb = nebulaBuffer {
-                encoder.setRenderPipelineState(pipelines.nebula)
-                encoder.setVertexBuffer(nb, offset: 0, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: totalNebVerts)
-            }
+            // 1B. (Live E/W Gas Nebula Math Removed — Clean Hook for Optional Static Backdrop Later)
 
             // 1C. Background Sample Stars (strictly BEHIND the UNIVERSE Black Hole)
             if renderedBHTex != nil {
@@ -2494,7 +2183,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     encoder.drawPrimitives(type: .point, vertexStart: bgCount, vertexCount: behindStarCount)
                 }
 
-                // 1D. Scissor-Clipped Gargantua Black Hole + Cinematic 9-Tap Anamorphic Bloom Composite
+                // 1D. Scissor-Clipped Pixel Gargantua Black Hole + 4-Tap Pixel Mirage Halo
                 if let compScissor = bhCompositeScissor {
                     encoder.setScissorRect(compScissor)
                 }
@@ -2545,7 +2234,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
     }
 }
 
-// MARK: - Drum Kits Compact Milky Way Cluster + 16-Channel Inspect (Opaque + Idle FPS Pacing)
+// MARK: - Drum Kits Compact Milky Way Cluster + 16-Channel Inspect (Pixel-Only + Opaque + Star Floor)
 
 struct DrumKitMetalCanvas: UIViewRepresentable {
     let camera: StarfieldCameraRig
@@ -2609,7 +2298,7 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
         var selectedKitName: String? = nil
         var inspectedKit: SavedKitSummary? = nil
         var selectedInspectChannel: Int = 0
-        var viewStyle: ConstellationViewStyle = .hd
+        var viewStyle: ConstellationViewStyle = .pixel
         var zoomNorm: Double = 0
         var isDraggingReticle: Bool = false
         var reticleNorm: CGPoint = CGPoint(x: 0.48, y: 0.52)
@@ -2677,6 +2366,8 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
                   let drawable = view.currentDrawable,
                   let passDesc = view.currentRenderPassDescriptor else { return }
 
+            let drawableW = Float(view.drawableSize.width)
+            let drawableH = Float(view.drawableSize.height)
             let drawableScale = Float(view.drawableSize.width / max(viewSize.width, 1))
             let now = Date().timeIntervalSinceReferenceDate
 
@@ -2737,12 +2428,18 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
                 SIMD2<Float>(Float(pt.x) * invW - 1.0, 1.0 - Float(pt.y) * invH)
             }
 
+            @inline(__always)
+            func toPixelSnappedNDC(_ pt: CGPoint) -> SIMD2<Float> {
+                let px = floor(Float(pt.x) * drawableScale) + 0.5
+                let py = floor(Float(pt.y) * drawableScale) + 0.5
+                return SIMD2<Float>((px / drawableW) * 2.0 - 1.0, 1.0 - (py / drawableH) * 2.0)
+            }
+
             vertices.removeAll(keepingCapacity: true)
             let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: viewSize)
-            let isPixel = (viewStyle == .pixel)
             let slowDrift = Float(now.truncatingRemainder(dividingBy: 628.0) * 0.42)
 
-            // 1. Deep-space background dust stars
+            // 1. Deep-space background dust stars (1px pixel-snapped pinpoints)
             for dust in camera.dustStars {
                 if let dp = camera.project(
                     wx: dust.x, wy: dust.y, wz: dust.z,
@@ -2751,18 +2448,17 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
                     size: viewSize
                 ) {
                     if dp.pt.x < -10 || dp.pt.x > viewSize.width + 10 || dp.pt.y < -10 || dp.pt.y > viewSize.height + 10 { continue }
-                    let px = max(isPixel ? 1.5 : 2.0, Float(dust.radius * 3.0) * drawableScale)
                     vertices.append(MetalPointVertex(
-                        positionNDC: toNDC(dp.pt),
-                        pointSizePx: px,
+                        positionNDC: toPixelSnappedNDC(dp.pt),
+                        pointSizePx: 1.0,
                         styleKind: 0,
-                        color: SIMD4<Float>(1, 1, 1, Float(dust.alpha)),
-                        extra: SIMD4<Float>(0.9, 0.0, 0.0, 0)
+                        color: SIMD4<Float>(1, 1, 1, max(Float(dust.alpha), 0.14)),
+                        extra: SIMD4<Float>(0.9, 0.0, 0.0, 1.0)
                     ))
                 }
             }
 
-            // 2. Soft Ambient Galaxy-Cluster Nebula Gas
+            // 2. Soft Ambient Galaxy-Cluster Glow
             let clusterClouds: [(Double, Double, Double, Float, Float, Float)] = [
                 (-0.22,  0.04,  0.14, 0.92, 0.56, 0.24),
                 ( 0.26, -0.05, -0.18, 0.24, 0.62, 0.94),
@@ -2780,7 +2476,7 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
                         positionNDC: toNDC(cp.pt),
                         pointSizePx: min(nebR * 2.0 * drawableScale, 420.0),
                         styleKind: 1,
-                        color: SIMD4<Float>(cloud.3, cloud.4, cloud.5, isPixel ? 0.075 : 0.095),
+                        color: SIMD4<Float>(cloud.3, cloud.4, cloud.5, 0.075),
                         extra: .zero
                     ))
                 }
@@ -2795,7 +2491,7 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
 
                 func appendInspectBlackHole(_ cp: (pt: CGPoint, depth: Double, scale: Double)) {
                     let radiusPts = min(max(Float(cp.scale * 0.145), 34.0), 76.0)
-                    let px = min(max(radiusPts * 2.0 * drawableScale, isPixel ? 26.0 : 48.0), 320.0)
+                    let px = min(max(radiusPts * 2.0 * drawableScale, 26.0), 320.0)
                     vertices.append(MetalPointVertex(
                         positionNDC: toNDC(cp.pt),
                         pointSizePx: px,
@@ -2822,18 +2518,19 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
                         return chIdx < 8 ? kitTint : MilkyWayPalette.tuple(for: kit.colorIndex + 2)
                     }()
 
-                    let alpha: Float = isSelected ? 1.0 : (hasAudio ? 0.92 : 0.32)
+                    let alpha: Float = isSelected ? 1.0 : (hasAudio ? 0.92 : 0.34)
                     let radiusPts: Float = isSelected ? 18.0 : (hasAudio ? 10.5 * depthRatio : 5.5 * depthRatio)
-                    let px = min(max(radiusPts * 2.0 * drawableScale, isPixel ? 4.0 : 6.0), 140.0)
-                    let glint: Float = isSelected ? 0.95 : (hasAudio && !isPixel ? 0.38 : 0.0)
-                    let halo: Float = isSelected ? 0.72 : (hasAudio ? 0.36 : 0.08)
+                    let rawPx = min(radiusPts * 2.0 * drawableScale, 140.0)
+                    let px = isSelected ? max(rawPx, 9.0) : max(3.0, floor(rawPx * 0.5) * 2.0 + 1.0)
+                    let glint: Float = isSelected ? 0.95 : 0.0
+                    let halo: Float = isSelected ? 0.72 : (hasAudio ? 0.34 : 0.10)
 
                     vertices.append(MetalPointVertex(
-                        positionNDC: toNDC(node.screenPt),
+                        positionNDC: toPixelSnappedNDC(node.screenPt),
                         pointSizePx: px,
                         styleKind: 0,
                         color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, alpha),
-                        extra: SIMD4<Float>(hasAudio ? 0.92 : 0.25, halo, glint, 0)
+                        extra: SIMD4<Float>(hasAudio ? 0.92 : 0.25, halo, glint, 1.0)
                     ))
                 }
 
@@ -2857,7 +2554,7 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
 
                     vertices.append(MetalPointVertex(
                         positionNDC: toNDC(node.screenPt),
-                        pointSizePx: max(px, isPixel ? 9.0 : 12.0),
+                        pointSizePx: max(px, 9.0),
                         styleKind: 3,
                         color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, isSelected ? 1.0 : depthAlpha),
                         extra: SIMD4<Float>(kit.tiltAngle, flatness, isSelected ? 1.0 : 0.0, phase)
