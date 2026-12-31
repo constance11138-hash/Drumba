@@ -1,10 +1,45 @@
 import SwiftUI
+import Combine
 import UIKit
 import Metal
 import MetalKit
 import simd
 import CoreMotion
 import os
+
+// MARK: - App-Only Metal GPU Load Monitor (Hardware CommandBuffer Timestamps)
+
+final class DrumbaGPUMeter: ObservableObject {
+    static let shared = DrumbaGPUMeter()
+
+    @Published var gpuLoad: Float = 0.0
+    @Published var gpuTimeMs: Float = 0.0
+
+    private var idleResetWorkItem: DispatchWorkItem?
+
+    private init() {}
+
+    func report(gpuDurationSec: Double, targetFPS: Int) {
+        guard gpuDurationSec >= 0.0, gpuDurationSec < 1.0 else { return }
+        let budgetSec = 1.0 / Double(max(targetFPS, 1))
+        let rawLoad = Float(min(max(gpuDurationSec / budgetSec, 0.0), 1.0))
+        let ms = Float(gpuDurationSec * 1000.0)
+
+        DispatchQueue.main.async {
+            self.gpuLoad = self.gpuLoad * 0.78 + rawLoad * 0.22
+            self.gpuTimeMs = self.gpuTimeMs * 0.78 + ms * 0.22
+
+            // Auto-drop to 0% once Metal views leave the screen
+            self.idleResetWorkItem?.cancel()
+            let reset = DispatchWorkItem { [weak self] in
+                self?.gpuLoad = 0.0
+                self?.gpuTimeMs = 0.0
+            }
+            self.idleResetWorkItem = reset
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: reset)
+        }
+    }
+}
 
 // MARK: - User-Facing Constellation View Style (HD Main Default | PIXEL Secondary — Metal GPU)
 
@@ -2294,6 +2329,14 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             }
 
             encoder.endEncoding()
+            let currentFPS = view.preferredFramesPerSecond
+            cmdBuf.addCompletedHandler { cb in
+                guard cb.status == .completed, cb.gpuEndTime > cb.gpuStartTime else { return }
+                DrumbaGPUMeter.shared.report(
+                    gpuDurationSec: cb.gpuEndTime - cb.gpuStartTime,
+                    targetFPS: currentFPS
+                )
+            }
             cmdBuf.present(drawable)
             cmdBuf.commit()
 
@@ -2627,6 +2670,14 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
             }
 
             encoder.endEncoding()
+            let currentFPS = view.preferredFramesPerSecond
+            cmdBuf.addCompletedHandler { cb in
+                guard cb.status == .completed, cb.gpuEndTime > cb.gpuStartTime else { return }
+                DrumbaGPUMeter.shared.report(
+                    gpuDurationSec: cb.gpuEndTime - cb.gpuStartTime,
+                    targetFPS: currentFPS
+                )
+            }
             cmdBuf.present(drawable)
             cmdBuf.commit()
         }

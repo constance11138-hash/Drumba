@@ -114,7 +114,7 @@ struct ContentView: View {
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
 
-            // Right Half: Undo / Redo right beside DSP/CPU pill bar + MIDI + Help + Wrench
+            // Right Half: Undo / Redo right beside DSP/CPU/GPU pill bar + MIDI + Help + Wrench
             HStack(spacing: 6) {
                 Spacer(minLength: 4)
 
@@ -433,17 +433,19 @@ struct SaveKitWithTagsSheet: View {
     }
 }
 
-// MARK: - Temporary DSP / CPU Performance Monitor (Test Reference Only)
+// MARK: - Temporary DSP / CPU / GPU Performance Monitor (Test Reference Only)
 
 private struct PerformanceMonitorBar: View {
     @ObservedObject var meters: MeterStore
+    @ObservedObject private var gpuMeter = DrumbaGPUMeter.shared
     let amber: Color
 
     var body: some View {
         let dspPct = max(0.0, meters.dspLoad * 100.0)
         let cpuPct = max(0.0, meters.cpuUsage * 100.0)
+        let gpuPct = max(0.0, gpuMeter.gpuLoad * 100.0)
 
-        VStack(spacing: 3) {
+        VStack(spacing: 1) {
             metricRow(
                 label: "DSP",
                 percent: dspPct,
@@ -456,10 +458,16 @@ private struct PerformanceMonitorBar: View {
                 fraction: CGFloat(min(max(meters.cpuUsage, 0.0), 1.0)),
                 color: barColor(for: meters.cpuUsage)
             )
+            metricRow(
+                label: "GPU",
+                percent: gpuPct,
+                fraction: CGFloat(min(max(gpuMeter.gpuLoad, 0.0), 1.0)),
+                color: barColor(for: gpuMeter.gpuLoad)
+            )
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .frame(width: 126, height: 32)
+        .padding(.vertical, 2)
+        .frame(width: 126, height: 34)
         .background(Color(red: 0.13, green: 0.14, blue: 0.16))
         .cornerRadius(6)
         .overlay(
@@ -471,7 +479,7 @@ private struct PerformanceMonitorBar: View {
     private func metricRow(label: String, percent: Float, fraction: CGFloat, color: Color) -> some View {
         HStack(spacing: 4) {
             Text(label)
-                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
                 .foregroundColor(.gray)
                 .frame(width: 20, alignment: .leading)
 
@@ -485,10 +493,10 @@ private struct PerformanceMonitorBar: View {
                     }
                 }
             }
-            .frame(height: 4)
+            .frame(height: 3.5)
 
             Text(percent < 10.0 ? String(format: "%.1f%%", percent) : String(format: "%.0f%%", percent))
-                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
                 .foregroundColor(color)
                 .frame(width: 30, alignment: .trailing)
         }
