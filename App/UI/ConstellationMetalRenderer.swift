@@ -325,8 +325,6 @@ final class StarfieldCameraRig {
 
     func configureGoal(for galaxy: SampleGalaxy?, isUniverse: Bool = false, resetAngles: Bool = true) {
         if isUniverse {
-            // Matches sandbox defaultCam (yaw 0, pitch 0.07, dist 8.8 scaled to Drumba 3.05)
-            // Slight targetY = 0.16 keeps the top arch framed cleanly below the iPad top HUD bar
             goalTargetX = 0.0
             goalTargetY = 0.16
             goalTargetZ = 0.0
@@ -397,7 +395,6 @@ final class StarfieldCameraRig {
         let dt = lastTickTime > 0 ? min(max(now - lastTickTime, 0.001), 0.08) : 0.016
         lastTickTime = now
 
-        // Continuous damped zoom prevents pinching / slider snaps
         let clampedGoalZoom = min(max(zoomNorm, 0.0), 1.0)
         let zoomK = 1.0 - exp(-dt * 18.0)
         smoothedZoomNorm += (clampedGoalZoom - smoothedZoomNorm) * zoomK
@@ -442,7 +439,6 @@ final class StarfieldCameraRig {
             }
         }
 
-        // Update subtle velocity-coupled plasma pulse phase (matches sandbox render loop)
         let instVel = (yaw - prevEffYaw) / max(dt, 0.004)
         prevEffYaw = yaw
         yawVelocity = yawVelocity * 0.84 + instVel * 0.16
@@ -495,7 +491,6 @@ final class StarfieldCameraRig {
         }
     }
 
-    /// Exact orthonormal camera basis matching `project(...)` down to the sub-pixel
     @inline(__always)
     func cameraBasis(effYaw: Double, effPitch: Double, effDist: Double) -> (pos: SIMD3<Double>, right: SIMD3<Double>, up: SIMD3<Double>, forward: SIMD3<Double>) {
         let cosP = cos(effPitch), sinP = sin(effPitch)
@@ -536,7 +531,6 @@ final class StarfieldCameraRig {
         return (ix, iy, iz)
     }
 
-    /// Separate Cluster BH anchor (untouched) vs. UNIVERSE Gargantua anchor mapped 1:1 from sandbox (0, 1.35, -2.40)
     func clusterBlackHoleWorldAnchor() -> (x: Double, y: Double, z: Double) {
         (0.0, -0.95, -1.55)
     }
@@ -603,7 +597,6 @@ final class StarfieldCameraRig {
         return (CGPoint(x: sx, y: sy), depth, s)
     }
 
-    /// Depth-weighted opposite-side gravitational stretch + Einstein horizon bend (matching sandbox computeGravityPull)
     @inline(__always)
     func applyUniverseGravityStretch(
         screenPt: CGPoint,
@@ -773,12 +766,12 @@ final class StarfieldCameraRig {
     }
 }
 
-// MARK: - Metal Vertex Layouts, Uniforms & 1:1 Sandbox Gargantua Shaders
+// MARK: - Metal Vertex Layouts, Uniforms & GPU-Optimized Gargantua Shaders
 
 struct MetalPointVertex {
     var positionNDC: SIMD2<Float>
     var pointSizePx: Float
-    var styleKind: Float    // 0=star, 1=cluster nebula, 2=sun, 3=Milky Way, 4=Cluster Gargantua BH, 5=N64 Curved BH, 7=Warp Streak
+    var styleKind: Float
     var color: SIMD4<Float>
     var extra: SIMD4<Float>
 }
@@ -789,18 +782,17 @@ struct MetalNebulaQuadVertex {
     var styleParams: SIMD4<Float>
 }
 
-/// Strictly 16-byte aligned (10 x float4 = 160 bytes) uniform block shared 1:1 by Swift and Metal
 struct MetalGargantuaUniforms {
-    var camPosAndScale: SIMD4<Float>     // (camPosSB.x, camPosSB.y, camPosSB.z, bhScale)
-    var bhPosAndTime: SIMD4<Float>       // (bhPosSB.x, bhPosSB.y, bhPosSB.z, time)
-    var camRightAndFocal: SIMD4<Float>   // (camRight.x, camRight.y, camRight.z, focal)
-    var camUpAndPulse: SIMD4<Float>      // (camUp.x, camUp.y, camUp.z, pulsePhase)
-    var camFwdAndOpacity: SIMD4<Float>   // (camForward.x, camForward.y, camForward.z, masterOpacity)
-    var diskRightAndGlow: SIMD4<Float>   // (diskRight.x, diskRight.y, diskRight.z, glow)
-    var diskUpAndBreakup: SIMD4<Float>   // (diskUp.x, diskUp.y, diskUp.z, gasBreakup)
-    var diskFwdAndIsPixel: SIMD4<Float>  // (diskFwd.x, diskFwd.y, diskFwd.z, isPixel)
-    var viewSizeAndPan: SIMD4<Float>     // (viewWidth, viewHeight, panOffset.x, panOffset.y)
-    var compositeParams: SIMD4<Float>    // (bloomStrength, texelSizeX, texelSizeY, time)
+    var camPosAndScale: SIMD4<Float>
+    var bhPosAndTime: SIMD4<Float>
+    var camRightAndFocal: SIMD4<Float>
+    var camUpAndPulse: SIMD4<Float>
+    var camFwdAndOpacity: SIMD4<Float>
+    var diskRightAndGlow: SIMD4<Float>
+    var diskUpAndBreakup: SIMD4<Float>
+    var diskFwdAndIsPixel: SIMD4<Float>
+    var viewSizeAndPan: SIMD4<Float>
+    var compositeParams: SIMD4<Float>
 }
 
 private let drumbaMetalShaderSource = """
@@ -808,7 +800,7 @@ private let drumbaMetalShaderSource = """
 using namespace metal;
 
 // -------------------------------------------------------------------------
-// 1. Point Sprite Pipeline (Stars, Cluster Nebulae, Sun, Milky Way, Cluster BH, N64 BH, Warp Streaks)
+// 1. Point Sprite Pipeline
 // -------------------------------------------------------------------------
 
 struct PointVertex {
@@ -849,7 +841,6 @@ fragment float4 drumbaStarFragment(
     float r = length(d);
     if (r > 1.0) { discard_fragment(); }
 
-    // 7: 300ms GPU Warp-Speed Streak
     if (in.styleKind > 6.5) {
         float ang = in.extra.x;
         float warp = in.extra.y;
@@ -872,7 +863,6 @@ fragment float4 drumbaStarFragment(
         return float4(col * a, a);
     }
 
-    // 5: N64/PS1 Camera-Facing Curved-Rim Hollow Spherical Black Hole (Drum Kits Inspect)
     if (in.styleKind > 4.5) {
         float yaw = in.extra.x;
         float pitch = in.extra.y;
@@ -916,7 +906,6 @@ fragment float4 drumbaStarFragment(
         return float4(finalCol * totalAlpha, totalAlpha);
     }
 
-    // 4: Cluster Mode Background Gargantua Black Hole (Preserved Untouched)
     if (in.styleKind > 3.5) {
         float ca = cos(in.extra.x);
         float sa = sin(in.extra.x);
@@ -977,7 +966,6 @@ fragment float4 drumbaStarFragment(
         return float4(finalCol * totalAlpha, totalAlpha);
     }
 
-    // 3: Milky Way Spiral Galaxy (Drum Kits Macro View)
     if (in.styleKind > 2.5) {
         float ca = cos(in.extra.x);
         float sa = sin(in.extra.x);
@@ -1022,7 +1010,6 @@ fragment float4 drumbaStarFragment(
         return float4(baseCol * a, a);
     }
 
-    // 2: Central Sun
     if (in.styleKind > 1.5 && in.styleKind < 2.5) {
         float core = 1.0 - smoothstep(0.15, 0.42, r);
         float corona = exp(-r * r * 4.0) * 0.68;
@@ -1031,14 +1018,12 @@ fragment float4 drumbaStarFragment(
         return float4(col * a, a);
     }
 
-    // 1: Standard Cluster Interstellar Nebula Gas Cloud
     if (in.styleKind > 0.5 && in.styleKind < 1.5) {
         float cloud = exp(-r * r * 3.8);
         float a = cloud * in.color.a;
         return float4(in.color.rgb * a, a);
     }
 
-    // 0: Calm, Crisp Star + Soft Halo + Restrained Optional Glint
     float halo = exp(-r * r * 7.6) * in.extra.y;
     float body = 1.0 - smoothstep(0.14, 0.35, r);
     float innerWhite = (1.0 - smoothstep(0.04, 0.22, r)) * in.extra.x;
@@ -1168,21 +1153,20 @@ fragment half4 drumbaNebulaFragment(NebulaQuadOut in [[stage_in]]) {
 }
 
 // -------------------------------------------------------------------------
-// 3. 1:1 Direct Port of Sandbox Analytic 3D Gargantua Black Hole (bhProg)
-//    Loop-free true 3D camera ray tracing onto tilted 3D accretion disk + lensed back arches.
+// 3. GPU-Optimized Analytic 3D Gargantua Black Hole (Identical HD Look)
 // -------------------------------------------------------------------------
 
 struct GargantuaUniforms {
-    float4 camPosAndScale;    // (camPosSB.x, camPosSB.y, camPosSB.z, bhScale)
-    float4 bhPosAndTime;      // (bhPosSB.x, bhPosSB.y, bhPosSB.z, time)
-    float4 camRightAndFocal;  // (camRight.x, camRight.y, camRight.z, focal)
-    float4 camUpAndPulse;     // (camUp.x, camUp.y, camUp.z, pulsePhase)
-    float4 camFwdAndOpacity;  // (camForward.x, camForward.y, camForward.z, masterOpacity)
-    float4 diskRightAndGlow;  // (diskRight.x, diskRight.y, diskRight.z, glow)
-    float4 diskUpAndBreakup;  // (diskUp.x, diskUp.y, diskUp.z, gasBreakup)
-    float4 diskFwdAndIsPixel; // (diskFwd.x, diskFwd.y, diskFwd.z, isPixel)
-    float4 viewSizeAndPan;    // (viewWidth, viewHeight, panOffset.x, panOffset.y)
-    float4 compositeParams;   // (bloomStrength, texelSizeX, texelSizeY, time)
+    float4 camPosAndScale;
+    float4 bhPosAndTime;
+    float4 camRightAndFocal;
+    float4 camUpAndPulse;
+    float4 camFwdAndOpacity;
+    float4 diskRightAndGlow;
+    float4 diskUpAndBreakup;
+    float4 diskFwdAndIsPixel;
+    float4 viewSizeAndPan;
+    float4 compositeParams;
 };
 
 struct FullscreenOut {
@@ -1206,7 +1190,7 @@ inline float bhFbm2(float2 p) {
     return s;
 }
 
-inline float4 bhSampleDisk(
+inline half4 bhSampleDisk(
     float2 xz,
     float3 rayDirLocal,
     float uTime,
@@ -1214,8 +1198,9 @@ inline float4 bhSampleDisk(
     float uGlow,
     float uBreakup
 ) {
-    float r = length(xz);
-    if (r < 1.06 || r > 4.95) { return float4(0.0); }
+    float rSq = dot(xz, xz);
+    if (rSq < 1.1236 || rSq > 24.5025) { return half4(0.0h); }
+    float r = sqrt(rSq);
 
     float ang = atan2(xz.y, xz.x);
     float omega = 1.38 / pow(max(r, 0.92), 1.22);
@@ -1231,10 +1216,9 @@ inline float4 bhSampleDisk(
     float outerEdgeR = 4.75 - (1.0 - cloud1) * (0.95 * brk);
     float radialT = clamp((r - innerEdgeR) / max(outerEdgeR - innerEdgeR, 0.5), 0.0, 1.0);
     float innerMask = smoothstep(innerEdgeR, innerEdgeR + 0.36, r);
-    // Ascending smoothstep edges for Apple Silicon Metal compliance
     float outerFade = 1.0 - smoothstep(outerEdgeR - 1.15, outerEdgeR + 0.25, r);
     float env = innerMask * pow(1.0 - radialT, 1.92) * outerFade;
-    if (env <= 0.002) { return float4(0.0); }
+    if (env <= 0.002) { return half4(0.0h); }
 
     float warpAmt = mix(0.14, 0.64, min(brk, 1.0));
     float rWarped = r + (cloud1 - 0.5) * warpAmt + (cloud2 - 0.5) * warpAmt * 0.55;
@@ -1247,25 +1231,24 @@ inline float4 bhSampleDisk(
     float armPulse = 0.90 + 0.10 * sin(r * 2.4 - uPulsePhase * 1.1 + cos(ang * 2.0) * 0.9);
     float dustCut = smoothstep(0.46, 0.88, cloud2 * (0.52 + 0.48 * (1.0 - streamA))) * smoothstep(1.38, 2.75, r) * (0.44 + 0.22 * min(brk, 1.0));
     float innerHot = exp(-pow((r - 1.38) / 0.29, 2.0)) * (0.76 + 0.52 * cloud1);
-    float density = max((env * (0.24 + 1.02 * filaments - dustCut) + innerHot * innerMask * 0.60 + env * 0.14) * armPulse, 0.0);
+    half density = half(max((env * (0.24 + 1.02 * filaments - dustCut) + innerHot * innerMask * 0.60 + env * 0.14) * armPulse, 0.0));
 
     float2 velDir = normalize(float2(xz.y, -xz.x));
     float2 toViewerXZ = normalize(-rayDirLocal.xz + float2(0.0, 0.0001));
-    float doppler = clamp(1.0 + dot(velDir, toViewerXZ) * 0.54 / sqrt(max(r - 0.55, 0.55)), 0.40, 1.88);
+    half doppler = half(clamp(1.0 + dot(velDir, toViewerXZ) * 0.54 / sqrt(max(r - 0.55, 0.55)), 0.40, 1.88));
 
-    float heat = clamp(pow(1.0 - radialT, 1.08) * 0.58 + filaments * 0.34 + innerHot * 0.42, 0.0, 1.45) * (0.72 + 0.36 * doppler);
-    float3 col = mix(float3(0.36, 0.09, 0.03), float3(0.94, 0.41, 0.11), smoothstep(0.06, 0.52, heat));
-    col = mix(col, float3(1.00, 0.78, 0.42), smoothstep(0.46, 0.98, heat));
-    col = mix(col, float3(1.00, 0.96, 0.88), smoothstep(0.90, 1.52, heat));
+    half heat = half(clamp(pow(1.0 - radialT, 1.08) * 0.58 + filaments * 0.34 + innerHot * 0.42, 0.0, 1.45)) * (0.72h + 0.36h * doppler);
+    half3 col = mix(half3(0.36h, 0.09h, 0.03h), half3(0.94h, 0.41h, 0.11h), smoothstep(0.06h, 0.52h, heat));
+    col = mix(col, half3(1.00h, 0.78h, 0.42h), smoothstep(0.46h, 0.98h, heat));
+    col = mix(col, half3(1.00h, 0.96h, 0.88h), smoothstep(0.90h, 1.52h, heat));
 
-    return float4(col * density * doppler * uGlow * 1.12, clamp(density * (0.72 + 0.32 * doppler), 0.0, 1.0));
+    return half4(col * density * doppler * half(uGlow) * 1.12h, clamp(density * (0.72h + 0.32h * doppler), 0.0h, 1.0h));
 }
 
-fragment float4 drumbaGargantuaFragment(
+fragment half4 drumbaGargantuaFragment(
     FullscreenOut in [[stage_in]],
     constant GargantuaUniforms& u [[buffer(0)]]
 ) {
-    // Reconstruct exact 3D world-space camera ray matching StarfieldCameraRig.project()
     float viewW = max(u.viewSizeAndPan.x, 1.0);
     float viewH = max(u.viewSizeAndPan.y, 1.0);
     float sx = in.uv.x * viewW;
@@ -1297,15 +1280,16 @@ fragment float4 drumbaGargantuaFragment(
     float tClosest = -dot(o, d);
     if (tClosest <= 0.0) { discard_fragment(); }
     float3 closestPt = o + d * tClosest;
-    float b = length(closestPt);
-    if (b > 5.65) { discard_fragment(); }
+    float bSq = dot(closestPt, closestPt);
+    if (bSq > 31.9225) { discard_fragment(); } // 5.65^2
+    float b = sqrt(bSq);
 
-    float coreMask = 1.0 - smoothstep(0.955, 1.032, b);
-    float outsideShadow = smoothstep(0.965, 1.045, b);
+    half coreMask = half(1.0 - smoothstep(0.955, 1.032, b));
+    half outsideShadow = half(smoothstep(0.965, 1.045, b));
 
-    // 1. Lensed Back Disk (Upper & Lower Gravitational Arches)
-    float3 backCol = float3(0.0);
-    float backAlpha = 0.0;
+    // 1. Lensed Back Disk
+    half3 backCol = half3(0.0h);
+    half backAlpha = 0.0h;
     if (b > 0.95) {
         float bSafe = max(b, 0.99);
         float alphaDeflect = min(0.76 / (bSafe - 0.14) + 0.26 / (bSafe * bSafe), 1.46);
@@ -1314,133 +1298,128 @@ fragment float4 drumbaGargantuaFragment(
         if (abs(dBent.y) > 0.0025) {
             float tBack = -closestPt.y / dBent.y;
             if (tBack > 0.0) {
-                float4 diskB = bhSampleDisk((closestPt + dBent * tBack).xz, dBent, uTime, uPulse, uGlow, uBreakup);
-                float archBoost = 1.0 + 0.34 * exp(-pow((b - 1.30) / 0.48, 2.0));
+                half4 diskB = bhSampleDisk((closestPt + dBent * tBack).xz, dBent, uTime, uPulse, uGlow, uBreakup);
+                half archBoost = half(1.0 + 0.34 * exp(-pow((b - 1.30) / 0.48, 2.0)));
                 backCol = diskB.rgb * archBoost * outsideShadow;
                 backAlpha = diskB.a * outsideShadow;
             }
         }
     }
 
-    // 2. Photon Ring + Velvety Scattering Mist
-    float2 ringDir = closestPt.xy / max(b, 0.001);
-    float ringAng = atan2(ringDir.y, ringDir.x);
-    float edgePulse = 0.90 + 0.10 * sin(ringAng * 2.0 - uPulse * 0.8 + abs(ringDir.x) * 2.8);
-    float ringShimmer = mix(1.0, 0.78 + 0.36 * bhFbm2(ringDir * 3.2 + float2(uTime * 0.11, -uTime * 0.07)), clamp(uBreakup, 0.0, 1.0));
-    float photonCore = exp(-pow((b - 1.015) / 0.032, 2.0)) * 1.42 * ringShimmer * edgePulse;
-    float photonMist = exp(-pow((b - 1.055) / 0.115, 2.0)) * 0.56 * (0.35 + 0.65 * outsideShadow);
-    float outerCorona = exp(-pow(max(b - 0.90, 0.0) / 1.75, 2.0)) * 0.22 * outsideShadow;
-    float ringSide = clamp(1.0 - (closestPt.x / max(b, 0.01)) * 0.30, 0.68, 1.36);
-    float3 photonCol = (
-        float3(1.00, 0.94, 0.82) * photonCore +
-        float3(1.00, 0.62, 0.24) * photonMist +
-        float3(0.82, 0.34, 0.10) * outerCorona
-    ) * ringSide * uGlow;
+    // 2. Photon Ring + Velvety Scattering Mist (skip ring FBM outside thin photon band)
+    half photonCore = 0.0h;
+    if (abs(b - 1.015) < 0.16) {
+        float2 ringDir = closestPt.xy / max(b, 0.001);
+        float ringAng = atan2(ringDir.y, ringDir.x);
+        float edgePulse = 0.90 + 0.10 * sin(ringAng * 2.0 - uPulse * 0.8 + abs(ringDir.x) * 2.8);
+        float ringShimmer = mix(1.0, 0.78 + 0.36 * bhFbm2(ringDir * 3.2 + float2(uTime * 0.11, -uTime * 0.07)), clamp(uBreakup, 0.0, 1.0));
+        photonCore = half(exp(-pow((b - 1.015) / 0.032, 2.0)) * 1.42 * ringShimmer * edgePulse);
+    }
+    half photonMist = half(exp(-pow((b - 1.055) / 0.115, 2.0)) * 0.56) * (0.35h + 0.65h * outsideShadow);
+    half outerCorona = half(exp(-pow(max(b - 0.90, 0.0) / 1.75, 2.0)) * 0.22) * outsideShadow;
+    half ringSide = half(clamp(1.0 - (closestPt.x / max(b, 0.01)) * 0.30, 0.68, 1.36));
+    half3 photonCol = (
+        half3(1.00h, 0.94h, 0.82h) * photonCore +
+        half3(1.00h, 0.62h, 0.24h) * photonMist +
+        half3(0.82h, 0.34h, 0.10h) * outerCorona
+    ) * ringSide * half(uGlow);
 
-    // 3. Direct Front Accretion Disk (Cuts cleanly across the pitch-black shadow)
-    float3 frontCol = float3(0.0);
-    float frontAlpha = 0.0;
+    // 3. Direct Front Accretion Disk
+    half3 frontCol = half3(0.0h);
+    half frontAlpha = 0.0h;
     if (abs(d.y) > 0.002) {
         float tFront = -o.y / d.y;
         if (tFront > 0.0 && tFront < tClosest) {
-            float4 diskF = bhSampleDisk((o + d * tFront).xz, d, uTime, uPulse, uGlow, uBreakup);
+            half4 diskF = bhSampleDisk((o + d * tFront).xz, d, uTime, uPulse, uGlow, uBreakup);
             frontCol = diskF.rgb;
             frontAlpha = diskF.a;
         }
     }
 
-    float3 behindAndRing = backCol + photonCol;
-    float glowAlpha = clamp(photonCore * 0.55 + photonMist * 0.45 + outerCorona * 0.35, 0.0, 1.0);
-    float behindAlpha = clamp(max(coreMask, max(backAlpha, glowAlpha)), 0.0, 1.0);
-    float3 combinedHDR = behindAndRing * (1.0 - frontAlpha * 0.80) + frontCol;
-    float totalAlpha = clamp(max(behindAlpha, frontAlpha), 0.0, 1.0);
-    if (totalAlpha < 0.005) { discard_fragment(); }
+    half3 behindAndRing = backCol + photonCol;
+    half glowAlpha = clamp(photonCore * 0.55h + photonMist * 0.45h + outerCorona * 0.35h, 0.0h, 1.0h);
+    half behindAlpha = clamp(max(coreMask, max(backAlpha, glowAlpha)), 0.0h, 1.0h);
+    half3 combinedHDR = behindAndRing * (1.0h - frontAlpha * 0.80h) + frontCol;
+    half totalAlpha = clamp(max(behindAlpha, frontAlpha), 0.0h, 1.0h);
+    if (totalAlpha < 0.005h) { discard_fragment(); }
 
-    // Pure pitch-black event horizon core intact
-    float3 finalCol = (combinedHDR / (1.0 + combinedHDR * 0.44)) * (1.0 - coreMask * 0.985 * (1.0 - frontAlpha));
-    return float4(finalCol, totalAlpha);
+    half3 finalCol = (combinedHDR / (1.0h + combinedHDR * 0.44h)) * (1.0h - coreMask * 0.985h * (1.0h - frontAlpha));
+    return half4(finalCol, totalAlpha);
 }
 
 // -------------------------------------------------------------------------
-// 4. 1:1 Direct Port of Sandbox Soft FBO Composite + Anamorphic Bloom + Film Grain (bhCompositeProg)
+// 4. Lean 9-Tap Anamorphic Bloom Composite + Film Grain (Half Precision)
 // -------------------------------------------------------------------------
 
-inline float bhFilmGrain(float2 uv, float t) {
+inline half bhFilmGrain(float2 uv, float t) {
     float2 p = fract(uv * float2(821.3, 617.7) + fract(t * 7.13));
     p += dot(p, p + 19.19);
-    return fract(p.x * p.y);
+    return half(fract(p.x * p.y));
 }
 
-fragment float4 drumbaBHCompositeFragment(
+fragment half4 drumbaBHCompositeFragment(
     FullscreenOut in [[stage_in]],
-    texture2d<float, access::sample> bhTex [[texture(0)]],
+    texture2d<half, access::sample> bhTex [[texture(0)]],
     constant GargantuaUniforms& u [[buffer(0)]]
 ) {
     constexpr sampler linSamp(coord::normalized, address::clamp_to_edge, filter::linear);
     constexpr sampler nearSamp(coord::normalized, address::clamp_to_edge, filter::nearest);
 
     float2 uv = in.uv;
-    float uBloom = u.compositeParams.x;
+    half uBloom = half(u.compositeParams.x);
     float2 uTexel = u.compositeParams.yz;
     float uTime = u.compositeParams.w;
     float uIsPixel = u.diskFwdAndIsPixel.w;
-    float uOpacity = u.camFwdAndOpacity.w;
+    half uOpacity = half(u.camFwdAndOpacity.w);
 
     if (uIsPixel > 0.5) {
-        float4 c0 = bhTex.sample(nearSamp, uv);
-        if (uBloom <= 0.01) {
-            if (c0.a < 0.004) { discard_fragment(); }
-            return float4(c0.rgb * uOpacity, c0.a * uOpacity);
+        half4 c0 = bhTex.sample(nearSamp, uv);
+        if (uBloom <= 0.01h) {
+            if (c0.a < 0.004h) { discard_fragment(); }
+            return half4(c0.rgb * uOpacity, c0.a * uOpacity);
         }
         float2 o = uTexel * 1.4;
-        float3 bAvg = 0.25 * (
+        half3 bAvg = 0.25h * (
             bhTex.sample(nearSamp, uv + float2( o.x,  o.y)).rgb +
             bhTex.sample(nearSamp, uv + float2(-o.x,  o.y)).rgb +
             bhTex.sample(nearSamp, uv + float2( o.x, -o.y)).rgb +
             bhTex.sample(nearSamp, uv + float2(-o.x, -o.y)).rgb
         );
-        float3 outRgb = c0.rgb + max(bAvg - 0.14, 0.0) * (uBloom * 0.45);
-        if (c0.a < 0.004 && dot(outRgb, float3(1.0)) < 0.006) { discard_fragment(); }
-        return float4(outRgb * uOpacity, c0.a * uOpacity);
+        half3 outRgb = c0.rgb + max(bAvg - 0.14h, 0.0h) * (uBloom * 0.45h);
+        if (c0.a < 0.004h && dot(outRgb, half3(1.0h)) < 0.006h) { discard_fragment(); }
+        return half4(outRgb * uOpacity, c0.a * uOpacity);
     }
 
-    float4 c0 = bhTex.sample(linSamp, uv);
-    if (uBloom <= 0.01) {
-        if (c0.a < 0.004) { discard_fragment(); }
-        return float4(c0.rgb * uOpacity, c0.a * uOpacity);
+    half4 c0 = bhTex.sample(linSamp, uv);
+    if (uBloom <= 0.01h) {
+        if (c0.a < 0.004h) { discard_fragment(); }
+        return half4(c0.rgb * uOpacity, c0.a * uOpacity);
     }
 
-    float2 tOff = uTexel * 1.15;
-    float4 tightAvg = 0.25 * (
-        bhTex.sample(linSamp, uv + float2( tOff.x,  tOff.y)) +
-        bhTex.sample(linSamp, uv + float2(-tOff.x,  tOff.y)) +
-        bhTex.sample(linSamp, uv + float2( tOff.x, -tOff.y)) +
-        bhTex.sample(linSamp, uv + float2(-tOff.x, -tOff.y))
+    float2 wOff = float2(uTexel.x * 4.2, uTexel.y * 2.4);
+    half4 wideAvg = 0.25h * (
+        bhTex.sample(linSamp, uv + float2( wOff.x,  wOff.y)) +
+        bhTex.sample(linSamp, uv + float2(-wOff.x,  wOff.y)) +
+        bhTex.sample(linSamp, uv + float2( wOff.x, -wOff.y)) +
+        bhTex.sample(linSamp, uv + float2(-wOff.x, -wOff.y))
     );
-    float2 wOff = float2(uTexel.x * 5.0, uTexel.y * 2.8);
-    float3 wideAvg = 0.25 * (
-        bhTex.sample(linSamp, uv + float2( wOff.x,  wOff.y)).rgb +
-        bhTex.sample(linSamp, uv + float2(-wOff.x,  wOff.y)).rgb +
-        bhTex.sample(linSamp, uv + float2( wOff.x, -wOff.y)).rgb +
-        bhTex.sample(linSamp, uv + float2(-wOff.x, -wOff.y)).rgb
-    );
-    float2 fOff = float2(uTexel.x * 11.5, uTexel.y * 5.2);
-    float3 farAvg = 0.25 * (
+    float2 fOff = float2(uTexel.x * 10.5, uTexel.y * 4.8);
+    half3 farAvg = 0.25h * (
         bhTex.sample(linSamp, uv + float2( fOff.x,  0.0)).rgb +
         bhTex.sample(linSamp, uv + float2(-fOff.x,  0.0)).rgb +
         bhTex.sample(linSamp, uv + float2( 0.0,  fOff.y)).rgb +
         bhTex.sample(linSamp, uv + float2( 0.0, -fOff.y)).rgb
     );
 
-    float3 coreRgb = mix(c0.rgb, tightAvg.rgb, clamp(0.16 + uBloom * 0.14, 0.0, 0.36));
-    float3 outRgb = coreRgb + (max(wideAvg - 0.08, 0.0) * 0.56 + max(farAvg - 0.04, 0.0) * 0.44) * uBloom;
-    float outAlpha = clamp(mix(c0.a, tightAvg.a, 0.24), 0.0, 1.0);
-    if (outAlpha < 0.004 && dot(outRgb, float3(1.0)) < 0.005) { discard_fragment(); }
+    half3 coreRgb = mix(c0.rgb, wideAvg.rgb, clamp(0.10h + uBloom * 0.10h, 0.0h, 0.24h));
+    half3 outRgb = coreRgb + (max(wideAvg.rgb - 0.08h, 0.0h) * 0.58h + max(farAvg - 0.04h, 0.0h) * 0.44h) * uBloom;
+    half outAlpha = clamp(mix(c0.a, wideAvg.a, 0.18h), 0.0h, 1.0h);
+    if (outAlpha < 0.004h && dot(outRgb, half3(1.0h)) < 0.005h) { discard_fragment(); }
 
-    float lum = dot(outRgb, float3(0.299, 0.587, 0.114));
-    float g = (bhFilmGrain(uv, uTime) - 0.5) * 0.016 * smoothstep(0.02, 0.45, lum);
-    float3 finalRgb = max(outRgb + g, float3(0.0)) * uOpacity;
-    return float4(finalRgb, outAlpha * uOpacity);
+    half lum = dot(outRgb, half3(0.299h, 0.587h, 0.114h));
+    half g = (bhFilmGrain(uv, uTime) - 0.5h) * 0.016h * smoothstep(0.02h, 0.45h, lum);
+    half3 finalRgb = max(outRgb + g, half3(0.0h)) * uOpacity;
+    return half4(finalRgb, outAlpha * uOpacity);
 }
 """
 
@@ -1532,7 +1511,7 @@ func cpuSmoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
     return t * t * (3.0 - 2.0 * t)
 }
 // MARK: - One-Shots Metal GPU Renderer
-// (Cluster Galaxies + Far E/W UNIVERSE Nebulae + 1:1 3D Ray-Bent Gargantua BH + Depth-Occluded Stars)
+// (Cluster Galaxies + Far E/W UNIVERSE Nebulae + Scissor-Clipped 3D Gargantua BH + Depth-Occluded Stars)
 
 struct ConstellationMetalCanvas: UIViewRepresentable {
     let camera: StarfieldCameraRig
@@ -1620,10 +1599,12 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
         private var commandQueue: MTLCommandQueue?
         private var pipelines: DrumbaMetalPipelines?
 
-        // Offscreen soft-scaled texture for 1:1 Sandbox Gargantua Black Hole
-        private var bhOffscreenTexture: MTLTexture?
-        private var bhTexWidth: Int = 0
-        private var bhTexHeight: Int = 0
+        // Two-slot offscreen texture cache (still vs. rapid-orbit) for zero per-frame allocations
+        private var bhOffscreenTexStill: MTLTexture?
+        private var bhTexStillSize: (w: Int, h: Int) = (0, 0)
+        private var bhOffscreenTexMotion: MTLTexture?
+        private var bhTexMotionSize: (w: Int, h: Int) = (0, 0)
+        private var isMotionScaled: Bool = false
 
         // Reusable shared Metal buffers (zero per-frame allocations)
         private var pointBuffer: MTLBuffer?
@@ -1662,12 +1643,26 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             }
         }
 
-        private func ensureBHOffscreenTexture(device: MTLDevice, pixelFormat: MTLPixelFormat, width: Int, height: Int) -> MTLTexture? {
+        private func ensureBHOffscreenTexture(
+            device: MTLDevice,
+            pixelFormat: MTLPixelFormat,
+            width: Int,
+            height: Int,
+            motionSlot: Bool
+        ) -> MTLTexture? {
             let safeW = max(64, width)
             let safeH = max(64, height)
-            if let existing = bhOffscreenTexture, bhTexWidth == safeW, bhTexHeight == safeH {
-                return existing
+
+            if motionSlot {
+                if let existing = bhOffscreenTexMotion, bhTexMotionSize.w == safeW, bhTexMotionSize.h == safeH {
+                    return existing
+                }
+            } else {
+                if let existing = bhOffscreenTexStill, bhTexStillSize.w == safeW, bhTexStillSize.h == safeH {
+                    return existing
+                }
             }
+
             let desc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: pixelFormat,
                 width: safeW,
@@ -1677,10 +1672,33 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             desc.usage = [.renderTarget, .shaderRead]
             desc.storageMode = .private
             let tex = device.makeTexture(descriptor: desc)
-            bhOffscreenTexture = tex
-            bhTexWidth = safeW
-            bhTexHeight = safeH
+
+            if motionSlot {
+                bhOffscreenTexMotion = tex
+                bhTexMotionSize = (safeW, safeH)
+            } else {
+                bhOffscreenTexStill = tex
+                bhTexStillSize = (safeW, safeH)
+            }
             return tex
+        }
+
+        private func clampedScissorRect(
+            centerNormX: Double,
+            centerNormY: Double,
+            radiusNormX: Double,
+            radiusNormY: Double,
+            targetW: Int,
+            targetH: Int
+        ) -> MTLScissorRect? {
+            let minX = max(0, Int(floor((centerNormX - radiusNormX) * Double(targetW))))
+            let maxX = min(targetW, Int(ceil((centerNormX + radiusNormX) * Double(targetW))))
+            let minY = max(0, Int(floor((centerNormY - radiusNormY) * Double(targetH))))
+            let maxY = min(targetH, Int(ceil((centerNormY + radiusNormY) * Double(targetH))))
+            let w = maxX - minX
+            let h = maxY - minY
+            guard w > 0, h > 0 else { return nil }
+            return MTLScissorRect(x: minX, y: minY, width: w, height: h)
         }
 
         func updateTargetFps(on view: MTKView) {
@@ -1727,6 +1745,8 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
 
             let drawableW = Float(view.drawableSize.width)
             let drawableH = Float(view.drawableSize.height)
+            let drawableWInt = Int(view.drawableSize.width)
+            let drawableHInt = Int(view.drawableSize.height)
             let drawableScale = Float(view.drawableSize.width / max(viewSize.width, 1))
             let now = Date().timeIntervalSinceReferenceDate
 
@@ -1852,7 +1872,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            // 2. Cluster Mode Background Gargantua Black Hole (Preserved Untouched — Fades Out Into UNIVERSE)
+            // 2. Cluster Mode Background Gargantua Black Hole (Preserved Untouched)
             if clusterWeight > 0.01 {
                 let cBH = camera.clusterBlackHoleWorldAnchor()
                 if let bhProj = camera.project(
@@ -1875,7 +1895,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            // 3A. Cluster Mode Galaxy Nebula Gas Clouds (Unchanged)
+            // 3A. Cluster Mode Galaxy Nebula Gas Clouds
             if clusterWeight > 0.01 {
                 for galaxy in SampleGalaxy.allCases {
                     let a = galaxy.anchor3D
@@ -2000,7 +2020,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            // 4. Depth-Sorted Sample Stars & Central Sun (Split Around BH Depth for True 3D Occlusion)
+            // 4. Depth-Sorted Sample Stars & Central Sun (Split Around BH Depth)
             let sunProj = (clusterWeight > 0.02) ? camera.lastSunProj : nil
             let sunDepth = sunProj?.depth ?? -999.0
             var sunDrawn = false
@@ -2127,13 +2147,12 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 appendSun(sp)
             }
 
-            // Split index: stars behind BH draw before BH composite; foreground stars draw on top
             var behindStarCount = 0
             while behindStarCount < starDepths.count && starDepths[behindStarCount] >= uBHDepth {
                 behindStarCount += 1
             }
 
-            // Upload combined point buffer (bgPointVerts followed by starPointVerts)
+            // Upload combined point buffer
             let bgCount = bgPointVerts.count
             let starCount = starPointVerts.count
             let totalPointCount = bgCount + starCount
@@ -2182,8 +2201,9 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
 
             guard let cmdBuf = queue.makeCommandBuffer() else { return }
 
-            // Pass 0 (UNIVERSE Only): Render 1:1 3D Ray-Bent Gargantua BH into Soft-Scaled Offscreen Texture
+            // Pass 0 (UNIVERSE Only): Scissor-Clipped 3D Ray-Bent Gargantua BH + Motion-Adaptive Offscreen Scale
             var renderedBHTex: MTLTexture? = nil
+            var bhCompositeScissor: MTLScissorRect? = nil
             var bhUniforms = MetalGargantuaUniforms(
                 camPosAndScale: .zero,
                 bhPosAndTime: .zero,
@@ -2198,17 +2218,55 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             )
 
             if ub > 0.01 {
-                // Exact sandbox soft FBO scale: 1.0x in PIXEL (avoiding double-downscale), tier-capped 0.73x in HD
-                let effectiveSoftScale: Float = isPixel ? 1.0 : profile.bhSoftScale
+                // Hysteresis motion-adaptive scale: dips ~12% only during rapid orbits, invisible while moving
+                let yawSpeed = abs(camera.yawVelocity)
+                if !isMotionScaled && yawSpeed > 0.25 {
+                    isMotionScaled = true
+                } else if isMotionScaled && yawSpeed < 0.08 {
+                    isMotionScaled = false
+                }
+
+                let useMotionSlot = (!isPixel && isMotionScaled)
+                let effectiveSoftScale: Float = isPixel
+                    ? 1.0
+                    : (useMotionSlot ? profile.bhSoftScale * 0.88 : profile.bhSoftScale)
                 let offW = max(64, Int(round(drawableW * effectiveSoftScale)))
                 let offH = max(64, Int(round(drawableH * effectiveSoftScale)))
 
-                if let offTex = ensureBHOffscreenTexture(device: device, pixelFormat: view.colorPixelFormat, width: offW, height: offH) {
+                // Generous bounding box covering the full 5.65x accretion radius + wide anamorphic bloom
+                let bhCenterNormX = Double(bhPt.x / viewSize.width)
+                let bhCenterNormY = Double(bhPt.y / viewSize.height)
+                let bhOuterPts = camera.lastBlackHoleRadiusPts * 6.35 + 42.0
+                let bhRadNormX = bhOuterPts / Double(viewSize.width)
+                let bhRadNormY = bhOuterPts / Double(viewSize.height)
+
+                if let offScissor = clampedScissorRect(
+                    centerNormX: bhCenterNormX,
+                    centerNormY: bhCenterNormY,
+                    radiusNormX: bhRadNormX,
+                    radiusNormY: bhRadNormY,
+                    targetW: offW,
+                    targetH: offH
+                ),
+                let compScissor = clampedScissorRect(
+                    centerNormX: bhCenterNormX,
+                    centerNormY: bhCenterNormY,
+                    radiusNormX: bhRadNormX + 0.04,
+                    radiusNormY: bhRadNormY + 0.03,
+                    targetW: drawableWInt,
+                    targetH: drawableHInt
+                ),
+                let offTex = ensureBHOffscreenTexture(
+                    device: device,
+                    pixelFormat: view.colorPixelFormat,
+                    width: offW,
+                    height: offH,
+                    motionSlot: useMotionSlot
+                ) {
                     let basis = camera.cameraBasis(effYaw: effYaw, effPitch: effPitch, effDist: effDist)
                     let sbScale = StarfieldCameraRig.sandboxUnitScale
                     let camPosSB = basis.pos * sbScale
 
-                    // Exact sandbox disk orientation: roll = -0.075, tilt = 0.15
                     let roll: Float = -0.075
                     let tilt: Float = UniverseBlackHoleBaseline.diskTilt3D
                     let cr = cos(roll), sr = sin(roll)
@@ -2272,11 +2330,13 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     offPass.colorAttachments[0].storeAction = .store
 
                     if let bhEnc = cmdBuf.makeRenderCommandEncoder(descriptor: offPass) {
+                        bhEnc.setScissorRect(offScissor)
                         bhEnc.setRenderPipelineState(pipelines.gargantua)
                         bhEnc.setFragmentBytes(&bhUniforms, length: MemoryLayout<MetalGargantuaUniforms>.stride, index: 0)
                         bhEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                         bhEnc.endEncoding()
                         renderedBHTex = offTex
+                        bhCompositeScissor = compScissor
                     }
                 }
             }
@@ -2298,7 +2358,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: totalNebVerts)
             }
 
-            // 1C. Background Sample Stars (strictly BEHIND the UNIVERSE Black Hole -> occluded by black core)
+            // 1C. Background Sample Stars (strictly BEHIND the UNIVERSE Black Hole)
             if renderedBHTex != nil {
                 if behindStarCount > 0, let pb = pointBuffer {
                     encoder.setRenderPipelineState(pipelines.point)
@@ -2306,11 +2366,17 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     encoder.drawPrimitives(type: .point, vertexStart: bgCount, vertexCount: behindStarCount)
                 }
 
-                // 1D. 1:1 Sandbox Gargantua Black Hole + Anamorphic Optical Bloom Composite
+                // 1D. Scissor-Clipped Gargantua Black Hole + Lean 9-Tap Anamorphic Bloom Composite
+                if let compScissor = bhCompositeScissor {
+                    encoder.setScissorRect(compScissor)
+                }
                 encoder.setRenderPipelineState(pipelines.bhComposite)
                 encoder.setFragmentTexture(renderedBHTex, index: 0)
                 encoder.setFragmentBytes(&bhUniforms, length: MemoryLayout<MetalGargantuaUniforms>.stride, index: 0)
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+                // Restore full scissor before foreground stars
+                encoder.setScissorRect(MTLScissorRect(x: 0, y: 0, width: drawableWInt, height: drawableHInt))
 
                 // 1E. Foreground Sample Stars (strictly IN FRONT of the Black Hole)
                 let frontStarCount = starCount - behindStarCount
