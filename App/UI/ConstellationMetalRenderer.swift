@@ -766,7 +766,7 @@ final class StarfieldCameraRig {
     }
 }
 
-// MARK: - Metal Vertex Layouts, Uniforms & Noise-LUT Gargantua Shaders (Mirage Pulse + Hardcoded Needle Taper)
+// MARK: - Metal Vertex Layouts, Uniforms & Noise-LUT Gargantua Shaders (In-Place Tapered Edge-On Beam)
 
 struct MetalPointVertex {
     var positionNDC: SIMD2<Float>
@@ -1153,8 +1153,7 @@ fragment half4 drumbaNebulaFragment(NebulaQuadOut in [[stage_in]]) {
 }
 
 // -------------------------------------------------------------------------
-// 3. Hardware Noise-LUT 3D Gargantua Black Hole + Mirage Pulse & Tapered Needle Beam
-//    Hardcoded Taper: Start=2.05 | Reach=12.20 | Taper=0.78 | Fade=0.58 | TipCool=0.76
+// 3. Hardware Noise-LUT 3D Gargantua Black Hole + In-Place Tapered Edge-On Beam
 // -------------------------------------------------------------------------
 
 struct GargantuaUniforms {
@@ -1206,41 +1205,30 @@ inline half4 bhSampleDisk(
     float3 rayDirLocal,
     float uTime,
     float uGlow,
-    float uBreakup,
-    bool isBeamTail,
-    float beamTaperNorm
+    float uBreakup
 ) {
     float rSq = dot(xz, xz);
-    if (rSq < 1.1236) { return half4(0.0h); }
-    if (!isBeamTail && rSq > 23.5225) { return half4(0.0h); } // 4.85^2
+    if (rSq < 1.1236 || rSq > 23.5225) { return half4(0.0h); } // 1.06^2 .. 4.85^2
     float r = sqrt(rSq);
 
-    // For the extended edge-on beam tail (> 4.85), keep the exact bhSampleDisk mirage waves flowing smoothly
-    float rSample = isBeamTail ? min(r, 4.35) : r;
     float ang = atan2(xz.y, xz.x);
-    float omega = 1.38 / pow(max(rSample, 0.92), 1.22);
+    float omega = 1.38 / pow(max(r, 0.92), 1.22);
     float shearedAng = ang - uTime * omega;
 
     float tw1 = shearedAng + r * 1.18;
     float tw2 = shearedAng * 2.0 - r * 1.92 + 1.4;
-    float cloud1 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw1), sin(tw1)) * (1.22 + rSample * 0.54) * 1.55);
-    float cloud2 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw2), sin(tw2)) * (1.78 + rSample * 0.44) * 1.90 + float2(cloud1 * 1.35, -cloud1 * 1.15));
+    float cloud1 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw1), sin(tw1)) * (1.22 + r * 0.54) * 1.55);
+    float cloud2 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw2), sin(tw2)) * (1.78 + r * 0.44) * 1.90 + float2(cloud1 * 1.35, -cloud1 * 1.15));
     float turb = cloud1 * 0.58 + cloud2 * 0.42;
 
     float brk = clamp(uBreakup, 0.0, 1.4);
     float innerEdgeR = 1.12 + (cloud2 - 0.5) * (0.16 * brk);
     float outerEdgeR = 4.65 - (1.0 - cloud1) * (0.95 * brk);
-    float radialT = isBeamTail
-        ? clamp(beamTaperNorm * 0.92, 0.0, 1.0)
-        : clamp((r - innerEdgeR) / max(outerEdgeR - innerEdgeR, 0.5), 0.0, 1.0);
+    float radialT = clamp((r - innerEdgeR) / max(outerEdgeR - innerEdgeR, 0.5), 0.0, 1.0);
 
     float innerMask = smoothstep(innerEdgeR, innerEdgeR + 0.36, r);
-    float outerFade = isBeamTail
-        ? 1.0
-        : (1.0 - smoothstep(outerEdgeR - 1.15, outerEdgeR + 0.25, r));
-    float env = isBeamTail
-        ? (innerMask * (0.42 + 0.58 * pow(1.0 - radialT, 1.15)))
-        : (innerMask * pow(1.0 - radialT, 1.95) * outerFade);
+    float outerFade = 1.0 - smoothstep(outerEdgeR - 1.15, outerEdgeR + 0.25, r);
+    float env = innerMask * pow(1.0 - radialT, 1.95) * outerFade;
     if (env <= 0.002) { return half4(0.0h); }
 
     float warpAmt = mix(0.14, 0.64, min(brk, 1.0)) + max(0.0, brk - 1.0) * 0.35;
@@ -1265,11 +1253,9 @@ inline half4 bhSampleDisk(
 
     float2 velDir = normalize(float2(xz.y, -xz.x));
     float2 toViewerXZ = normalize(-rayDirLocal.xz + float2(0.0, 0.0001));
-    half doppler = half(clamp(1.0 + dot(velDir, toViewerXZ) * 0.54 / sqrt(max(rSample - 0.55, 0.55)), 0.40, 1.88));
+    half doppler = half(clamp(1.0 + dot(velDir, toViewerXZ) * 0.54 / sqrt(max(r - 0.55, 0.55)), 0.40, 1.88));
 
-    // Tip cooling (0.76) shifts the tapering needle into deep ember as it fades into space
-    float tipCool = isBeamTail ? (1.0 - 0.76 * pow(beamTaperNorm, 0.85)) : 1.0;
-    half heat = half(clamp((pow(1.0 - radialT, 1.08) * 0.58 + filaments * 0.34 + innerHot * 0.42) * tipCool, 0.0, 1.45)) * (0.72h + 0.36h * doppler);
+    half heat = half(clamp(pow(1.0 - radialT, 1.08) * 0.58 + filaments * 0.34 + innerHot * 0.42, 0.0, 1.45)) * (0.72h + 0.36h * doppler);
     half3 col = mix(half3(0.36h, 0.09h, 0.03h), half3(0.94h, 0.41h, 0.11h), smoothstep(0.06h, 0.52h, heat));
     col = mix(col, half3(1.00h, 0.78h, 0.42h), smoothstep(0.46h, 0.98h, heat));
     col = mix(col, half3(1.00h, 0.96h, 0.88h), smoothstep(0.90h, 1.52h, heat));
@@ -1315,27 +1301,16 @@ fragment half4 drumbaGargantuaFragment(
     if (tClosest <= 0.0) { discard_fragment(); }
     float3 closestPt = o + d * tClosest;
     float bSq = dot(closestPt, closestPt);
-
-    // Hardcoded beam reach = 12.20; outside core 4.95, only keep the thin edge-on equatorial strip
-    constexpr float kTaperStart = 2.05;
-    constexpr float kBeamReach  = 12.20;
-    constexpr float kBeamTaper  = 0.78;
-    constexpr float kBeamFade   = 0.58;
-
-    float edgeOnWeight = 1.0 - smoothstep(0.0, 0.19, abs(d.y));
-    float sideDist = length(closestPt.xz);
-    bool inCore = (bSq <= 24.5025); // 4.95^2
-    bool inBeamStrip = (edgeOnWeight > 0.005 && sideDist < kBeamReach && abs(closestPt.y) < 0.42);
-    if (!inCore && !inBeamStrip) { discard_fragment(); }
-
+    if (bSq > 24.5025) { discard_fragment(); } // 4.95^2 (same tight GPU envelope)
     float b = sqrt(bSq);
+
     half coreMask = half(1.0 - smoothstep(0.955, 1.032, b));
     half outsideShadow = half(smoothstep(0.965, 1.045, b));
 
     // 1. Lensed Back Disk (Upper & Lower Gravitational Arches)
     half3 backCol = half3(0.0h);
     half backAlpha = 0.0h;
-    if (inCore && b > 0.95) {
+    if (b > 0.95) {
         float bSafe = max(b, 0.99);
         float alphaDeflect = min(0.76 / (bSafe - 0.14) + 0.26 / (bSafe * bSafe), 1.46);
         float3 eR = closestPt / max(b, 0.0001);
@@ -1343,7 +1318,7 @@ fragment half4 drumbaGargantuaFragment(
         if (abs(dBent.y) > 0.0025) {
             float tBack = -closestPt.y / dBent.y;
             if (tBack > 0.0) {
-                half4 diskB = bhSampleDisk(noiseTex, noiseSamp, (closestPt + dBent * tBack).xz, dBent, uTime, uGlow, uBreakup, false, 0.0);
+                half4 diskB = bhSampleDisk(noiseTex, noiseSamp, (closestPt + dBent * tBack).xz, dBent, uTime, uGlow, uBreakup);
                 half archBoost = half(1.0 + 0.34 * exp(-pow((b - 1.30) / 0.48, 2.0)));
                 backCol = diskB.rgb * archBoost * outsideShadow;
                 backAlpha = diskB.a * outsideShadow;
@@ -1352,71 +1327,76 @@ fragment half4 drumbaGargantuaFragment(
     }
 
     // 2. Layered Photon Ring (Gated Noise-LUT Shimmer)
-    half3 photonCol = half3(0.0h);
     half photonCore = 0.0h;
-    half photonMist = 0.0h;
-    half outerCorona = 0.0h;
-    if (inCore) {
-        if (abs(b - 1.015) < 0.16) {
-            float2 ringDir = closestPt.xy / max(b, 0.001);
-            float ringShimmer = mix(1.0, 0.78 + 0.36 * bhFbm2Tex(noiseTex, noiseSamp, ringDir * 3.2 + float2(uTime * 0.11, -uTime * 0.07)), clamp(uBreakup, 0.0, 1.0));
-            photonCore = half(exp(-pow((b - 1.015) / 0.032, 2.0)) * 1.42 * ringShimmer);
-        }
-        photonMist = half(exp(-pow((b - 1.055) / 0.115, 2.0)) * 0.56) * (0.35h + 0.65h * outsideShadow);
-        outerCorona = half(exp(-pow(max(b - 0.90, 0.0) / 1.75, 2.0)) * 0.22) * outsideShadow;
-        half ringSide = half(clamp(1.0 - (closestPt.x / max(b, 0.01)) * 0.30, 0.68, 1.36));
-        photonCol = (
-            half3(1.00h, 0.94h, 0.82h) * photonCore +
-            half3(1.00h, 0.62h, 0.24h) * photonMist +
-            half3(0.82h, 0.34h, 0.10h) * outerCorona
-        ) * ringSide * half(uGlow);
+    if (abs(b - 1.015) < 0.16) {
+        float2 ringDir = closestPt.xy / max(b, 0.001);
+        float ringShimmer = mix(1.0, 0.78 + 0.36 * bhFbm2Tex(noiseTex, noiseSamp, ringDir * 3.2 + float2(uTime * 0.11, -uTime * 0.07)), clamp(uBreakup, 0.0, 1.0));
+        photonCore = half(exp(-pow((b - 1.015) / 0.032, 2.0)) * 1.42 * ringShimmer);
+    }
+    half photonMist = half(exp(-pow((b - 1.055) / 0.115, 2.0)) * 0.56) * (0.35h + 0.65h * outsideShadow);
+    half outerCorona = half(exp(-pow(max(b - 0.90, 0.0) / 1.75, 2.0)) * 0.22) * outsideShadow;
+    half ringSide = half(clamp(1.0 - (closestPt.x / max(b, 0.01)) * 0.30, 0.68, 1.36));
+    half3 photonCol = (
+        half3(1.00h, 0.94h, 0.82h) * photonCore +
+        half3(1.00h, 0.62h, 0.24h) * photonMist +
+        half3(0.82h, 0.34h, 0.10h) * outerCorona
+    ) * ringSide * half(uGlow);
+
+    // Yaw-invariant horizontal beam coordinates (computed only near edge-on alignment)
+    float edgeOnWeight = 1.0 - smoothstep(0.0, 0.19, abs(d.y));
+    float2 toCamXZ = float2(0.0, 1.0);
+    float2 sideAxisXZ = float2(1.0, 0.0);
+    float sideSigned = 0.0;
+    float sAbs = 0.0;
+    if (edgeOnWeight > 0.005) {
+        toCamXZ = normalize(o.xz + float2(0.0, 0.0001));
+        sideAxisXZ = float2(toCamXZ.y, -toCamXZ.x);
+        sideSigned = dot(closestPt.xz, sideAxisXZ);
+        sAbs = abs(sideSigned);
     }
 
-    // 3A. Direct Front Accretion Disk (Smoothly yields to the tapered beam when edge-on)
+    // 3A. Direct Front Accretion Disk (sculpts outer wings gently only when edge-on so no stub pokes behind needle)
     half3 frontCol = half3(0.0h);
     half frontAlpha = 0.0h;
-    if (inCore && abs(d.y) > 0.002) {
+    if (abs(d.y) > 0.002) {
         float tFront = -o.y / d.y;
         if (tFront > 0.0 && tFront < tClosest) {
-            half4 diskF = bhSampleDisk(noiseTex, noiseSamp, (o + d * tFront).xz, d, uTime, uGlow, uBreakup, false, 0.0);
-            float grazingFade = 1.0 - edgeOnWeight * 0.72;
-            frontCol = diskF.rgb * half(grazingFade);
-            frontAlpha = diskF.a * half(grazingFade);
+            half4 diskF = bhSampleDisk(noiseTex, noiseSamp, (o + d * tFront).xz, d, uTime, uGlow, uBreakup);
+            float wingSculpt = (edgeOnWeight > 0.005)
+                ? (1.0 - edgeOnWeight * smoothstep(1.65, 4.40, sAbs) * 0.82)
+                : 1.0;
+            frontCol = diskF.rgb * half(wingSculpt);
+            frontAlpha = diskF.a * half(wingSculpt);
         }
     }
 
-    // 3B. Mirage-Preserving Tapered Needle Equatorial Beam (Yaw-Invariant, Zero Center Cliff, Zero Wall)
-    if (inBeamStrip) {
-        float2 toCamXZ = normalize(o.xz + float2(0.0, 0.0001));
-        float2 sideAxisXZ = float2(toCamXZ.y, -toCamXZ.x);
-        float sideSigned = dot(closestPt.xz, sideAxisXZ);
-        float sAbs = abs(sideSigned);
-
-        float taperNorm = clamp((sAbs - kTaperStart) / max(kBeamReach - kTaperStart, 0.5), 0.0, 1.0);
+    // 3B. In-Place Needle-Tapered Equatorial Beam (Preserves Mirage Pulse, Zero Brick Wall at Any Yaw)
+    if (edgeOnWeight > 0.005 && sAbs < 4.75 && abs(closestPt.y) < 0.38) {
         float rEff = max(sAbs, 1.28);
+        float taperT = clamp((sAbs - 1.65) / (4.70 - 1.65), 0.0, 1.0);
 
-        // Exact scrolling beamNoise that drives the breathing mirage pulse
         float beamNoise = bhFbm2Tex(noiseTex, noiseSamp, float2(sideSigned * 1.15 - uTime * 0.35, closestPt.y * 5.2));
 
-        // Progressive needle taper: full organic thickness inside Taper Start, narrowing smoothly to a razor tip
-        float baseH = mix(0.068, 0.145, smoothstep(1.15, 2.65, rEff)) * (0.85 + 0.35 * beamNoise);
-        float needleMult = mix(1.0, pow(max(1.0 - taperNorm, 0.0), 1.45), kBeamTaper);
-        float slabH = max(0.007, baseH * needleMult);
+        // Full pulsing thickness near the ring, pinching smoothly down to a razor-thin tip by 4.70
+        float baseH = mix(0.072, 0.105, smoothstep(1.05, 1.85, sAbs)) * (0.85 + 0.35 * beamNoise);
+        float pinch = pow(1.0 - taperT, 1.55);
+        float slabH = max(0.006, baseH * mix(0.08, 1.0, pinch));
 
-        // Smooth fade-to-zero well before kBeamReach (no blunt wall)
-        float fadeExp = mix(0.75, 2.65, kBeamFade);
-        float tailFade = pow(max(1.0 - taperNorm, 0.0), fadeExp) * (1.0 - smoothstep(kBeamReach * 0.86, kBeamReach, sAbs));
+        // Dissolve halo slightly earlier than the needle core so bloom never smears a wall at the tip
+        float tailFade = pow(1.0 - taperT, 1.45) * (1.0 - smoothstep(4.15, 4.75, sAbs));
+        float haloFade = pow(1.0 - taperT, 2.35) * (1.0 - smoothstep(3.55, 4.45, sAbs));
 
         float slabProf = exp(-pow(closestPt.y / slabH, 2.0)) * tailFade;
-        float slabHalo = exp(-pow(closestPt.y / (slabH * 2.4), 2.0)) * 0.24 * tailFade;
+        float slabHalo = exp(-pow(closestPt.y / (slabH * 2.2), 2.0)) * 0.22 * haloFade;
 
-        // Project onto the front of the accretion ring so Doppler never flips at dead center
         float zApprox = sqrt(max(0.05, rEff * rEff - min(sAbs * sAbs, rEff * rEff - 0.05)));
         float2 beamXZ = sideAxisXZ * sideSigned + toCamXZ * (zApprox + 0.35);
 
-        half4 slabDisk = bhSampleDisk(noiseTex, noiseSamp, beamXZ, d, uTime, uGlow, uBreakup, true, taperNorm);
+        half4 slabDisk = bhSampleDisk(noiseTex, noiseSamp, beamXZ, d, uTime, uGlow, uBreakup);
         half blendSlab = half(edgeOnWeight * clamp(slabProf + slabHalo, 0.0, 1.0));
-        frontCol = max(frontCol, slabDisk.rgb * blendSlab * 1.12h);
+        half3 tipTint = mix(half3(1.0h), half3(0.95h, 0.42h, 0.14h), half(taperT * taperT * 0.72));
+
+        frontCol = max(frontCol, slabDisk.rgb * tipTint * blendSlab * 1.10h);
         frontAlpha = max(frontAlpha, slabDisk.a * blendSlab);
     }
 
@@ -1622,7 +1602,7 @@ func cpuSmoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
     return t * t * (3.0 - 2.0 * t)
 }
 // MARK: - One-Shots Metal GPU Renderer
-// (Cluster Galaxies + Far E/W UNIVERSE Nebulae + Noise-LUT Adaptive-Scissor Gargantua BH + Depth-Occluded Stars)
+// (Cluster Galaxies + Far E/W UNIVERSE Nebulae + Noise-LUT Scissor-Clipped Gargantua BH + Depth-Occluded Stars)
 
 struct ConstellationMetalCanvas: UIViewRepresentable {
     let camera: StarfieldCameraRig
@@ -2302,7 +2282,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
 
             guard let cmdBuf = queue.makeCommandBuffer() else { return }
 
-            // Pass 0 (UNIVERSE Only): Hardware Noise-LUT Adaptive-Scissor 3D Gargantua BH
+            // Pass 0 (UNIVERSE Only): Hardware Noise-LUT Tight-Scissor 3D Gargantua BH
             var renderedBHTex: MTLTexture? = nil
             var bhCompositeScissor: MTLScissorRect? = nil
             var bhUniforms = MetalGargantuaUniforms(
@@ -2324,33 +2304,12 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 let offW = max(64, Int(round(drawableW * effectiveSoftScale)))
                 let offH = max(64, Int(round(drawableH * effectiveSoftScale)))
 
-                let basis = camera.cameraBasis(effYaw: effYaw, effPitch: effPitch, effDist: effDist)
-                let sbScale = StarfieldCameraRig.sandboxUnitScale
-                let camPosSB = basis.pos * sbScale
-
-                let roll: Float = -0.075
-                let tilt: Float = UniverseBlackHoleBaseline.diskTilt3D
-                let cr = cos(roll), sr = sin(roll)
-                let ct = cos(tilt), st = sin(tilt)
-
-                // Adaptive horizontal scissor: stays tight (5.55x) when tilted, widens smoothly to 12.8x only when edge-on
-                let bhPosSB = SIMD3<Double>(
-                    0.0,
-                    UniverseBlackHoleBaseline.heightTopPeek,
-                    UniverseBlackHoleBaseline.depthZ
-                )
-                let roWorld = camPosSB - bhPosSB
-                let roLen = max(simd_length(roWorld), 0.001)
-                let diskUpD = SIMD3<Double>(Double(-sr * ct), Double(cr * ct), Double(-st))
-                let camElev = abs(simd_dot(roWorld, diskUpD)) / roLen
-                let edgeOnFactor = 1.0 - cpuSmoothstep(0.02, 0.26, camElev)
-
+                // Tight 5.55x bounding box matching the 4.95x accretion envelope + wide anamorphic bloom
                 let bhCenterNormX = Double(bhPt.x / viewSize.width)
                 let bhCenterNormY = Double(bhPt.y / viewSize.height)
-                let bhRadPtsX = camera.lastBlackHoleRadiusPts * (5.55 + 7.25 * edgeOnFactor) + 36.0
-                let bhRadPtsY = camera.lastBlackHoleRadiusPts * 5.55 + 36.0
-                let bhRadNormX = bhRadPtsX / Double(viewSize.width)
-                let bhRadNormY = bhRadPtsY / Double(viewSize.height)
+                let bhOuterPts = camera.lastBlackHoleRadiusPts * 5.55 + 36.0
+                let bhRadNormX = bhOuterPts / Double(viewSize.width)
+                let bhRadNormY = bhOuterPts / Double(viewSize.height)
 
                 if let offScissor = clampedScissorRect(
                     centerNormX: bhCenterNormX,
@@ -2374,6 +2333,15 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     width: offW,
                     height: offH
                 ) {
+                    let basis = camera.cameraBasis(effYaw: effYaw, effPitch: effPitch, effDist: effDist)
+                    let sbScale = StarfieldCameraRig.sandboxUnitScale
+                    let camPosSB = basis.pos * sbScale
+
+                    let roll: Float = -0.075
+                    let tilt: Float = UniverseBlackHoleBaseline.diskTilt3D
+                    let cr = cos(roll), sr = sin(roll)
+                    let ct = cos(tilt), st = sin(tilt)
+
                     let bhTime = Float(now.truncatingRemainder(dividingBy: 3600.0))
                     let pulseP = Float(camera.pulsePhase.truncatingRemainder(dividingBy: 628.3185))
                     let bloomAmt: Float = profile.bloomStrength
