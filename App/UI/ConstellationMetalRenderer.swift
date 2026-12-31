@@ -96,7 +96,7 @@ enum MilkyWayPalette {
     }
 }
 
-// MARK: - Universe Stellar Palette (Restored Wide East-to-West Star Spread)
+// MARK: - Universe Stellar Palette (Wide East-to-West Star Spread)
 
 enum UniversePalette {
     static let starRGB: [(Float, Float, Float)] = [
@@ -128,7 +128,6 @@ enum UniversePalette {
 
         let theta = nextUnit() * Double.pi * 2.0
         let radial = 0.28 + pow(nextUnit(), 0.62) * 1.98
-        // Restored generous East-to-West horizontal spread (1.42x) so dense banks breathe cleanly
         var x = cos(theta) * radial * 1.42
         var z = sin(theta) * radial * 0.92 - 0.18
 
@@ -226,7 +225,7 @@ final class GyroParallaxSensor: @unchecked Sendable {
     }
 }
 
-// MARK: - 3D Camera Rig & Shared Projected Item Cache
+// MARK: - 3D Camera Rig & Shared Projected Item Cache (Camera Angles Untouched)
 
 struct BackgroundDustStar {
     let x: Double
@@ -333,7 +332,7 @@ final class StarfieldCameraRig {
                 y: sin(phi) * r * 0.78,
                 z: sin(theta) * cos(phi) * r,
                 radius: CGFloat(0.65 + nextUnit() * 0.95),
-                alpha: 0.16 + nextUnit() * 0.24
+                alpha: 0.12 + nextUnit() * 0.24
             ))
         }
         return list
@@ -804,7 +803,7 @@ final class StarfieldCameraRig {
     }
 }
 
-// MARK: - Metal Vertex Layouts, Uniforms & Pixel-Only Shaders (No HD Path, No Gas Nebula Math)
+// MARK: - Metal Vertex Layouts, Uniforms & Pixel-Only Shaders (Sandbox Inner-Ring Mirage Rings + Original Stars)
 
 struct MetalPointVertex {
     var positionNDC: SIMD2<Float>
@@ -832,7 +831,7 @@ private let drumbaMetalShaderSource = """
 using namespace metal;
 
 // -------------------------------------------------------------------------
-// 1. Point Sprite Pipeline (Pixel-Safe Star Floor — Fades Without Vanishing)
+// 1. Point Sprite Pipeline (Original Star Rendering — No Artificial Floor)
 // -------------------------------------------------------------------------
 
 struct PointVertex {
@@ -871,14 +870,6 @@ fragment float4 drumbaStarFragment(
 ) {
     float2 d = (pc - float2(0.5)) * 2.0;
     float r = length(d);
-
-    // 1px exact-center pinpoint dust stars (never clipped or discarded)
-    if (in.styleKind < 0.5 && in.pointSize <= 1.5) {
-        float a = clamp(in.color.a, 0.14, 1.0);
-        float3 col = mix(in.color.rgb, float3(1.0), in.extra.x * 0.55);
-        return float4(col * a, a);
-    }
-
     if (r > 1.0) { discard_fragment(); }
 
     if (in.styleKind > 6.5) {
@@ -960,7 +951,7 @@ fragment float4 drumbaStarFragment(
         float outsideVoid = smoothstep(eventR - 0.012, eventR + 0.018, rr);
         float insideVoid = 1.0 - smoothstep(eventR - 0.014, eventR + 0.008, rr);
 
-        float pWidth = mix(0.024, 0.020, closeness);
+        float pWidth = mix(0.020, 0.017, closeness);
         float pDist = (rr - (eventR + 0.014)) / pWidth;
         float photonRing = exp(-pDist * pDist) * (1.15 + 0.16 * closeness + 0.22 * warpFlash) * outsideVoid;
 
@@ -970,17 +961,17 @@ fragment float4 drumbaStarFragment(
         float upperArch = exp(-uDist * uDist) * (1.0 - smoothstep(-0.28, 0.14, rot.y)) * outsideVoid;
         float lowerArch = exp(-lDist * lDist) * smoothstep(-0.14, 0.30, rot.y) * 0.84 * outsideVoid;
 
-        float archFreq = mix(22.0, 28.0, closeness);
+        float archFreq = mix(34.0, 44.0, closeness);
         float archStriations = 0.78 + 0.22 * sin(archR * archFreq - drift * 1.1 + cos(angle * 2.0) * 1.4);
         float lensingGlow = (upperArch + lowerArch) * archStriations;
 
         float curveOffset = 0.038 * (1.0 - clamp(rot.x * rot.x * 1.35, 0.0, 1.0));
         float diskY = rot.y - curveOffset;
-        float diskThick = 0.056 + 0.034 * abs(rot.x);
+        float diskThick = 0.050 + 0.032 * abs(rot.x);
         float dRatio = diskY / diskThick;
         float diskMask = exp(-dRatio * dRatio) * (1.0 - smoothstep(0.22, 1.0, abs(rot.x)));
-        float ringFreq = mix(18.0, 24.0, closeness);
-        float diskRings = 0.72 + 0.28 * sin(abs(rot.x) * ringFreq - drift * 1.45 + rot.y * 8.0);
+        float ringFreq = mix(26.0, 36.0, closeness);
+        float diskRings = 0.72 + 0.28 * sin(abs(rot.x) * ringFreq - drift * 1.45 + rot.y * 10.0);
         float frontDisk = diskMask * diskRings * (1.12 + 0.12 * closeness);
 
         float outerHalo = exp(-rr * rr * 4.2) * (0.22 + 0.08 * closeness + 0.14 * warpFlash) * outsideVoid;
@@ -1064,16 +1055,14 @@ fragment float4 drumbaStarFragment(
         return float4(in.color.rgb * a, a);
     }
 
-    // Pixel-safe star core: guarantees the center pixel always renders cleanly at 3px+
-    // while outer pixels taper smoothly so far stars fade without disappearing
-    float halo = exp(-r * r * 5.6) * in.extra.y;
-    float body = 1.0 - smoothstep(0.28, 0.68, r);
-    float innerWhite = (1.0 - smoothstep(0.08, 0.38, r)) * in.extra.x;
+    float halo = exp(-r * r * 7.6) * in.extra.y;
+    float body = 1.0 - smoothstep(0.14, 0.35, r);
+    float innerWhite = (1.0 - smoothstep(0.04, 0.22, r)) * in.extra.x;
 
     float glint = 0.0;
     if (in.extra.z > 0.01) {
-        float ax = exp(-abs(d.y) * 14.0) * (1.0 - smoothstep(0.08, 1.0, abs(d.x)));
-        float ay = exp(-abs(d.x) * 14.0) * (1.0 - smoothstep(0.08, 1.0, abs(d.y)));
+        float ax = exp(-abs(d.y) * 18.0) * (1.0 - smoothstep(0.08, 1.0, abs(d.x)));
+        float ay = exp(-abs(d.x) * 18.0) * (1.0 - smoothstep(0.08, 1.0, abs(d.y)));
         glint = max(ax, ay) * in.extra.z;
     }
 
@@ -1083,8 +1072,9 @@ fragment float4 drumbaStarFragment(
 }
 
 // -------------------------------------------------------------------------
-// 2. Pixel-Native 3D Gargantua Black Hole + Columnar Mirage Engine
-//    (Rigid Flat Disc Geometry + Pixel-Resolved Wave Columns + Short Taper)
+// 2. Pixel-Native 3D Gargantua Black Hole
+//    (Calm Lensed Arches + Square-to-Flared Inner-Ring Differential Mirage
+//     Corridor + Edge-On 4-Slice Inner Stack + Original 1.65->4.70 Taper)
 // -------------------------------------------------------------------------
 
 struct GargantuaUniforms {
@@ -1129,14 +1119,46 @@ inline float bhFbm2Tex(texture2d<half, access::sample> noiseTex, sampler s, floa
     return sum;
 }
 
-inline half4 bhSampleDiskPixelMirage(
+// Square-to-slightly-flared inner-ring corridor aligned along viewer sightline (north-south on disc)
+// Confined strictly close to the inner ring so outer disc & lensed arches stay calm
+inline float bhInnerCorridorMask(float2 xz, float r, float2 toCamXZ, float2 sideAxisXZ) {
+    float alongCam = dot(xz, toCamXZ);
+    float sideDist = abs(dot(xz, sideAxisXZ));
+
+    // Inner-ring radial band (strongest near horizon, dies before outer disc)
+    float innerBand = smoothstep(1.08, 1.24, r) * (1.0 - smoothstep(1.92, 2.52, r));
+    if (innerBand <= 0.002) { return 0.0; }
+
+    // Front half facing viewer along the flat disc plane
+    float frontMask = smoothstep(-0.18, 0.38, alongCam);
+
+    // Parallel square width near the inner rim, flaring gently outward as r increases
+    float flare = max(r - 1.42, 0.0) * 0.28;
+    float halfWidth = 0.64 + flare;
+    float widthMask = 1.0 - smoothstep(halfWidth - 0.16, halfWidth + 0.18, sideDist);
+
+    return innerBand * frontMask * widthMask;
+}
+
+// Differential multi-frequency inner-ring vibration (beats/vibrates rather than scrolling uniformly)
+inline float bhInnerVibration(float r, float ang, float uTime, float cloud1, float cloud2) {
+    float v1 = sin(r * 13.6 - uTime * 2.10 + cloud1 * 2.6);
+    float v2 = sin(r * 21.2 + uTime * 1.45 - cloud2 * 3.0);
+    float v3 = sin(r * 8.8 - uTime * 3.05 + ang * 2.0);
+    return v1 * 0.48 + v2 * 0.34 + v3 * 0.18;
+}
+
+inline half4 bhSampleDisk(
     texture2d<half, access::sample> noiseTex,
     sampler noiseSamp,
     float2 xz,
     float3 rayDirLocal,
+    float2 toCamXZ,
+    float2 sideAxisXZ,
     float uTime,
     float uGlow,
-    float uBreakup
+    float uBreakup,
+    float mirageEnable
 ) {
     float rSq = dot(xz, xz);
     if (rSq < 1.1236 || rSq > 23.5225) { return half4(0.0h); } // 1.06^2 .. 4.85^2
@@ -1146,59 +1168,64 @@ inline half4 bhSampleDiskPixelMirage(
     float omega = 1.38 / pow(max(r, 0.92), 1.22);
     float shearedAng = ang - uTime * omega;
 
-    // Lower-frequency sheared noise so pockets stay crisp at 0.42x pixel resolution
-    float tw1 = shearedAng + r * 0.95;
-    float tw2 = shearedAng * 2.0 - r * 1.48 + 1.4;
-    float cloud1 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw1), sin(tw1)) * (1.05 + r * 0.42) * 1.35);
-    float cloud2 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw2), sin(tw2)) * (1.42 + r * 0.34) * 1.55 + float2(cloud1 * 1.10, -cloud1 * 0.95));
+    float tw1 = shearedAng + r * 1.18;
+    float tw2 = shearedAng * 2.0 - r * 1.92 + 1.4;
+    float cloud1 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw1), sin(tw1)) * (1.22 + r * 0.54) * 1.55);
+    float cloud2 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw2), sin(tw2)) * (1.78 + r * 0.44) * 1.90 + float2(cloud1 * 1.35, -cloud1 * 1.15));
     float turb = cloud1 * 0.58 + cloud2 * 0.42;
 
+    // Inner-ring differential mirage corridor (strictly disabled on lensed arches)
+    float corridor = (mirageEnable > 0.5) ? bhInnerCorridorMask(xz, r, toCamXZ, sideAxisXZ) : 0.0;
+    float vib = (corridor > 0.002) ? bhInnerVibration(r, ang, uTime, cloud1, cloud2) : 0.0;
+
     float brk = clamp(uBreakup, 0.0, 1.4);
-    float innerEdgeR = 1.12 + (cloud2 - 0.5) * (0.14 * brk);
-    float outerEdgeR = 4.65 - (1.0 - cloud1) * (0.85 * brk);
+    float innerEdgeR = 1.12 + (cloud2 - 0.5) * (0.16 * brk);
+    float outerEdgeR = 4.65 - (1.0 - cloud1) * (0.95 * brk);
     float radialT = clamp((r - innerEdgeR) / max(outerEdgeR - innerEdgeR, 0.5), 0.0, 1.0);
 
     float innerMask = smoothstep(innerEdgeR, innerEdgeR + 0.36, r);
     float outerFade = 1.0 - smoothstep(outerEdgeR - 1.15, outerEdgeR + 0.25, r);
-    float env = innerMask * pow(1.0 - radialT, 1.92) * outerFade;
+    float env = innerMask * pow(1.0 - radialT, 1.95) * outerFade;
     if (env <= 0.002) { return half4(0.0h); }
 
-    // Subtle internal wave warp (never bends the disc silhouette — only shapes internal lanes)
-    float warpAmt = mix(0.10, 0.44, min(brk, 1.0)) + max(0.0, brk - 1.0) * 0.24;
-    float rWarped = r + (cloud1 - 0.5) * warpAmt + (cloud2 - 0.5) * warpAmt * 0.45;
+    float warpAmt = mix(0.14, 0.64, min(brk, 1.0)) + max(0.0, brk - 1.0) * 0.35;
+    float rWarped = r + (cloud1 - 0.5) * warpAmt + (cloud2 - 0.5) * warpAmt * 0.55 + vib * 0.13 * corridor;
 
-    // Pixel-calibrated columnar radial wave bands:
-    // Top-down / tilted view -> clean concentric wave columns gliding across the disc
-    // Sideways / edge-on view -> columns stack into shimmering center-to-wing mirage haze
-    float waveA = 0.5 + 0.5 * sin(rWarped * 5.8 - uTime * 0.58 + cloud1 * 1.55);
-    float waveB = 0.5 + 0.5 * sin(rWarped * 11.2 - uTime * 0.96 + cloud2 * 2.25);
-    float colA = smoothstep(0.16, 0.88, waveA);
-    float colB = pow(waveB, 1.45);
-    float cleanStreams = colA * 0.64 + colB * 0.34;
+    // Calm baseline outer rings; inside the inner corridor, radial waves beat/vibrate differentially
+    float streamA = 0.5 + 0.5 * sin(rWarped * 10.2 - uTime * 0.26 + cloud1 * 2.2);
+    float streamB = 0.5 + 0.5 * sin(rWarped * 20.5 + cloud2 * 4.4);
+    float cleanStreams = pow(streamA, 1.35) * 0.56 + pow(streamB, 1.70) * 0.34;
 
-    float pocket = smoothstep(0.16, 0.88, cloud1 * 0.60 + cloud2 * 0.55);
-    float wispyGas = cleanStreams * (0.38 + 0.92 * pocket) + pow(cloud2, 1.35) * 0.48;
-    float filaments = mix(cleanStreams, wispyGas, clamp(brk, 0.0, 1.0));
-    if (brk > 1.0) {
-        filaments = mix(filaments, pow(turb, 1.2) * 1.15, (brk - 1.0) * 0.72);
+    if (corridor > 0.002) {
+        float colPulse = smoothstep(-0.35, 0.72, vib);
+        float innerWave = 0.5 + 0.5 * sin(rWarped * 14.5 - uTime * 1.85 + cloud1 * 2.0);
+        float vibStreams = mix(cleanStreams, cleanStreams * (0.68 + 0.72 * colPulse) + pow(innerWave, 1.6) * 0.34, corridor);
+        cleanStreams = vibStreams;
     }
 
-    float dustWave = cloud2 * (0.50 + 0.50 * (1.0 - colA));
-    float dustCut = smoothstep(0.44, 0.86, dustWave) * smoothstep(1.38, 2.75, r) * (0.46 + 0.22 * min(brk, 1.0));
-    float innerHot = exp(-pow((r - 1.38) / 0.30, 2.0)) * (0.78 + 0.50 * cloud1);
-    float softVeil = env * (0.14 + 0.12 * cloud1);
-    half density = half(max(env * (0.20 + 1.10 * filaments - dustCut) + innerHot * innerMask * 0.60 + softVeil, 0.0));
+    float pocket = smoothstep(0.16, 0.88, cloud1 * 0.60 + cloud2 * 0.55);
+    float wispyGas = cleanStreams * (0.34 + 0.96 * pocket) + pow(cloud2, 1.35) * 0.56;
+    float filaments = mix(cleanStreams, wispyGas, clamp(brk, 0.0, 1.0));
+    if (brk > 1.0) {
+        filaments = mix(filaments, pow(turb, 1.2) * 1.15, (brk - 1.0) * 0.75);
+    }
+
+    float dustWave = cloud2 * (0.52 + 0.48 * (1.0 - streamA));
+    float dustCut = smoothstep(0.46, 0.88, dustWave) * smoothstep(1.38, 2.75, r) * (0.44 + 0.22 * min(brk, 1.0));
+    float innerHot = exp(-pow((r - 1.38) / 0.29, 2.0)) * (0.76 + 0.52 * cloud1) * (1.0 + vib * 0.28 * corridor);
+    float softVeil = env * (0.16 + 0.12 * cloud1);
+    half density = half(max(env * (0.24 + 1.02 * filaments - dustCut) + innerHot * innerMask * 0.60 + softVeil, 0.0));
 
     float2 velDir = normalize(float2(xz.y, -xz.x));
     float2 toViewerXZ = normalize(-rayDirLocal.xz + float2(0.0, 0.0001));
     half doppler = half(clamp(1.0 + dot(velDir, toViewerXZ) * 0.54 / sqrt(max(r - 0.55, 0.55)), 0.40, 1.88));
 
-    half heat = half(clamp(pow(1.0 - radialT, 1.06) * 0.56 + filaments * 0.38 + innerHot * 0.42, 0.0, 1.48)) * (0.72h + 0.36h * doppler);
+    half heat = half(clamp(pow(1.0 - radialT, 1.08) * 0.58 + filaments * 0.34 + innerHot * 0.42 + max(vib, 0.0) * 0.16 * corridor, 0.0, 1.48)) * (0.72h + 0.36h * doppler);
     half3 col = mix(half3(0.36h, 0.09h, 0.03h), half3(0.94h, 0.41h, 0.11h), smoothstep(0.06h, 0.52h, heat));
-    col = mix(col, half3(1.00h, 0.78h, 0.42h), smoothstep(0.46h, 0.96h, heat));
-    col = mix(col, half3(1.00h, 0.96h, 0.88h), smoothstep(0.88h, 1.48h, heat));
+    col = mix(col, half3(1.00h, 0.78h, 0.42h), smoothstep(0.46h, 0.98h, heat));
+    col = mix(col, half3(1.00h, 0.96h, 0.88h), smoothstep(0.90h, 1.52h, heat));
 
-    return half4(col * density * doppler * half(uGlow) * 1.14h, clamp(density * (0.72h + 0.32h * doppler), 0.0h, 1.0h));
+    return half4(col * density * doppler * half(uGlow) * 1.12h, clamp(density * (0.72h + 0.32h * doppler), 0.0h, 1.0h));
 }
 
 fragment half4 drumbaGargantuaFragment(
@@ -1245,7 +1272,11 @@ fragment half4 drumbaGargantuaFragment(
     half coreMask = half(1.0 - smoothstep(0.955, 1.032, b));
     half outsideShadow = half(smoothstep(0.965, 1.045, b));
 
-    // 1. Lensed Back Disk (Upper & Lower Gravitational Arches — Same Columnar Waves)
+    // Viewer-aligned disc axes (for corridor alignment & edge-on stacking)
+    float2 toCamXZ = normalize(o.xz + float2(0.0, 0.0001));
+    float2 sideAxisXZ = float2(toCamXZ.y, -toCamXZ.x);
+
+    // 1. Lensed Back Disk (Upper & Lower Gravitational Arches — Strictly Calm, mirageEnable = 0.0)
     half3 backCol = half3(0.0h);
     half backAlpha = 0.0h;
     if (b > 0.95) {
@@ -1256,7 +1287,7 @@ fragment half4 drumbaGargantuaFragment(
         if (abs(dBent.y) > 0.0025) {
             float tBack = -closestPt.y / dBent.y;
             if (tBack > 0.0) {
-                half4 diskB = bhSampleDiskPixelMirage(noiseTex, noiseSamp, (closestPt + dBent * tBack).xz, dBent, uTime, uGlow, uBreakup);
+                half4 diskB = bhSampleDisk(noiseTex, noiseSamp, (closestPt + dBent * tBack).xz, dBent, toCamXZ, sideAxisXZ, uTime, uGlow, uBreakup, 0.0);
                 half archBoost = half(1.0 + 0.34 * exp(-pow((b - 1.30) / 0.48, 2.0)));
                 backCol = diskB.rgb * archBoost * outsideShadow;
                 backAlpha = diskB.a * outsideShadow;
@@ -1264,14 +1295,14 @@ fragment half4 drumbaGargantuaFragment(
         }
     }
 
-    // 2. Layered Photon Ring (Pixel-Safe Width & Shimmer)
+    // 2. Layered Photon Ring (Calm Shimmer)
     half photonCore = 0.0h;
-    if (abs(b - 1.015) < 0.18) {
+    if (abs(b - 1.015) < 0.16) {
         float2 ringDir = closestPt.xy / max(b, 0.001);
-        float ringShimmer = mix(1.0, 0.78 + 0.36 * bhFbm2Tex(noiseTex, noiseSamp, ringDir * 2.6 + float2(uTime * 0.14, -uTime * 0.09)), clamp(uBreakup, 0.0, 1.0));
-        photonCore = half(exp(-pow((b - 1.015) / 0.038, 2.0)) * 1.42 * ringShimmer);
+        float ringShimmer = mix(1.0, 0.78 + 0.36 * bhFbm2Tex(noiseTex, noiseSamp, ringDir * 3.2 + float2(uTime * 0.11, -uTime * 0.07)), clamp(uBreakup, 0.0, 1.0));
+        photonCore = half(exp(-pow((b - 1.015) / 0.035, 2.0)) * 1.42 * ringShimmer);
     }
-    half photonMist = half(exp(-pow((b - 1.055) / 0.125, 2.0)) * 0.56) * (0.35h + 0.65h * outsideShadow);
+    half photonMist = half(exp(-pow((b - 1.055) / 0.120, 2.0)) * 0.56) * (0.35h + 0.65h * outsideShadow);
     half outerCorona = half(exp(-pow(max(b - 0.90, 0.0) / 1.75, 2.0)) * 0.22) * outsideShadow;
     half ringSide = half(clamp(1.0 - (closestPt.x / max(b, 0.01)) * 0.30, 0.68, 1.36));
     half3 photonCol = (
@@ -1280,26 +1311,17 @@ fragment half4 drumbaGargantuaFragment(
         half3(0.82h, 0.34h, 0.10h) * outerCorona
     ) * ringSide * half(uGlow);
 
-    // Yaw-invariant horizontal beam coordinates
-    float edgeOnWeight = 1.0 - smoothstep(0.0, 0.20, abs(d.y));
-    float2 toCamXZ = float2(0.0, 1.0);
-    float2 sideAxisXZ = float2(1.0, 0.0);
-    float sideSigned = 0.0;
-    float sAbs = 0.0;
-    if (edgeOnWeight > 0.005) {
-        toCamXZ = normalize(o.xz + float2(0.0, 0.0001));
-        sideAxisXZ = float2(toCamXZ.y, -toCamXZ.x);
-        sideSigned = dot(closestPt.xz, sideAxisXZ);
-        sAbs = abs(sideSigned);
-    }
+    float edgeOnWeight = 1.0 - smoothstep(0.0, 0.19, abs(d.y));
+    float sideSigned = dot(closestPt.xz, sideAxisXZ);
+    float sAbs = abs(sideSigned);
 
-    // 3A. Direct Front Accretion Disk (Rigid Flat Plane)
+    // 3A. Direct Front Accretion Disk (Rigid Flat Plane + Inner-Ring Mirage Corridor)
     half3 frontCol = half3(0.0h);
     half frontAlpha = 0.0h;
     if (abs(d.y) > 0.002) {
         float tFront = -o.y / d.y;
         if (tFront > 0.0 && tFront < tClosest) {
-            half4 diskF = bhSampleDiskPixelMirage(noiseTex, noiseSamp, (o + d * tFront).xz, d, uTime, uGlow, uBreakup);
+            half4 diskF = bhSampleDisk(noiseTex, noiseSamp, (o + d * tFront).xz, d, toCamXZ, sideAxisXZ, uTime, uGlow, uBreakup, 1.0);
             float wingSculpt = (edgeOnWeight > 0.005)
                 ? (1.0 - edgeOnWeight * smoothstep(1.65, 4.40, sAbs) * 0.82)
                 : 1.0;
@@ -1308,40 +1330,58 @@ fragment half4 drumbaGargantuaFragment(
         }
     }
 
-    // 3B. Short In-Place Needle-Tapered Equatorial Beam + Columnar Edge-On Mirage Culmination
-    //     (Straight horizon — never wavy — with pixel-resolved mirage columns across center & wings)
-    if (edgeOnWeight > 0.005 && sAbs < 4.75 && abs(closestPt.y) < 0.42) {
+    // 3B. Short In-Place Needle-Tapered Equatorial Beam (1.65 -> 4.70)
+    //     + Edge-On 4-Slice Inner-Ring Mirage Stack (only inside the inner corridor)
+    if (edgeOnWeight > 0.005 && sAbs < 4.75 && abs(closestPt.y) < 0.38) {
         float rEff = max(sAbs, 1.28);
         float taperT = clamp((sAbs - 1.65) / (4.70 - 1.65), 0.0, 1.0);
 
-        float beamNoise = bhFbm2Tex(noiseTex, noiseSamp, float2(sideSigned * 0.95 - uTime * 0.42, closestPt.y * 3.8));
+        float beamNoise = bhFbm2Tex(noiseTex, noiseSamp, float2(sideSigned * 1.15 - uTime * 0.35, closestPt.y * 5.2));
 
-        // Pixel-readable beam thickness near the center, pinching smoothly to a clean needle tip by 4.70
-        float baseH = mix(0.088, 0.118, smoothstep(1.05, 1.85, sAbs)) * (0.86 + 0.30 * beamNoise);
-        float pinch = pow(1.0 - taperT, 1.50);
-        float slabH = max(0.016, baseH * mix(0.14, 1.0, pinch));
+        // 4-slice line-of-sight accumulation across the inner-ring corridor when viewed horizontally
+        float mirageStack = 0.0;
+        float mirageMaskSum = 0.0;
+        if (sAbs < 1.38) {
+            const float sliceR[4] = { 1.24, 1.54, 1.88, 2.24 };
+            for (int si = 0; si < 4; ++si) {
+                float rs = sliceR[si];
+                if (rs > sAbs + 0.04) {
+                    float zs = sqrt(rs * rs - sAbs * sAbs);
+                    float2 sliceXZ = sideAxisXZ * sideSigned + toCamXZ * zs;
+                    float cm = bhInnerCorridorMask(sliceXZ, rs, toCamXZ, sideAxisXZ);
+                    if (cm > 0.002) {
+                        float sn = bhVnoiseTex(noiseTex, noiseSamp, float2(sideSigned * 2.1 + float(si) * 3.7, rs * 2.6 - uTime * 0.45));
+                        float sv = bhInnerVibration(rs, atan2(sliceXZ.y, sliceXZ.x), uTime, sn, beamNoise);
+                        mirageStack += sv * cm;
+                        mirageMaskSum += cm;
+                    }
+                }
+            }
+        }
+        float stackFactor = (mirageMaskSum > 0.005) ? (mirageStack / mirageMaskSum) : 0.0;
+        float stackWeight = clamp(mirageMaskSum * 0.42, 0.0, 1.0) * edgeOnWeight;
 
-        // Columnar mirage shimmer stacked along the line of sight (strongest across center & mid-beam)
-        float centerFocus = 1.0 - smoothstep(1.80, 4.10, sAbs);
-        float colWave1 = 0.5 + 0.5 * sin(sAbs * 5.8 - uTime * 0.68 + beamNoise * 1.9);
-        float colWave2 = 0.5 + 0.5 * sin(sideSigned * 8.4 - uTime * 1.05 + beamNoise * 2.4);
-        float mirageCol = mix(1.0, 0.66 + 0.64 * (colWave1 * 0.62 + colWave2 * 0.38), 0.35 + 0.55 * centerFocus);
+        // Slight vertical heat-haze breathing strictly inside the stacked inner corridor; wings stay rigid & calm
+        float baseH = mix(0.076, 0.106, smoothstep(1.05, 1.85, sAbs)) * (0.85 + 0.35 * beamNoise);
+        baseH *= (1.0 + stackFactor * 0.24 * stackWeight);
+        float pinch = pow(1.0 - taperT, 1.55);
+        float slabH = max(0.008, baseH * mix(0.10, 1.0, pinch));
 
-        // Dissolve halo slightly earlier than the needle core so the tip never forms a wall
         float tailFade = pow(1.0 - taperT, 1.45) * (1.0 - smoothstep(4.15, 4.75, sAbs));
-        float haloFade = pow(1.0 - taperT, 2.25) * (1.0 - smoothstep(3.55, 4.45, sAbs));
+        float haloFade = pow(1.0 - taperT, 2.35) * (1.0 - smoothstep(3.55, 4.45, sAbs));
 
-        float slabProf = exp(-pow(closestPt.y / slabH, 2.0)) * tailFade * mirageCol;
-        float slabHalo = exp(-pow(closestPt.y / (slabH * 2.35), 2.0)) * (0.24 + 0.14 * centerFocus) * haloFade * mirageCol;
+        float mirageShimmer = 1.0 + stackFactor * 0.42 * stackWeight;
+        float slabProf = exp(-pow(closestPt.y / slabH, 2.0)) * tailFade * mirageShimmer;
+        float slabHalo = exp(-pow(closestPt.y / (slabH * 2.2), 2.0)) * (0.22 + 0.14 * stackWeight) * haloFade * mirageShimmer;
 
         float zApprox = sqrt(max(0.05, rEff * rEff - min(sAbs * sAbs, rEff * rEff - 0.05)));
         float2 beamXZ = sideAxisXZ * sideSigned + toCamXZ * (zApprox + 0.35);
 
-        half4 slabDisk = bhSampleDiskPixelMirage(noiseTex, noiseSamp, beamXZ, d, uTime, uGlow, uBreakup);
-        half blendSlab = half(edgeOnWeight * clamp(slabProf + slabHalo, 0.0, 1.15));
+        half4 slabDisk = bhSampleDisk(noiseTex, noiseSamp, beamXZ, d, toCamXZ, sideAxisXZ, uTime, uGlow, uBreakup, 1.0);
+        half blendSlab = half(edgeOnWeight * clamp(slabProf + slabHalo, 0.0, 1.12));
         half3 tipTint = mix(half3(1.0h), half3(0.95h, 0.42h, 0.14h), half(taperT * taperT * 0.72));
 
-        frontCol = max(frontCol, slabDisk.rgb * tipTint * blendSlab * 1.12h);
+        frontCol = max(frontCol, slabDisk.rgb * tipTint * blendSlab * 1.10h);
         frontAlpha = max(frontAlpha, clamp(slabDisk.a * blendSlab, 0.0h, 1.0h));
     }
 
@@ -1357,7 +1397,7 @@ fragment half4 drumbaGargantuaFragment(
 }
 
 // -------------------------------------------------------------------------
-// 3. Lean Pixel-Only Composite (4-Tap Pixel Mirage Halo — Zero HD Bloom)
+// 3. Lean Pixel-Only Composite (4-Tap Pixel Halo — Zero HD Bloom)
 // -------------------------------------------------------------------------
 
 fragment half4 drumbaBHCompositeFragment(
@@ -1378,7 +1418,6 @@ fragment half4 drumbaBHCompositeFragment(
         return half4(c0.rgb * uOpacity, c0.a * uOpacity);
     }
 
-    // Tight 4-tap pixel-locked halo so bright mirage columns carry a clean heat-haze glow
     float2 o = uTexel * 1.35;
     half4 bAvg = 0.25h * (
         bhTex.sample(nearSamp, uv + float2( o.x,  o.y)) +
@@ -1387,8 +1426,8 @@ fragment half4 drumbaBHCompositeFragment(
         bhTex.sample(nearSamp, uv + float2(-o.x, -o.y))
     );
 
-    half3 outRgb = c0.rgb + max(bAvg.rgb - 0.11h, 0.0h) * (uBloom * 0.56h);
-    half outAlpha = clamp(max(c0.a, bAvg.a * 0.42h), 0.0h, 1.0h);
+    half3 outRgb = c0.rgb + max(bAvg.rgb - 0.12h, 0.0h) * (uBloom * 0.50h);
+    half outAlpha = clamp(max(c0.a, bAvg.a * 0.38h), 0.0h, 1.0h);
     if (outAlpha < 0.004h && dot(outRgb, half3(1.0h)) < 0.006h) { discard_fragment(); }
     return half4(outRgb * uOpacity, outAlpha * uOpacity);
 }
@@ -1485,7 +1524,7 @@ func cpuSmoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
 }
 
 // MARK: - One-Shots Pixel-Only Metal GPU Renderer
-// (Opaque Direct-to-Display + Pixel Star Floor + No Gas Nebula Math + Pixel Columnar Mirage BH)
+// (Opaque Direct-to-Display + Original Star Depth + No Gas Nebula Math + Inner-Ring Mirage BH)
 
 struct ConstellationMetalCanvas: UIViewRepresentable {
     let camera: StarfieldCameraRig
@@ -1701,7 +1740,6 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             )
 
             let drawableW = Float(view.drawableSize.width)
-            let drawableH = Float(view.drawableSize.height)
             let drawableWInt = Int(view.drawableSize.width)
             let drawableHInt = Int(view.drawableSize.height)
             let drawableScale = Float(view.drawableSize.width / max(viewSize.width, 1))
@@ -1756,14 +1794,6 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 SIMD2<Float>(Float(pt.x) * invW - 1.0, 1.0 - Float(pt.y) * invH)
             }
 
-            // Exact pixel-center snap guarantees odd-sized stars always hit r = 0.0 and never blink out
-            @inline(__always)
-            func toPixelSnappedNDC(_ pt: CGPoint) -> SIMD2<Float> {
-                let px = floor(Float(pt.x) * drawableScale) + 0.5
-                let py = floor(Float(pt.y) * drawableScale) + 0.5
-                return SIMD2<Float>((px / drawableW) * 2.0 - 1.0, 1.0 - (py / drawableH) * 2.0)
-            }
-
             bgPointVerts.removeAll(keepingCapacity: true)
             starPointVerts.removeAll(keepingCapacity: true)
             starDepths.removeAll(keepingCapacity: true)
@@ -1787,7 +1817,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             )
             let uBHDepth = uBHProj?.depth ?? 3.85
 
-            // 1. Deep-space background dust stars (exact 1px pixel-snapped pinpoints)
+            // 1. Deep-space background dust stars (Original sizing & alpha — no floor)
             for dust in camera.dustStars {
                 if let dp = camera.project(
                     wx: dust.x, wy: dust.y, wz: dust.z,
@@ -1824,12 +1854,13 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                             extra: SIMD4<Float>(streakAng, warp, 0.75, warpDir)
                         ))
                     } else {
+                        let px = max(1.5, Float(dust.radius * 2.8) * drawableScale)
                         bgPointVerts.append(MetalPointVertex(
-                            positionNDC: toPixelSnappedNDC(dustPt),
-                            pointSizePx: 1.0,
+                            positionNDC: toNDC(dustPt),
+                            pointSizePx: px,
                             styleKind: 0,
-                            color: SIMD4<Float>(0.92, 0.95, 1.0, max(Float(dust.alpha) * (1.0 - 0.15 * ub), 0.14)),
-                            extra: SIMD4<Float>(0.75, 0.05, 0.0, 1.0)
+                            color: SIMD4<Float>(0.92, 0.95, 1.0, Float(dust.alpha) * (1.0 - 0.15 * ub)),
+                            extra: SIMD4<Float>(0.75, 0.05, 0.0, 0)
                         ))
                     }
                 }
@@ -1883,7 +1914,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 }
             }
 
-            // 4. Depth-Sorted Sample Stars & Central Sun (Pixel-Snapped Floor — Fades Smoothly, Never Disappears)
+            // 4. Depth-Sorted Sample Stars & Central Sun (Restored Original Behavior — No Floor)
             let sunProj = (clusterWeight > 0.02) ? camera.lastSunProj : nil
             let sunDepth = sunProj?.depth ?? -999.0
             var sunDrawn = false
@@ -1932,13 +1963,11 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 let isDimmed = !p.isInteractive
 
                 let depthRatio = Float(min(max(refDepth / p.depth, 0.48), 1.55))
-                let rawDepthAlpha = Float(min(max(0.38 + 0.58 * (refDepth / p.depth), 0.24), 0.96))
+                let rawDepthAlpha = Float(min(max(0.38 + 0.58 * (refDepth / p.depth), 0.30), 0.96))
                 let uTraits = camera.universeTraits(for: item)
 
                 let calmBreath = Float(0.94 + 0.06 * sin(now * 0.85 + Double(uTraits.twinkleSeed) * 0.37))
-                // Guaranteed fade floor: stars dim naturally with distance but never vanish completely
-                let minAlphaFloor: Float = isDimmed ? 0.14 : 0.22
-                let depthAlpha = max(rawDepthAlpha * (isDimmed ? 0.28 : (1.0 - ub + ub * calmBreath)), minAlphaFloor)
+                let depthAlpha = rawDepthAlpha * (isDimmed ? 0.28 : (1.0 - ub + ub * calmBreath))
 
                 let w = item.traditionalWildScore
                 let cRgb = w < 0.35 ? item.galaxy.coreRGB : (w < 0.70 ? item.galaxy.midRGB : item.galaxy.outerRGB)
@@ -1970,25 +1999,22 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 let baseDot: Float = isSelected
                     ? 4.2
                     : ((isShipView ? 2.2 : (1.70 + 0.12 * ub)) * depthRatio * densityScale)
-                let dotR = min(max(baseDot, 1.15), isSelected ? 4.6 : 3.6)
+                let dotR = min(max(baseDot, 1.05), isSelected ? 4.6 : 3.6)
 
                 let glintStrength: Float = isSelected ? 0.88 : 0.0
-                let spriteRadiusPts = isSelected ? 13.5 : (dotR * 2.35)
-                let rawPx = min(spriteRadiusPts * 2.0 * drawableScale, min(drawableW * 0.22, 140.0))
-                // Odd-integer pixel floor (3.0, 5.0, 7.0...) aligned with pixel center prevents blink-out
-                let spritePx: Float = isSelected
-                    ? max(rawPx, 9.0)
-                    : max(3.0, floor(rawPx * 0.5) * 2.0 + 1.0)
-
-                let whiteMix: Float = isSelected ? 0.92 : (ub > 0.5 ? 0.62 : (dotR >= 2.2 && !isDimmed ? 0.62 : 0.22))
-                let haloAmt: Float = isSelected ? 0.56 : 0.20
+                let spriteRadiusPts = isSelected
+                    ? 13.5
+                    : (glintStrength > 0.04 ? max(dotR * 3.1, 7.5) : dotR * 2.35)
+                let spritePx = min(max(spriteRadiusPts * 2.0 * drawableScale, 2.0), min(drawableW * 0.22, 140.0))
+                let whiteMix: Float = isSelected ? 0.92 : (ub > 0.5 ? 0.62 : (dotR >= 2.2 && !isDimmed ? 0.62 : 0.18))
+                let haloAmt: Float = isSelected ? 0.56 : 0.16
 
                 starPointVerts.append(MetalPointVertex(
-                    positionNDC: toPixelSnappedNDC(p.screenPt),
+                    positionNDC: toNDC(p.screenPt),
                     pointSizePx: spritePx,
                     styleKind: 0,
                     color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, depthAlpha),
-                    extra: SIMD4<Float>(whiteMix, haloAmt, glintStrength, 1.0)
+                    extra: SIMD4<Float>(whiteMix, haloAmt, glintStrength, 0)
                 ))
                 starDepths.append(p.depth)
             }
@@ -2034,7 +2060,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
 
             guard let cmdBuf = queue.makeCommandBuffer() else { return }
 
-            // Pass 0 (UNIVERSE Only): Pixel-Native Tight-Scissor 3D Gargantua BH + Columnar Mirage
+            // Pass 0 (UNIVERSE Only): Pixel-Native Tight-Scissor 3D Gargantua BH + Inner-Ring Mirage Corridor
             var renderedBHTex: MTLTexture? = nil
             var bhCompositeScissor: MTLScissorRect? = nil
             var bhUniforms = MetalGargantuaUniforms(
@@ -2051,7 +2077,6 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
             )
 
             if ub > 0.01, let noiseTex = noiseTexture {
-                // 1:1 with the 0.42x Pixel drawable (zero downscale mismatch or resolution popping)
                 let offW = max(64, drawableWInt)
                 let offH = max(64, drawableHInt)
 
@@ -2173,9 +2198,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: bgCount)
             }
 
-            // 1B. (Live E/W Gas Nebula Math Removed — Clean Hook for Optional Static Backdrop Later)
-
-            // 1C. Background Sample Stars (strictly BEHIND the UNIVERSE Black Hole)
+            // 1B. Background Sample Stars (strictly BEHIND the UNIVERSE Black Hole)
             if renderedBHTex != nil {
                 if behindStarCount > 0, let pb = pointBuffer {
                     encoder.setRenderPipelineState(pipelines.point)
@@ -2183,7 +2206,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     encoder.drawPrimitives(type: .point, vertexStart: bgCount, vertexCount: behindStarCount)
                 }
 
-                // 1D. Scissor-Clipped Pixel Gargantua Black Hole + 4-Tap Pixel Mirage Halo
+                // 1C. Scissor-Clipped Pixel Gargantua Black Hole + 4-Tap Pixel Halo
                 if let compScissor = bhCompositeScissor {
                     encoder.setScissorRect(compScissor)
                 }
@@ -2195,7 +2218,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 // Restore full scissor before foreground stars
                 encoder.setScissorRect(MTLScissorRect(x: 0, y: 0, width: drawableWInt, height: drawableHInt))
 
-                // 1E. Foreground Sample Stars (strictly IN FRONT of the Black Hole)
+                // 1D. Foreground Sample Stars (strictly IN FRONT of the Black Hole)
                 let frontStarCount = starCount - behindStarCount
                 if frontStarCount > 0, let pb = pointBuffer {
                     encoder.setRenderPipelineState(pipelines.point)
@@ -2234,7 +2257,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
     }
 }
 
-// MARK: - Drum Kits Compact Milky Way Cluster + 16-Channel Inspect (Pixel-Only + Opaque + Star Floor)
+// MARK: - Drum Kits Compact Milky Way Cluster + 16-Channel Inspect (Pixel-Only + Opaque + Original Stars)
 
 struct DrumKitMetalCanvas: UIViewRepresentable {
     let camera: StarfieldCameraRig
@@ -2366,8 +2389,6 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
                   let drawable = view.currentDrawable,
                   let passDesc = view.currentRenderPassDescriptor else { return }
 
-            let drawableW = Float(view.drawableSize.width)
-            let drawableH = Float(view.drawableSize.height)
             let drawableScale = Float(view.drawableSize.width / max(viewSize.width, 1))
             let now = Date().timeIntervalSinceReferenceDate
 
@@ -2428,18 +2449,11 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
                 SIMD2<Float>(Float(pt.x) * invW - 1.0, 1.0 - Float(pt.y) * invH)
             }
 
-            @inline(__always)
-            func toPixelSnappedNDC(_ pt: CGPoint) -> SIMD2<Float> {
-                let px = floor(Float(pt.x) * drawableScale) + 0.5
-                let py = floor(Float(pt.y) * drawableScale) + 0.5
-                return SIMD2<Float>((px / drawableW) * 2.0 - 1.0, 1.0 - (py / drawableH) * 2.0)
-            }
-
             vertices.removeAll(keepingCapacity: true)
             let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: viewSize)
             let slowDrift = Float(now.truncatingRemainder(dividingBy: 628.0) * 0.42)
 
-            // 1. Deep-space background dust stars (1px pixel-snapped pinpoints)
+            // 1. Deep-space background dust stars
             for dust in camera.dustStars {
                 if let dp = camera.project(
                     wx: dust.x, wy: dust.y, wz: dust.z,
@@ -2448,12 +2462,13 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
                     size: viewSize
                 ) {
                     if dp.pt.x < -10 || dp.pt.x > viewSize.width + 10 || dp.pt.y < -10 || dp.pt.y > viewSize.height + 10 { continue }
+                    let px = max(1.5, Float(dust.radius * 3.0) * drawableScale)
                     vertices.append(MetalPointVertex(
-                        positionNDC: toPixelSnappedNDC(dp.pt),
-                        pointSizePx: 1.0,
+                        positionNDC: toNDC(dp.pt),
+                        pointSizePx: px,
                         styleKind: 0,
-                        color: SIMD4<Float>(1, 1, 1, max(Float(dust.alpha), 0.14)),
-                        extra: SIMD4<Float>(0.9, 0.0, 0.0, 1.0)
+                        color: SIMD4<Float>(1, 1, 1, Float(dust.alpha)),
+                        extra: SIMD4<Float>(0.9, 0.0, 0.0, 0)
                     ))
                 }
             }
@@ -2518,19 +2533,18 @@ struct DrumKitMetalCanvas: UIViewRepresentable {
                         return chIdx < 8 ? kitTint : MilkyWayPalette.tuple(for: kit.colorIndex + 2)
                     }()
 
-                    let alpha: Float = isSelected ? 1.0 : (hasAudio ? 0.92 : 0.34)
+                    let alpha: Float = isSelected ? 1.0 : (hasAudio ? 0.92 : 0.32)
                     let radiusPts: Float = isSelected ? 18.0 : (hasAudio ? 10.5 * depthRatio : 5.5 * depthRatio)
-                    let rawPx = min(radiusPts * 2.0 * drawableScale, 140.0)
-                    let px = isSelected ? max(rawPx, 9.0) : max(3.0, floor(rawPx * 0.5) * 2.0 + 1.0)
+                    let px = min(max(radiusPts * 2.0 * drawableScale, 4.0), 140.0)
                     let glint: Float = isSelected ? 0.95 : 0.0
-                    let halo: Float = isSelected ? 0.72 : (hasAudio ? 0.34 : 0.10)
+                    let halo: Float = isSelected ? 0.72 : (hasAudio ? 0.36 : 0.08)
 
                     vertices.append(MetalPointVertex(
-                        positionNDC: toPixelSnappedNDC(node.screenPt),
+                        positionNDC: toNDC(node.screenPt),
                         pointSizePx: px,
                         styleKind: 0,
                         color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, alpha),
-                        extra: SIMD4<Float>(hasAudio ? 0.92 : 0.25, halo, glint, 1.0)
+                        extra: SIMD4<Float>(hasAudio ? 0.92 : 0.25, halo, glint, 0)
                     ))
                 }
 
