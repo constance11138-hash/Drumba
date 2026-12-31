@@ -263,7 +263,7 @@ final class StarfieldCameraRig {
     var isWarping: Bool = false
     private let warpDuration: TimeInterval = 0.30
 
-    // Velocity-coupled subtle plasma pulse phase (matches sandbox cam.mirrorPhase)
+    // Velocity-coupled subtle plasma pulse phase
     var prevEffYaw: Double = 0.0
     var yawVelocity: Double = 0.0
     var pulsePhase: Double = 0.0
@@ -766,7 +766,7 @@ final class StarfieldCameraRig {
     }
 }
 
-// MARK: - Metal Vertex Layouts, Uniforms & Locked-Detail Mirage Gargantua Shaders
+// MARK: - Metal Vertex Layouts, Uniforms & Noise-LUT Gargantua Shaders (Exact Sandbox Equatorial Beam)
 
 struct MetalPointVertex {
     var positionNDC: SIMD2<Float>
@@ -1153,7 +1153,7 @@ fragment half4 drumbaNebulaFragment(NebulaQuadOut in [[stage_in]]) {
 }
 
 // -------------------------------------------------------------------------
-// 3. Analytic 3D Gargantua Black Hole + Zero-Cost Edge-On Mirage Pulse
+// 3. Hardware Noise-LUT 3D Gargantua Black Hole + Exact Sandbox Edge-On Equatorial Beam
 // -------------------------------------------------------------------------
 
 struct GargantuaUniforms {
@@ -1182,25 +1182,33 @@ vertex FullscreenOut drumbaFullscreenTriVertex(uint vid [[vertex_id]]) {
     return out;
 }
 
-inline float bhFbm2(float2 p) {
-    float s = 0.62 * nebVnoise(p);
+// Single-tap cubic-smooth value noise via pre-baked 256x256 tileable LUT texture
+inline float bhVnoiseTex(texture2d<half, access::sample> noiseTex, sampler s, float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return float(noiseTex.sample(s, (i + f + 0.5) * (1.0 / 256.0)).r);
+}
+
+inline float bhFbm2Tex(texture2d<half, access::sample> noiseTex, sampler s, float2 p) {
+    float sum = 0.62 * bhVnoiseTex(noiseTex, s, p);
     const float2x2 rot = float2x2(float2(0.80, -0.60), float2(0.60, 0.80));
     p = rot * p * 2.08 + float2(11.3, 5.7);
-    s += 0.38 * nebVnoise(p);
-    return s;
+    sum += 0.38 * bhVnoiseTex(noiseTex, s, p);
+    return sum;
 }
 
 inline half4 bhSampleDisk(
+    texture2d<half, access::sample> noiseTex,
+    sampler noiseSamp,
     float2 xz,
     float3 rayDirLocal,
     float uTime,
-    float uPulsePhase,
     float uGlow,
-    float uBreakup,
-    float uMirage
+    float uBreakup
 ) {
     float rSq = dot(xz, xz);
-    if (rSq < 1.1236 || rSq > 24.5025) { return half4(0.0h); }
+    if (rSq < 1.1236 || rSq > 23.5225) { return half4(0.0h); } // 1.06^2 .. 4.85^2
     float r = sqrt(rSq);
 
     float ang = atan2(xz.y, xz.x);
@@ -1209,62 +1217,59 @@ inline half4 bhSampleDisk(
 
     float tw1 = shearedAng + r * 1.18;
     float tw2 = shearedAng * 2.0 - r * 1.92 + 1.4;
-    float cloud1 = bhFbm2(float2(cos(tw1), sin(tw1)) * (1.22 + r * 0.54) * 1.55);
-    float cloud2 = bhFbm2(float2(cos(tw2), sin(tw2)) * (1.78 + r * 0.44) * 1.90 + float2(cloud1 * 1.35, -cloud1 * 1.15));
+    float cloud1 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw1), sin(tw1)) * (1.22 + r * 0.54) * 1.55);
+    float cloud2 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw2), sin(tw2)) * (1.78 + r * 0.44) * 1.90 + float2(cloud1 * 1.35, -cloud1 * 1.15));
+    float turb = cloud1 * 0.58 + cloud2 * 0.42;
 
     float brk = clamp(uBreakup, 0.0, 1.4);
     float innerEdgeR = 1.12 + (cloud2 - 0.5) * (0.16 * brk);
-    float outerEdgeR = 4.75 - (1.0 - cloud1) * (0.95 * brk);
+    float outerEdgeR = 4.65 - (1.0 - cloud1) * (0.95 * brk);
     float radialT = clamp((r - innerEdgeR) / max(outerEdgeR - innerEdgeR, 0.5), 0.0, 1.0);
+
     float innerMask = smoothstep(innerEdgeR, innerEdgeR + 0.36, r);
     float outerFade = 1.0 - smoothstep(outerEdgeR - 1.15, outerEdgeR + 0.25, r);
-    float env = innerMask * pow(1.0 - radialT, 1.92) * outerFade;
+    float env = innerMask * pow(1.0 - radialT, 1.95) * outerFade;
     if (env <= 0.002) { return half4(0.0h); }
 
-    // Zero-cost analytic heat-mirage shimmer & longitudinal edge-on beads (reuses cloud1/cloud2)
-    float grazingBlade = 1.0 - smoothstep(0.015, 0.16, abs(rayDirLocal.y));
-    float mirageAmt = clamp(uMirage * 0.90 + grazingBlade * 0.65, 0.0, 1.35);
+    float warpAmt = mix(0.14, 0.64, min(brk, 1.0)) + max(0.0, brk - 1.0) * 0.35;
+    float rWarped = r + (cloud1 - 0.5) * warpAmt + (cloud2 - 0.5) * warpAmt * 0.55;
 
-    float mirageHaze1 = sin(r * 19.0 - uTime * 3.9 + ang * 2.0 + cloud1 * 3.4);
-    float mirageHaze2 = sin(r * 31.5 - uTime * 5.8 - ang * 3.0 + cloud2 * 2.8);
-    float heatWarp = (mirageHaze1 * 0.62 + mirageHaze2 * 0.38) * (0.035 + 0.115 * mirageAmt);
-
-    float warpAmt = mix(0.14, 0.64, min(brk, 1.0));
-    float rWarped = r + (cloud1 - 0.5) * warpAmt + (cloud2 - 0.5) * warpAmt * 0.55 + heatWarp;
-    float streamA = 0.5 + 0.5 * sin(rWarped * 10.6 - uTime * 0.44 + cloud1 * 2.2);
-    float streamB = 0.5 + 0.5 * sin(rWarped * 21.5 - uTime * 0.95 + cloud2 * 4.4);
+    float streamA = 0.5 + 0.5 * sin(rWarped * 10.2 - uTime * 0.26 + cloud1 * 2.2);
+    float streamB = 0.5 + 0.5 * sin(rWarped * 20.5 + cloud2 * 4.4);
     float cleanStreams = pow(streamA, 1.35) * 0.56 + pow(streamB, 1.70) * 0.34;
+
     float pocket = smoothstep(0.16, 0.88, cloud1 * 0.60 + cloud2 * 0.55);
-    float filaments = mix(cleanStreams, cleanStreams * (0.34 + 0.96 * pocket) + pow(cloud2, 1.35) * 0.56, clamp(brk, 0.0, 1.0));
+    float wispyGas = cleanStreams * (0.34 + 0.96 * pocket) + pow(cloud2, 1.35) * 0.56;
+    float filaments = mix(cleanStreams, wispyGas, clamp(brk, 0.0, 1.0));
+    if (brk > 1.0) {
+        filaments = mix(filaments, pow(turb, 1.2) * 1.15, (brk - 1.0) * 0.75);
+    }
 
-    // Sharp traveling caustic beads & pulsing plasma ripples
-    float causticA = 0.5 + 0.5 * sin(r * 16.5 - uTime * 4.5 + cloud1 * 2.6);
-    float causticB = 0.5 + 0.5 * sin(r * 28.0 - uTime * 6.4 + sin(ang * 2.0) * 1.7);
-    float mirageBeads = pow(causticA, 2.3) * 0.64 + pow(causticB, 3.0) * 0.58;
-    float miragePulse = 1.0 + (mirageBeads - 0.30) * (0.24 + 1.12 * mirageAmt);
-
-    float armPulse = (0.90 + 0.10 * sin(r * 2.4 - uPulsePhase * 1.1 + cos(ang * 2.0) * 0.9)) * miragePulse;
-    float dustCut = smoothstep(0.46, 0.88, cloud2 * (0.52 + 0.48 * (1.0 - streamA))) * smoothstep(1.38, 2.75, r) * (0.44 + 0.22 * min(brk, 1.0));
+    float dustWave = cloud2 * (0.52 + 0.48 * (1.0 - streamA));
+    float dustCut = smoothstep(0.46, 0.88, dustWave) * smoothstep(1.38, 2.75, r) * (0.44 + 0.22 * min(brk, 1.0));
     float innerHot = exp(-pow((r - 1.38) / 0.29, 2.0)) * (0.76 + 0.52 * cloud1);
-    half density = half(max((env * (0.24 + 1.02 * filaments - dustCut) + innerHot * innerMask * 0.60 + env * 0.14) * armPulse, 0.0));
+    float softVeil = env * (0.16 + 0.12 * cloud1);
+    half density = half(max(env * (0.24 + 1.02 * filaments - dustCut) + innerHot * innerMask * 0.60 + softVeil, 0.0));
 
     float2 velDir = normalize(float2(xz.y, -xz.x));
     float2 toViewerXZ = normalize(-rayDirLocal.xz + float2(0.0, 0.0001));
     half doppler = half(clamp(1.0 + dot(velDir, toViewerXZ) * 0.54 / sqrt(max(r - 0.55, 0.55)), 0.40, 1.88));
 
-    float mirageHeatFlash = mirageBeads * mirageAmt * 0.36;
-    half heat = half(clamp(pow(1.0 - radialT, 1.08) * 0.58 + filaments * 0.34 + innerHot * 0.42 + mirageHeatFlash, 0.0, 1.55)) * (0.72h + 0.36h * doppler);
+    half heat = half(clamp(pow(1.0 - radialT, 1.08) * 0.58 + filaments * 0.34 + innerHot * 0.42, 0.0, 1.45)) * (0.72h + 0.36h * doppler);
     half3 col = mix(half3(0.36h, 0.09h, 0.03h), half3(0.94h, 0.41h, 0.11h), smoothstep(0.06h, 0.52h, heat));
     col = mix(col, half3(1.00h, 0.78h, 0.42h), smoothstep(0.46h, 0.98h, heat));
-    col = mix(col, half3(1.00h, 0.97h, 0.90h), smoothstep(0.88h, 1.52h, heat));
+    col = mix(col, half3(1.00h, 0.96h, 0.88h), smoothstep(0.90h, 1.52h, heat));
 
     return half4(col * density * doppler * half(uGlow) * 1.12h, clamp(density * (0.72h + 0.32h * doppler), 0.0h, 1.0h));
 }
 
 fragment half4 drumbaGargantuaFragment(
     FullscreenOut in [[stage_in]],
+    texture2d<half, access::sample> noiseTex [[texture(0)]],
     constant GargantuaUniforms& u [[buffer(0)]]
 ) {
+    constexpr sampler noiseSamp(coord::normalized, address::repeat, filter::linear);
+
     float viewW = max(u.viewSizeAndPan.x, 1.0);
     float viewH = max(u.viewSizeAndPan.y, 1.0);
     float sx = in.uv.x * viewW;
@@ -1282,7 +1287,6 @@ fragment half4 drumbaGargantuaFragment(
     float  uBhScale   = max(u.camPosAndScale.w, 0.01);
     float3 uBhPos     = u.bhPosAndTime.xyz;
     float  uTime      = u.bhPosAndTime.w;
-    float  uPulse     = u.camUpAndPulse.w;
     float3 uDiskRight = u.diskRightAndGlow.xyz;
     float  uGlow      = u.diskRightAndGlow.w;
     float3 uDiskUp    = u.diskUpAndBreakup.xyz;
@@ -1297,17 +1301,13 @@ fragment half4 drumbaGargantuaFragment(
     if (tClosest <= 0.0) { discard_fragment(); }
     float3 closestPt = o + d * tClosest;
     float bSq = dot(closestPt, closestPt);
-    if (bSq > 31.9225) { discard_fragment(); } // 5.65^2
+    if (bSq > 24.5025) { discard_fragment(); } // 4.95^2 (matches sandbox early-out)
     float b = sqrt(bSq);
-
-    // Peaks dramatically when aligned head-on with the disk plane, subtle baseline shimmer elsewhere
-    float camElev = abs(o.y) / max(length(o), 0.001);
-    float edgeOnMirage = 0.14 + 0.86 * (1.0 - smoothstep(0.03, 0.28, camElev));
 
     half coreMask = half(1.0 - smoothstep(0.955, 1.032, b));
     half outsideShadow = half(smoothstep(0.965, 1.045, b));
 
-    // 1. Lensed Back Disk (Upper & Lower Arches)
+    // 1. Lensed Back Disk (Upper & Lower Gravitational Arches)
     half3 backCol = half3(0.0h);
     half backAlpha = 0.0h;
     if (b > 0.95) {
@@ -1318,7 +1318,7 @@ fragment half4 drumbaGargantuaFragment(
         if (abs(dBent.y) > 0.0025) {
             float tBack = -closestPt.y / dBent.y;
             if (tBack > 0.0) {
-                half4 diskB = bhSampleDisk((closestPt + dBent * tBack).xz, dBent, uTime, uPulse, uGlow, uBreakup, edgeOnMirage);
+                half4 diskB = bhSampleDisk(noiseTex, noiseSamp, (closestPt + dBent * tBack).xz, dBent, uTime, uGlow, uBreakup);
                 half archBoost = half(1.0 + 0.34 * exp(-pow((b - 1.30) / 0.48, 2.0)));
                 backCol = diskB.rgb * archBoost * outsideShadow;
                 backAlpha = diskB.a * outsideShadow;
@@ -1326,15 +1326,12 @@ fragment half4 drumbaGargantuaFragment(
         }
     }
 
-    // 2. Photon Ring + Velvety Scattering Mist (Synchronized Mirage Shimmer, Gated FBM)
+    // 2. Layered Photon Ring (Gated Noise-LUT Shimmer)
     half photonCore = 0.0h;
     if (abs(b - 1.015) < 0.16) {
         float2 ringDir = closestPt.xy / max(b, 0.001);
-        float ringAng = atan2(ringDir.y, ringDir.x);
-        float edgePulse = 0.90 + 0.10 * sin(ringAng * 2.0 - uPulse * 0.8 + abs(ringDir.x) * 2.8);
-        float ringMirage = 1.0 + (0.24 * edgeOnMirage) * sin(ringAng * 6.0 - uTime * 4.4 + b * 26.0);
-        float ringShimmer = mix(1.0, 0.78 + 0.36 * bhFbm2(ringDir * 3.2 + float2(uTime * 0.11, -uTime * 0.07)), clamp(uBreakup, 0.0, 1.0));
-        photonCore = half(exp(-pow((b - 1.015) / 0.032, 2.0)) * 1.42 * ringShimmer * edgePulse * ringMirage);
+        float ringShimmer = mix(1.0, 0.78 + 0.36 * bhFbm2Tex(noiseTex, noiseSamp, ringDir * 3.2 + float2(uTime * 0.11, -uTime * 0.07)), clamp(uBreakup, 0.0, 1.0));
+        photonCore = half(exp(-pow((b - 1.015) / 0.032, 2.0)) * 1.42 * ringShimmer);
     }
     half photonMist = half(exp(-pow((b - 1.055) / 0.115, 2.0)) * 0.56) * (0.35h + 0.65h * outsideShadow);
     half outerCorona = half(exp(-pow(max(b - 0.90, 0.0) / 1.75, 2.0)) * 0.22) * outsideShadow;
@@ -1345,16 +1342,32 @@ fragment half4 drumbaGargantuaFragment(
         half3(0.82h, 0.34h, 0.10h) * outerCorona
     ) * ringSide * half(uGlow);
 
-    // 3. Direct Front Accretion Disk (Razor-Thin Beading Blade When Edge-On)
+    // 3A. Direct Front Accretion Disk
     half3 frontCol = half3(0.0h);
     half frontAlpha = 0.0h;
     if (abs(d.y) > 0.002) {
         float tFront = -o.y / d.y;
         if (tFront > 0.0 && tFront < tClosest) {
-            half4 diskF = bhSampleDisk((o + d * tFront).xz, d, uTime, uPulse, uGlow, uBreakup, edgeOnMirage);
+            half4 diskF = bhSampleDisk(noiseTex, noiseSamp, (o + d * tFront).xz, d, uTime, uGlow, uBreakup);
             frontCol = diskF.rgb;
             frontAlpha = diskF.a;
         }
+    }
+
+    // 3B. Exact Sandbox Soft Gaseous Equatorial Beam Near 0° Edge-On Alignment (Mirage Pulse)
+    float edgeOnWeight = 1.0 - smoothstep(0.0, 0.19, abs(d.y));
+    if (edgeOnWeight > 0.005 && abs(closestPt.x) < 4.70 && abs(closestPt.y) < 0.38) {
+        float xAbs = abs(closestPt.x);
+        float rEff = max(xAbs, 1.28);
+        float beamNoise = bhFbm2Tex(noiseTex, noiseSamp, float2(closestPt.x * 1.15 - uTime * 0.35, closestPt.y * 5.2));
+        float slabH = mix(0.068, 0.155, smoothstep(1.15, 3.8, rEff)) * (0.85 + 0.35 * beamNoise);
+        float slabProf = exp(-pow(closestPt.y / slabH, 2.0)) * (1.0 - smoothstep(1.95, 4.70, xAbs));
+        float slabHalo = exp(-pow(closestPt.y / (slabH * 2.5), 2.0)) * 0.26 * (1.0 - smoothstep(1.5, 4.70, xAbs));
+        float zApprox = sqrt(max(0.05, rEff * rEff - min(xAbs * xAbs, rEff * rEff - 0.05)));
+        half4 slabDisk = bhSampleDisk(noiseTex, noiseSamp, float2(closestPt.x, zApprox + 0.35), d, uTime, uGlow, uBreakup);
+        half blendSlab = half(edgeOnWeight * clamp(slabProf + slabHalo, 0.0, 1.0));
+        frontCol = max(frontCol, slabDisk.rgb * blendSlab * 1.10h);
+        frontAlpha = max(frontAlpha, slabDisk.a * blendSlab);
     }
 
     half3 behindAndRing = backCol + photonCol;
@@ -1369,7 +1382,7 @@ fragment half4 drumbaGargantuaFragment(
 }
 
 // -------------------------------------------------------------------------
-// 4. Locked-Crisp Core + Lean 9-Tap Anamorphic Bloom Composite
+// 4. Lean 9-Tap Cinematic Anamorphic Bloom Composite + Film Grain
 // -------------------------------------------------------------------------
 
 inline half bhFilmGrain(float2 uv, float t) {
@@ -1418,11 +1431,11 @@ fragment half4 drumbaBHCompositeFragment(
     }
 
     float2 wOff = float2(uTexel.x * 4.2, uTexel.y * 2.4);
-    half3 wideAvg = 0.25h * (
-        bhTex.sample(linSamp, uv + float2( wOff.x,  wOff.y)).rgb +
-        bhTex.sample(linSamp, uv + float2(-wOff.x,  wOff.y)).rgb +
-        bhTex.sample(linSamp, uv + float2( wOff.x, -wOff.y)).rgb +
-        bhTex.sample(linSamp, uv + float2(-wOff.x, -wOff.y)).rgb
+    half4 wideAvg = 0.25h * (
+        bhTex.sample(linSamp, uv + float2( wOff.x,  wOff.y)) +
+        bhTex.sample(linSamp, uv + float2(-wOff.x,  wOff.y)) +
+        bhTex.sample(linSamp, uv + float2( wOff.x, -wOff.y)) +
+        bhTex.sample(linSamp, uv + float2(-wOff.x, -wOff.y))
     );
     float2 fOff = float2(uTexel.x * 10.5, uTexel.y * 4.8);
     half3 farAvg = 0.25h * (
@@ -1432,13 +1445,13 @@ fragment half4 drumbaBHCompositeFragment(
         bhTex.sample(linSamp, uv + float2( 0.0, -fOff.y)).rgb
     );
 
-    // Keep sharp c0 filaments 100% intact; add anamorphic bloom cleanly on top
-    half3 outRgb = c0.rgb + (max(wideAvg - 0.10h, 0.0h) * 0.52h + max(farAvg - 0.05h, 0.0h) * 0.40h) * uBloom;
-    half outAlpha = c0.a;
+    half3 coreRgb = mix(c0.rgb, wideAvg.rgb, clamp(0.10h + uBloom * 0.10h, 0.0h, 0.24h));
+    half3 outRgb = coreRgb + (max(wideAvg.rgb - 0.08h, 0.0h) * 0.58h + max(farAvg - 0.04h, 0.0h) * 0.44h) * uBloom;
+    half outAlpha = clamp(mix(c0.a, wideAvg.a, 0.18h), 0.0h, 1.0h);
     if (outAlpha < 0.004h && dot(outRgb, half3(1.0h)) < 0.005h) { discard_fragment(); }
 
     half lum = dot(outRgb, half3(0.299h, 0.587h, 0.114h));
-    half g = (bhFilmGrain(uv, uTime) - 0.5h) * 0.014h * smoothstep(0.02h, 0.45h, lum);
+    half g = (bhFilmGrain(uv, uTime) - 0.5h) * 0.016h * smoothstep(0.02h, 0.45h, lum);
     half3 finalRgb = max(outRgb + g, half3(0.0h)) * uOpacity;
     return half4(finalRgb, outAlpha * uOpacity);
 }
@@ -1449,6 +1462,33 @@ struct DrumbaMetalPipelines {
     let nebula: MTLRenderPipelineState
     let gargantua: MTLRenderPipelineState
     let bhComposite: MTLRenderPipelineState
+}
+
+func buildDrumbaNoiseTexture(device: MTLDevice) -> MTLTexture? {
+    let size = 256
+    let desc = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: .r8Unorm,
+        width: size,
+        height: size,
+        mipmapped: false
+    )
+    desc.usage = [.shaderRead]
+    desc.storageMode = .shared
+    guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+
+    var pixels = [UInt8](repeating: 0, count: size * size)
+    var seed: UInt64 = 0x517CC1B727220A95
+    for i in 0..<(size * size) {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        pixels[i] = UInt8((seed >> 56) & 0xFF)
+    }
+    tex.replace(
+        region: MTLRegionMake2D(0, 0, size, size),
+        mipmapLevel: 0,
+        withBytes: pixels,
+        bytesPerRow: size
+    )
+    return tex
 }
 
 func configureMetalDrawableScale(_ uiView: MTKView, viewStyle: ConstellationViewStyle) {
@@ -1532,7 +1572,7 @@ func cpuSmoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
     return t * t * (3.0 - 2.0 * t)
 }
 // MARK: - One-Shots Metal GPU Renderer
-// (Cluster Galaxies + Far E/W UNIVERSE Nebulae + Locked-Detail Scissor-Clipped Gargantua BH + Depth-Occluded Stars)
+// (Cluster Galaxies + Far E/W UNIVERSE Nebulae + Noise-LUT Scissor-Clipped Gargantua BH + Depth-Occluded Stars)
 
 struct ConstellationMetalCanvas: UIViewRepresentable {
     let camera: StarfieldCameraRig
@@ -1620,6 +1660,9 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
         private var commandQueue: MTLCommandQueue?
         private var pipelines: DrumbaMetalPipelines?
 
+        // Pre-baked 256x256 tileable noise LUT (64 KB, created once at startup)
+        private var noiseTexture: MTLTexture?
+
         // Single locked offscreen texture (prevents resolution popping between still & orbit)
         private var bhOffscreenTexture: MTLTexture?
         private var bhTexSize: (w: Int, h: Int) = (0, 0)
@@ -1654,7 +1697,9 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
         func setupMetal(device: MTLDevice, pixelFormat: MTLPixelFormat) {
             self.device = device
             self.commandQueue = device.makeCommandQueue()
-            if let ps = buildDrumbaMetalPipelines(device: device, pixelFormat: pixelFormat) {
+            self.noiseTexture = buildDrumbaNoiseTexture(device: device)
+            if let ps = buildDrumbaMetalPipelines(device: device, pixelFormat: pixelFormat),
+               self.noiseTexture != nil {
                 self.pipelines = ps
             } else {
                 DispatchQueue.main.async { self.onMetalFailed() }
@@ -2207,7 +2252,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
 
             guard let cmdBuf = queue.makeCommandBuffer() else { return }
 
-            // Pass 0 (UNIVERSE Only): Locked-Resolution Scissor-Clipped 3D Ray-Bent Gargantua BH
+            // Pass 0 (UNIVERSE Only): Hardware Noise-LUT Scissor-Clipped 3D Gargantua BH
             var renderedBHTex: MTLTexture? = nil
             var bhCompositeScissor: MTLScissorRect? = nil
             var bhUniforms = MetalGargantuaUniforms(
@@ -2223,16 +2268,16 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                 compositeParams: .zero
             )
 
-            if ub > 0.01 {
-                // Single fixed scale (no motion downscale toggle) for consistent locked-detail sharpness
+            if ub > 0.01, let noiseTex = noiseTexture {
+                // Single fixed scale (no motion downscale toggle) for consistent locked HD sharpness
                 let effectiveSoftScale: Float = isPixel ? 1.0 : profile.bhSoftScale
                 let offW = max(64, Int(round(drawableW * effectiveSoftScale)))
                 let offH = max(64, Int(round(drawableH * effectiveSoftScale)))
 
-                // Generous bounding box covering the full 5.65x accretion radius + wide anamorphic bloom
+                // Tighter bounding box matching the 4.95x accretion cutoff + wide anamorphic bloom
                 let bhCenterNormX = Double(bhPt.x / viewSize.width)
                 let bhCenterNormY = Double(bhPt.y / viewSize.height)
-                let bhOuterPts = camera.lastBlackHoleRadiusPts * 6.35 + 42.0
+                let bhOuterPts = camera.lastBlackHoleRadiusPts * 5.55 + 36.0
                 let bhRadNormX = bhOuterPts / Double(viewSize.width)
                 let bhRadNormY = bhOuterPts / Double(viewSize.height)
 
@@ -2327,6 +2372,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     if let bhEnc = cmdBuf.makeRenderCommandEncoder(descriptor: offPass) {
                         bhEnc.setScissorRect(offScissor)
                         bhEnc.setRenderPipelineState(pipelines.gargantua)
+                        bhEnc.setFragmentTexture(noiseTex, index: 0)
                         bhEnc.setFragmentBytes(&bhUniforms, length: MemoryLayout<MetalGargantuaUniforms>.stride, index: 0)
                         bhEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                         bhEnc.endEncoding()
@@ -2361,7 +2407,7 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     encoder.drawPrimitives(type: .point, vertexStart: bgCount, vertexCount: behindStarCount)
                 }
 
-                // 1D. Scissor-Clipped Gargantua Black Hole + Locked-Crisp 9-Tap Bloom Composite
+                // 1D. Scissor-Clipped Gargantua Black Hole + Cinematic 9-Tap Anamorphic Bloom Composite
                 if let compScissor = bhCompositeScissor {
                     encoder.setScissorRect(compScissor)
                 }
