@@ -511,7 +511,7 @@ private struct PerformanceMonitorBar: View {
     }
 }
 
-// MARK: - Boot Overlay (Bottom-Up Particle Fizzle -> 0.30s Fade-Out)
+// MARK: - Boot Overlay (Red Diagnostic Cascade + Bottom-Up Particle Fizzle -> 0.30s Fade-Out)
 
 struct DrumbaBootOverlay: View {
     @State private var startDate: Date?
@@ -523,15 +523,51 @@ struct DrumbaBootOverlay: View {
     private let fadeDuration: Double = 0.30
     private let particles: [FizzleParticle] = FizzleParticle.generate(count: 95)
 
+    private static let terminalLines: [String] = [
+        "ALLOC_SPSC_RING [256] ... OK",
+        "INIT_16CH_BUS [MAIN/A/B/C]",
+        "MOUNT_4X4_LAYERS .. LOCKED",
+        "SOFT_CLIP_KNEE +/-0.95 DB",
+        "RBJ_EQ_COEFFS ... SYNCED",
+        "GATE_FADE_3MS ... ARMED",
+        "LOOP_GUARD_64F .. VERIFIED",
+        "CADISPLAYLINK 60HZ ACTIVE",
+        "VDSP_FFT_1024 ... READY",
+        "KIT_SCHEMA_V7 ... LOADED",
+        "ZERO_ALLOC_RT ... PASS",
+        "ENGINE_EPOCH_0x01 ... OK"
+    ]
+
     var body: some View {
         if !isDismissed {
             TimelineView(.animation(paused: isDismissed)) { timeline in
                 let elapsed = startDate.map { max(0, timeline.date.timeIntervalSince($0)) } ?? 0
+                let activeWindow = revealDuration + holdDuration
+                let streamProgress = min(1.0, elapsed / activeWindow)
                 let revealT = min(1.0, elapsed / revealDuration)
 
                 ZStack {
                     Color.black.ignoresSafeArea()
 
+                    // 1. Tiny red terminal diagnostics cascading downward behind the wordmark
+                    terminalCascadeLayer(progress: streamProgress, elapsed: elapsed)
+                        .allowsHitTesting(false)
+
+                    // Soft dark core behind DRUMBA so the white wordmark stays crisp
+                    RadialGradient(
+                        colors: [
+                            Color.black.opacity(0.78),
+                            Color.black.opacity(0.32),
+                            Color.clear
+                        ],
+                        center: .center,
+                        startRadius: 24,
+                        endRadius: 225
+                    )
+                    .frame(width: 480, height: 180)
+                    .allowsHitTesting(false)
+
+                    // 2. Bottom-up wordmark reveal + rising particle fizzle
                     ZStack {
                         logoWordmark(glowOpacity: revealT * 0.75)
                             .mask(bottomUpMask(progress: revealT))
@@ -576,6 +612,50 @@ struct DrumbaBootOverlay: View {
                 dismissNow()
             }
         }
+    }
+
+    private func terminalCascadeLayer(progress: Double, elapsed: Double) -> some View {
+        let count = Self.terminalLines.count
+        // Stutter-stepped descent that finishes right as the hold/fade handoff completes
+        let eased = 1.0 - pow(1.0 - progress, 2.2)
+        let settleFade = progress > 0.82 ? max(0.0, (1.0 - progress) / 0.18) : 1.0
+
+        return Canvas { context, size in
+            let colWidths: [CGFloat] = [0.08, 0.36, 0.66]
+            let rowHeight: CGFloat = 13.0
+            let totalTravel = size.height * 0.72
+
+            for (colIdx, xFrac) in colWidths.enumerated() {
+                let colLag = CGFloat(colIdx) * 0.08
+                let localT = max(0.0, min(1.0, (eased - colLag) / max(0.001, 1.0 - colLag)))
+                let baseY = -totalTravel * (1.0 - localT) + size.height * 0.12
+
+                for row in 0..<count {
+                    let lineIndex = (row + colIdx * 5) % count
+                    let jitter = sin(elapsed * 48.0 + Double(row * 17 + colIdx * 31)) * 0.6
+                    let y = baseY + CGFloat(row) * rowHeight + CGFloat(jitter)
+                    guard y > -16, y < size.height + 16 else { continue }
+
+                    let edgeFade = min(
+                        1.0,
+                        max(0.0, (y + 12.0) / 70.0),
+                        max(0.0, (size.height - y + 12.0) / 80.0)
+                    )
+                    let alpha = (0.28 + 0.12 * Double((row + colIdx) % 2)) * edgeFade * (0.35 + 0.65 * settleFade)
+
+                    let text = Text(Self.terminalLines[lineIndex])
+                        .font(.system(size: 7.5, weight: .regular, design: .monospaced))
+                        .foregroundStyle(Color(red: 1.0, green: 0.16, blue: 0.18).opacity(alpha))
+
+                    context.draw(
+                        context.resolve(text),
+                        at: CGPoint(x: size.width * xFrac, y: y),
+                        anchor: .topLeading
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func logoWordmark(glowOpacity: Double) -> some View {
