@@ -34,6 +34,8 @@ struct ContentView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+
+            DrumbaBootOverlay()
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showSaveKitSheet) {
@@ -506,5 +508,148 @@ private struct PerformanceMonitorBar: View {
         if normalized >= 0.80 { return .red }
         if normalized >= 0.50 { return amber }
         return .green
+    }
+}
+
+// MARK: - Boot Overlay (Bottom-Up Particle Fizzle -> 0.30s Fade-Out)
+
+struct DrumbaBootOverlay: View {
+    @State private var startDate: Date?
+    @State private var isFadingOut = false
+    @State private var isDismissed = false
+
+    private let revealDuration: Double = 0.48
+    private let holdDuration: Double = 0.38
+    private let fadeDuration: Double = 0.30
+    private let particles: [FizzleParticle] = FizzleParticle.generate(count: 95)
+
+    var body: some View {
+        if !isDismissed {
+            TimelineView(.animation(paused: isDismissed)) { timeline in
+                let elapsed = startDate.map { max(0, timeline.date.timeIntervalSince($0)) } ?? 0
+                let revealT = min(1.0, elapsed / revealDuration)
+
+                ZStack {
+                    Color.black.ignoresSafeArea()
+
+                    ZStack {
+                        logoWordmark(glowOpacity: revealT * 0.75)
+                            .mask(bottomUpMask(progress: revealT))
+                            .blur(radius: (1.0 - revealT) * 3.5)
+
+                        Canvas { context, size in
+                            for p in particles {
+                                let birth = p.yBirth * revealDuration * 0.80
+                                let age = elapsed - birth
+                                guard age > 0, age < p.life else { continue }
+
+                                let norm = age / p.life
+                                let alpha = sin(norm * .pi) * (1.0 - norm * 0.35)
+                                let x = p.xFrac * size.width
+                                    + p.driftX * age
+                                    + sin(age * 36.0 + p.phase) * 2.2
+                                let y = (1.0 - p.yBirth) * size.height - p.speedY * age
+                                let s = p.size * (1.0 - norm * 0.45)
+
+                                let rect = CGRect(x: x - s / 2, y: y - s / 2, width: s, height: s)
+                                let color: Color = p.isCyan
+                                    ? Color.cyan.opacity(alpha)
+                                    : Color.white.opacity(alpha)
+
+                                context.fill(Path(rect), with: .color(color))
+                            }
+                        }
+                        .frame(width: 340, height: 90)
+                        .allowsHitTesting(false)
+                    }
+                }
+            }
+            .opacity(isFadingOut ? 0.0 : 1.0)
+            .allowsHitTesting(!isFadingOut)
+            .onTapGesture {
+                dismissNow()
+            }
+            .task {
+                startDate = Date()
+                let totalWaitMs = Int((revealDuration + holdDuration) * 1000)
+                try? await Task.sleep(for: .milliseconds(totalWaitMs))
+                dismissNow()
+            }
+        }
+    }
+
+    private func logoWordmark(glowOpacity: Double) -> some View {
+        HStack(alignment: .top, spacing: 2) {
+            Text("DRUMBA")
+                .font(.system(size: 46, weight: .bold))
+                .tracking(10)
+                .foregroundStyle(.white)
+                .shadow(color: Color.cyan.opacity(glowOpacity), radius: 14)
+
+            Text("™")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.85))
+                .offset(y: 4)
+        }
+    }
+
+    private func bottomUpMask(progress: Double) -> some View {
+        let edge = 1.15 - progress * 1.30
+        let topStop = max(0.0, min(1.0, edge - 0.12))
+        let botStop = max(topStop, min(1.0, edge + 0.12))
+
+        return LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0.0),
+                .init(color: .clear, location: topStop),
+                .init(color: .white, location: botStop),
+                .init(color: .white, location: 1.0)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    private func dismissNow() {
+        guard !isFadingOut else { return }
+        withAnimation(.easeOut(duration: fadeDuration)) {
+            isFadingOut = true
+        }
+        Task {
+            try? await Task.sleep(for: .milliseconds(Int((fadeDuration + 0.02) * 1000)))
+            isDismissed = true
+        }
+    }
+}
+
+private struct FizzleParticle {
+    let xFrac: Double
+    let yBirth: Double
+    let life: Double
+    let speedY: Double
+    let driftX: Double
+    let size: Double
+    let phase: Double
+    let isCyan: Bool
+
+    static func generate(count: Int) -> [FizzleParticle] {
+        var state: UInt64 = 0xD20B_A001
+        func nextUnit() -> Double {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Double((state >> 33) & 0x7FFF_FFFF) / Double(0x7FFF_FFFF)
+        }
+
+        return (0..<count).map { _ in
+            FizzleParticle(
+                xFrac: 0.06 + nextUnit() * 0.88,
+                yBirth: 0.05 + nextUnit() * 0.90,
+                life: 0.22 + nextUnit() * 0.22,
+                speedY: 22.0 + nextUnit() * 38.0,
+                driftX: (nextUnit() - 0.5) * 24.0,
+                size: 1.8 + nextUnit() * 2.6,
+                phase: nextUnit() * .pi * 2.0,
+                isCyan: nextUnit() < 0.45
+            )
+        }
     }
 }
