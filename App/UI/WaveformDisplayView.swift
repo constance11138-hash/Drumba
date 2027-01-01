@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - Single-Layer Waveform Display (Trim Handles, Draggable LOOP IN/OUT, Polarity Flip & Smooth Extended AHD Curve)
+// MARK: - Single-Layer Waveform Display (Trim Handles, Draggable LOOP IN/OUT, Polarity Indicator & Smooth Extended AHD Curve)
 
 struct WaveformDisplayView: View {
     private enum DragHandle {
@@ -35,9 +35,6 @@ struct WaveformDisplayView: View {
         let channel = audio.channels[channelIndex]
         let layer = channel.slots[sIdx].layers[layerIndex]
         let bins = layer.waveformBins
-        let minBins = layer.waveformMinBins
-        let maxBins = layer.waveformMaxBins
-        let hasSignedBins = (minBins.count == bins.count && maxBins.count == bins.count && !bins.isEmpty)
         let isInverted = compact ? (layer.invertPolarity != channel.allInvertPolarity) : layer.invertPolarity
         let trimmedMs = layer.trimmedDurationMs
         let displayedHoldMs = layer.effectiveHoldMs
@@ -85,43 +82,28 @@ struct WaveformDisplayView: View {
                         var axis = Path()
                         axis.move(to: CGPoint(x: 0, y: cMidY))
                         axis.addLine(to: CGPoint(x: cw, y: cMidY))
-                        context.stroke(axis, with: .color(amber.opacity(0.22)), lineWidth: 1)
+                        if isInverted {
+                            context.stroke(
+                                axis,
+                                with: .color(DrumbaTheme.current.allAccent.opacity(0.45)),
+                                style: StrokeStyle(lineWidth: 1.2, dash: [4, 3])
+                            )
+                        } else {
+                            context.stroke(axis, with: .color(amber.opacity(0.22)), lineWidth: 1)
+                        }
 
-                        // Mirror horizontally when Reverse is active; flip vertically around zero when Polarity is inverted
+                        // Symmetric peak-magnitude bars anchored to center axis (prevents low-frequency half-cycle detaching)
                         var wavePath = Path()
                         let lastBinIdx = bins.count - 1
                         let stepX = cw / CGFloat(max(1, lastBinIdx))
                         let halfAmp = ch * 0.42
 
-                        if hasSignedBins {
-                            for i in 0..<bins.count {
-                                let srcI = layer.reverseEnabled ? (lastBinIdx - i) : i
-                                let x = CGFloat(i) * stepX
-                                let rawMax = maxBins[srcI]
-                                let rawMin = minBins[srcI]
-                                let topVal = CGFloat(isInverted ? -rawMin : rawMax)
-                                let botVal = CGFloat(isInverted ? -rawMax : rawMin)
-
-                                var yTop = cMidY - topVal * halfAmp
-                                var yBot = cMidY - botVal * halfAmp
-                                if yBot < yTop { swap(&yTop, &yBot) }
-                                if (yBot - yTop) < 1.5 {
-                                    let center = (yTop + yBot) * 0.5
-                                    yTop = center - 0.75
-                                    yBot = center + 0.75
-                                }
-
-                                wavePath.move(to: CGPoint(x: x, y: yTop))
-                                wavePath.addLine(to: CGPoint(x: x, y: yBot))
-                            }
-                        } else {
-                            for i in 0..<bins.count {
-                                let srcI = layer.reverseEnabled ? (lastBinIdx - i) : i
-                                let x = CGFloat(i) * stepX
-                                let barH = max(1.5, CGFloat(bins[srcI]) * halfAmp)
-                                wavePath.move(to: CGPoint(x: x, y: cMidY - barH))
-                                wavePath.addLine(to: CGPoint(x: x, y: cMidY + barH))
-                            }
+                        for i in 0..<bins.count {
+                            let srcI = layer.reverseEnabled ? (lastBinIdx - i) : i
+                            let x = CGFloat(i) * stepX
+                            let barH = max(1.5, CGFloat(abs(bins[srcI])) * halfAmp)
+                            wavePath.move(to: CGPoint(x: x, y: cMidY - barH))
+                            wavePath.addLine(to: CGPoint(x: x, y: cMidY + barH))
                         }
 
                         context.stroke(

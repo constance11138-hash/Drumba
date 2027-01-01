@@ -155,6 +155,8 @@ struct PreEQDisplayView: View {
     let isAllMode: Bool
 
     @State private var draggingBand: EQBandTarget? = nil
+    @State private var graphTouchStarted = false
+    @State private var dragGrabOffset: CGSize = .zero
     @State private var lastGraphTapTime: TimeInterval = 0
     @State private var lastGraphTapLocation: CGPoint = .zero
     @State private var graphDoubleTapConsumed = false
@@ -166,6 +168,7 @@ struct PreEQDisplayView: View {
     private let maxFreq: Double = 20_000.0
     private let minGainDb: Double = -24.0
     private let maxGainDb: Double = 12.0
+    private let nodeHitRadius: CGFloat = 34.0
 
     private static let freqTicks: [(Double, String)] = [
         (20, "20Hz"), (50, "50Hz"), (100, "100Hz"), (200, "200Hz"),
@@ -427,7 +430,7 @@ struct PreEQDisplayView: View {
             .padding(.horizontal, 10)
             .padding(.top, 4)
 
-            // Interactive Frequency Response Graph + Live FFT Spectrum
+            // Interactive Frequency Response Graph + Live FFT Spectrum (Direct Node Touch Only)
             GeometryReader { geo in
                 let padL: CGFloat = 34
                 let padR: CGFloat = 10
@@ -521,14 +524,15 @@ struct PreEQDisplayView: View {
                         ]
                         for (pt, band, isCut) in nodes {
                             let isActive = (eq.lastTouched == band)
+                            let isDragging = (draggingBand == band)
                             let nodeTint = eq.enabled ? (isCut ? theme.muteRed : accentColor) : theme.textMuted
 
-                            if isActive {
-                                let haloR: CGFloat = 13.0
+                            if isActive || isDragging {
+                                let haloR: CGFloat = isDragging ? 15.0 : 13.0
                                 context.stroke(
                                     Path(ellipseIn: CGRect(x: pt.x - haloR, y: pt.y - haloR, width: haloR * 2, height: haloR * 2)),
-                                    with: .color(nodeTint.opacity(0.85)),
-                                    lineWidth: 1.5
+                                    with: .color(nodeTint.opacity(isDragging ? 1.0 : 0.85)),
+                                    lineWidth: isDragging ? 2.0 : 1.5
                                 )
                             }
 
@@ -569,62 +573,78 @@ struct PreEQDisplayView: View {
                             let loc = drag.location
                             let now = Date().timeIntervalSinceReferenceDate
 
-                            if draggingBand == nil && !graphDoubleTapConsumed {
+                            if !graphTouchStarted {
+                                graphTouchStarted = true
                                 graphMaxDragDistance = 0
-                                let dL = hypot(loc.x - lowPt.x, loc.y - lowPt.y)
-                                let dM = hypot(loc.x - midPt.x, loc.y - midPt.y)
-                                let dH = hypot(loc.x - highPt.x, loc.y - highPt.y)
+                                graphDoubleTapConsumed = false
+                                draggingBand = nil
+                                dragGrabOffset = .zero
 
-                                let chosen: EQBandTarget
-                                if dL <= dM && dL <= dH {
-                                    chosen = .lowShelf
-                                } else if dM <= dH {
-                                    chosen = .peak
-                                } else {
-                                    chosen = .highShelf
-                                }
+                                let startLoc = drag.startLocation
+                                let candidates: [(band: EQBandTarget, point: CGPoint, dist: CGFloat)] = [
+                                    (.lowShelf, lowPt, hypot(startLoc.x - lowPt.x, startLoc.y - lowPt.y)),
+                                    (.peak, midPt, hypot(startLoc.x - midPt.x, startLoc.y - midPt.y)),
+                                    (.highShelf, highPt, hypot(startLoc.x - highPt.x, startLoc.y - highPt.y))
+                                ]
 
-                                let dt = now - lastGraphTapTime
-                                let tapDist = hypot(drag.startLocation.x - lastGraphTapLocation.x, drag.startLocation.y - lastGraphTapLocation.y)
-                                if dt <= 0.34 && tapDist <= 38 {
-                                    graphDoubleTapConsumed = true
-                                    lastGraphTapTime = 0
-                                    resetBand(chosen)
+                                // Require a direct hit within nodeHitRadius — ignore touches on empty graph space
+                                guard let hit = candidates
+                                    .filter({ $0.dist <= nodeHitRadius })
+                                    .min(by: { $0.dist < $1.dist })
+                                else {
                                     return
                                 }
 
-                                draggingBand = chosen
-                                setLastTouched(chosen)
+                                let dt = now - lastGraphTapTime
+                                let tapDist = hypot(startLoc.x - lastGraphTapLocation.x, startLoc.y - lastGraphTapLocation.y)
+                                if dt <= 0.34 && tapDist <= 38 {
+                                    graphDoubleTapConsumed = true
+                                    lastGraphTapTime = 0
+                                    resetBand(hit.band)
+                                    return
+                                }
+
+                                draggingBand = hit.band
+                                dragGrabOffset = CGSize(
+                                    width: hit.point.x - startLoc.x,
+                                    height: hit.point.y - startLoc.y
+                                )
+                                setLastTouched(hit.band)
+                                return
                             }
 
-                            guard !graphDoubleTapConsumed else { return }
+                            guard let activeBand = draggingBand, !graphDoubleTapConsumed else { return }
+
                             let travel = hypot(drag.translation.width, drag.translation.height)
                             if travel > graphMaxDragDistance { graphMaxDragDistance = travel }
+                            guard graphMaxDragDistance >= 2.5 else { return }
 
-                            let f = Float(freqForX(loc.x - padL, width: plotW))
-                            let g = Float(dbForY(loc.y - padT, height: plotH))
+                            let targetX = loc.x + dragGrabOffset.width
+                            let targetY = loc.y + dragGrabOffset.height
+                            let f = Float(freqForX(targetX - padL, width: plotW))
+                            let g = Float(dbForY(targetY - padT, height: plotH))
 
-                            switch draggingBand {
+                            switch activeBand {
                             case .lowShelf:
                                 updateLow(freq: f, gain: g)
                             case .peak:
                                 updatePeak(freq: f, gain: g)
                             case .highShelf:
                                 updateHigh(freq: f, gain: g)
-                            case .none:
-                                break
                             }
                         }
                         .onEnded { drag in
-                            if !graphDoubleTapConsumed && graphMaxDragDistance < 10 {
+                            if draggingBand != nil && !graphDoubleTapConsumed && graphMaxDragDistance < 10 {
                                 lastGraphTapTime = Date().timeIntervalSinceReferenceDate
                                 lastGraphTapLocation = drag.location
                             } else {
                                 lastGraphTapTime = 0
                             }
                             draggingBand = nil
+                            graphTouchStarted = false
                             graphDoubleTapConsumed = false
                             graphMaxDragDistance = 0
+                            dragGrabOffset = .zero
                         }
                 )
             }
