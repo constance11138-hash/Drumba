@@ -772,6 +772,15 @@ final class AudioEngine: ObservableObject {
         scheduleAutosave()
     }
 
+    func renameChannel(_ newName: String, channelIndex: Int) {
+        guard channelIndex >= 0, channelIndex < channels.count else { return }
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, channels[channelIndex].name != trimmed else { return }
+        channels[channelIndex].name = trimmed
+        saveSessionImmediateAsync()
+        notifyStatus("Renamed CH \(channelIndex + 1) → \(trimmed)")
+    }
+
     func setChannelVolume(_ value: Float, channelIndex: Int) {
         guard channelIndex >= 0, channelIndex < channels.count else { return }
         channels[channelIndex].volume = min(max(value, 0.0), 1.0)

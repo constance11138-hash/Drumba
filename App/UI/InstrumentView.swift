@@ -188,12 +188,7 @@ struct InstrumentView: View {
     }
 
     private func commitChannelRename() {
-        guard chIdx >= 0, chIdx < audio.channels.count else { return }
-        let trimmed = channelRenameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        audio.channels[chIdx].name = trimmed
-        audio.saveSessionNow()
-        audio.notifyStatus("Renamed CH \(chIdx + 1) → \(trimmed)")
+        audio.renameChannel(channelRenameDraft, channelIndex: chIdx)
     }
 
     private func presentImportAfterPopoverDismiss(forLayer targetLayer: Int) {
