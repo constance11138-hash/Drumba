@@ -360,7 +360,7 @@ struct PreEQDisplayView: View {
         let highBiquad = EQBiquadPreview.highBand(sr: sr, freq: Double(eq.highFreq), gainDb: Double(eq.highGain), qVal: Double(eq.highQ), hardCut: eq.highHardCut)
 
         VStack(spacing: 6) {
-            // Signal-Flow Header Row (Taller ACTIVE / FLAT Pills for Smaller iPads)
+            // Signal-Flow Header Row
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1.5) {
                     HStack(spacing: 6) {
@@ -425,7 +425,7 @@ struct PreEQDisplayView: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 10)
-            .padding(.top, 6)
+            .padding(.top, 4)
 
             // Interactive Frequency Response Graph + Live FFT Spectrum
             GeometryReader { geo in
@@ -634,42 +634,74 @@ struct PreEQDisplayView: View {
             )
             .padding(.horizontal, 8)
 
-            // Bottom Strip: Clean Band Chips | Full-Size LOW CUT / HIGH CUT Button | Right-Aligned Thicker/Longer Q Slider
-            HStack(spacing: 8) {
-                bandChip(
-                    title: eq.lowHardCut ? "LOW CUT" : "LOW",
-                    detail: "\(formatFreq(eq.lowFreq)) \(formatGain(eq.lowGain, hardCut: eq.lowHardCut))",
-                    isSelected: eq.lastTouched == .lowShelf,
-                    isCut: eq.lowHardCut,
-                    onTap: { handleBandChipTap(.lowShelf) }
-                )
+            // Bottom Strip: Flush-Left Band Chips + CUT | 500Hz–1kHz Aligned Sleek Q Badge | Matched Q Slider
+            GeometryReader { geo in
+                let w = max(1, geo.size.width)
+                let plotW = max(1, w - 60)
+                let x500 = 42 + 0.4660 * plotW
+                let x1000 = 42 + 0.5663 * plotW
 
-                bandChip(
-                    title: "MID",
-                    detail: "\(formatFreq(eq.peakFreq)) \(formatGain(eq.peakGain))",
-                    isSelected: eq.lastTouched == .peak,
-                    isCut: false,
-                    onTap: { handleBandChipTap(.peak) }
-                )
+                let badgeW: CGFloat = 104
+                let rightReserve: CGFloat = 86
+                let minLeftNeeded: CGFloat = min(max(w * 0.40, 360), 430)
+                let idealBadgeStart = (x500 + x1000 - badgeW) * 0.5
+                let maxBadgeStart = max(minLeftNeeded + 12, w - rightReserve - 128 - badgeW)
+                let badgeStartX = min(max(idealBadgeStart, minLeftNeeded + 12), maxBadgeStart)
+                let sliderStartX = badgeStartX + badgeW + 12
+                let sliderW = min(220, max(116, w - sliderStartX - rightReserve))
 
-                bandChip(
-                    title: eq.highHardCut ? "HI CUT" : "HIGH",
-                    detail: "\(formatFreq(eq.highFreq)) \(formatGain(eq.highGain, hardCut: eq.highHardCut))",
-                    isSelected: eq.lastTouched == .highShelf,
-                    isCut: eq.highHardCut,
-                    onTap: { handleBandChipTap(.highShelf) }
-                )
+                HStack(spacing: 0) {
+                    // Left Cluster: LOW / MID / HIGH / CUT (unchanged 32pt height, flush with ALL below)
+                    HStack(spacing: 6) {
+                        bandChip(
+                            title: eq.lowHardCut ? "LOW CUT" : "LOW",
+                            detail: "\(formatFreq(eq.lowFreq)) \(formatGain(eq.lowGain, hardCut: eq.lowHardCut))",
+                            isSelected: eq.lastTouched == .lowShelf,
+                            isCut: eq.lowHardCut,
+                            onTap: { handleBandChipTap(.lowShelf) }
+                        )
 
-                // Dedicated Full-Size LOW CUT / HIGH CUT Toggle Button
-                dedicatedCutButton(eq: eq)
+                        bandChip(
+                            title: "MID",
+                            detail: "\(formatFreq(eq.peakFreq)) \(formatGain(eq.peakGain))",
+                            isSelected: eq.lastTouched == .peak,
+                            isCut: false,
+                            onTap: { handleBandChipTap(.peak) }
+                        )
 
-                Spacer(minLength: 4)
+                        bandChip(
+                            title: eq.highHardCut ? "HI CUT" : "HIGH",
+                            detail: "\(formatFreq(eq.highFreq)) \(formatGain(eq.highGain, hardCut: eq.highHardCut))",
+                            isSelected: eq.lastTouched == .highShelf,
+                            isCut: eq.highHardCut,
+                            onTap: { handleBandChipTap(.highShelf) }
+                        )
 
-                // Right-Aligned Thicker & Longer Last-Touched Q Control
-                lastTouchedQStrip(eq: eq)
+                        dedicatedCutButton(eq: eq)
+                    }
+                    .frame(width: badgeStartX, alignment: .leading)
+
+                    // Column-Aligned Sleek Q Badge (104pt width = exact match to PRE-EQ button below)
+                    qBandBadge(eq: eq)
+                        .frame(width: badgeW, height: 32)
+
+                    Color.clear.frame(width: 12, height: 1)
+
+                    // Column-Aligned Q Slider (exact match to PAN slider track below)
+                    qSliderControl(eq: eq)
+                        .frame(width: sliderW, height: 32)
+
+                    Color.clear.frame(width: 8, height: 1)
+
+                    qReadoutButton(eq: eq)
+                        .frame(width: 44, height: 32, alignment: .trailing)
+
+                    Spacer(minLength: 0)
+                }
+                .frame(width: w, height: 32, alignment: .leading)
             }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 6)
+            .frame(height: 32)
+            .padding(.bottom, 2)
         }
     }
 
@@ -691,6 +723,8 @@ struct PreEQDisplayView: View {
                     .font(.system(size: 9.0, weight: .semibold, design: .monospaced))
                     .foregroundColor(isSelected ? theme.textPrimary : theme.textMuted)
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.82)
             .padding(.horizontal, 9)
             .frame(minHeight: 32)
             .background(
@@ -724,13 +758,15 @@ struct PreEQDisplayView: View {
         } label: {
             Text(label)
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .foregroundColor(
                     !isAvailable
                         ? theme.textMuted.opacity(0.6)
                         : (isCutActive ? .white : theme.textPrimary.opacity(0.88))
                 )
-                .padding(.horizontal, 10)
-                .frame(minWidth: 80, minHeight: 32)
+                .padding(.horizontal, 9)
+                .frame(minWidth: 76, minHeight: 32)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(
@@ -754,95 +790,106 @@ struct PreEQDisplayView: View {
         .opacity(isAvailable ? 1.0 : 0.45)
     }
 
-    private func lastTouchedQStrip(eq: EQSnapshot) -> some View {
-        let isCutDisabled: Bool
-        let bandLabel: String
-        let qValue: Double
-        let qRange: ClosedRange<Double>
-        let defaultQ: Float
-
+    private func qParams(for eq: EQSnapshot) -> (isCutDisabled: Bool, label: String, value: Double, range: ClosedRange<Double>, defaultQ: Float) {
         switch eq.lastTouched {
         case .lowShelf:
-            isCutDisabled = eq.lowHardCut
-            bandLabel = eq.lowHardCut ? "LOW CUT" : "LOW Q"
-            qValue = Double(eq.lowQ)
-            qRange = Double(DrumbaConstants.minShelfQ)...Double(DrumbaConstants.maxShelfQ)
-            defaultQ = DrumbaConstants.defaultShelfQ
-        case .peak:
-            isCutDisabled = false
-            bandLabel = "MID Q"
-            qValue = Double(eq.peakQ)
-            qRange = 0.30...4.00
-            defaultQ = 1.20
-        case .highShelf:
-            isCutDisabled = eq.highHardCut
-            bandLabel = eq.highHardCut ? "HI CUT" : "HIGH Q"
-            qValue = Double(eq.highQ)
-            qRange = Double(DrumbaConstants.minShelfQ)...Double(DrumbaConstants.maxShelfQ)
-            defaultQ = DrumbaConstants.defaultShelfQ
-        }
-
-        return HStack(spacing: 8) {
-            Text(bandLabel)
-                .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                .foregroundColor(isCutDisabled ? theme.textMuted : .black)
-                .padding(.horizontal, 8)
-                .frame(minHeight: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(isCutDisabled ? Color.white.opacity(0.08) : accentColor)
-                )
-
-            DrumbaAccentSlider(
-                value: isCutDisabled ? 0.71 : qValue,
-                range: qRange,
-                accentColor: accentColor,
-                isDisabled: isCutDisabled,
-                trackHeight: 7.0,
-                thumbSize: 20.0,
-                controlHeight: 32.0,
-                onChange: { newVal in
-                    let qf = Float(newVal)
-                    switch eq.lastTouched {
-                    case .lowShelf:
-                        updateLow(freq: eq.lowFreq, gain: eq.lowGain, q: qf)
-                    case .peak:
-                        updatePeak(q: qf)
-                    case .highShelf:
-                        updateHigh(freq: eq.highFreq, gain: eq.highGain, q: qf)
-                    }
-                },
-                onDoubleTapReset: {
-                    switch eq.lastTouched {
-                    case .lowShelf:
-                        updateLow(freq: eq.lowFreq, gain: eq.lowGain, q: defaultQ)
-                    case .peak:
-                        updatePeak(q: defaultQ)
-                    case .highShelf:
-                        updateHigh(freq: eq.highFreq, gain: eq.highGain, q: defaultQ)
-                    }
-                }
+            return (
+                eq.lowHardCut,
+                eq.lowHardCut ? "LOW CUT" : "LOW Q",
+                Double(eq.lowQ),
+                Double(DrumbaConstants.minShelfQ)...Double(DrumbaConstants.maxShelfQ),
+                DrumbaConstants.defaultShelfQ
             )
-            .frame(minWidth: 130, maxWidth: 210)
+        case .peak:
+            return (
+                false,
+                "MID Q",
+                Double(eq.peakQ),
+                0.30...4.00,
+                1.20
+            )
+        case .highShelf:
+            return (
+                eq.highHardCut,
+                eq.highHardCut ? "HI CUT" : "HIGH Q",
+                Double(eq.highQ),
+                Double(DrumbaConstants.minShelfQ)...Double(DrumbaConstants.maxShelfQ),
+                DrumbaConstants.defaultShelfQ
+            )
+        }
+    }
 
-            Button {
-                guard !isCutDisabled else { return }
+    private func qBandBadge(eq: EQSnapshot) -> some View {
+        let p = qParams(for: eq)
+        return Text(p.label)
+            .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+            .tracking(0.6)
+            .foregroundColor(p.isCutDisabled ? theme.textMuted : accentColor)
+            .frame(maxWidth: .infinity)
+            .frame(height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(p.isCutDisabled ? Color.white.opacity(0.05) : accentColor.opacity(0.14))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .stroke(p.isCutDisabled ? theme.panelBorder : accentColor.opacity(0.62), lineWidth: 1.0)
+            )
+    }
+
+    private func qSliderControl(eq: EQSnapshot) -> some View {
+        let p = qParams(for: eq)
+        return DrumbaAccentSlider(
+            value: p.isCutDisabled ? 0.71 : p.value,
+            range: p.range,
+            accentColor: accentColor,
+            isDisabled: p.isCutDisabled,
+            trackHeight: 5.0,
+            thumbSize: 16.0,
+            controlHeight: 28.0,
+            onChange: { newVal in
+                let qf = Float(newVal)
                 switch eq.lastTouched {
                 case .lowShelf:
-                    updateLow(freq: eq.lowFreq, gain: eq.lowGain, q: defaultQ)
+                    updateLow(freq: eq.lowFreq, gain: eq.lowGain, q: qf)
                 case .peak:
-                    updatePeak(q: defaultQ)
+                    updatePeak(q: qf)
                 case .highShelf:
-                    updateHigh(freq: eq.highFreq, gain: eq.highGain, q: defaultQ)
+                    updateHigh(freq: eq.highFreq, gain: eq.highGain, q: qf)
                 }
-            } label: {
-                Text(isCutDisabled ? "FIXED" : String(format: "%.2f", qValue))
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(isCutDisabled ? theme.textMuted : accentColor)
-                    .frame(width: 40, alignment: .trailing)
+            },
+            onDoubleTapReset: {
+                switch eq.lastTouched {
+                case .lowShelf:
+                    updateLow(freq: eq.lowFreq, gain: eq.lowGain, q: p.defaultQ)
+                case .peak:
+                    updatePeak(q: p.defaultQ)
+                case .highShelf:
+                    updateHigh(freq: eq.highFreq, gain: eq.highGain, q: p.defaultQ)
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(isCutDisabled)
+        )
+    }
+
+    private func qReadoutButton(eq: EQSnapshot) -> some View {
+        let p = qParams(for: eq)
+        return Button {
+            guard !p.isCutDisabled else { return }
+            switch eq.lastTouched {
+            case .lowShelf:
+                updateLow(freq: eq.lowFreq, gain: eq.lowGain, q: p.defaultQ)
+            case .peak:
+                updatePeak(q: p.defaultQ)
+            case .highShelf:
+                updateHigh(freq: eq.highFreq, gain: eq.highGain, q: p.defaultQ)
+            }
+        } label: {
+            Text(p.isCutDisabled ? "FIXED" : String(format: "%.2f", p.value))
+                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .foregroundColor(p.isCutDisabled ? theme.textMuted : accentColor)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
+        .buttonStyle(.plain)
+        .disabled(p.isCutDisabled)
     }
 }

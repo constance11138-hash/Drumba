@@ -217,7 +217,7 @@ struct HoldModifierButton: View {
     }
 }
 
-// MARK: - Scope Badges ([L1]–[L4] Hard-Edged Brackets & Cyan Globe ALL)
+// MARK: - Scope Badges ([L1]–[L4] Hard-Edged Brackets & Cyan Globe ALL — Fixed Width to Prevent UI Shift)
 
 enum DrumbaScopeBadgeStyle {
     case header
@@ -242,8 +242,7 @@ struct ScopeBadgePill: View {
                         .font(.system(size: 11, weight: .heavy, design: .monospaced))
                         .foregroundColor(.black)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
+                .frame(width: 62, height: 24)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(theme.allAccent)
@@ -252,6 +251,7 @@ struct ScopeBadgePill: View {
 
             case .inPill:
                 WireframeGlobeIcon(size: 12, color: theme.allAccent, isSpinning: isSpinningGlobe)
+                    .frame(width: 32, height: 18)
             }
         } else {
             let label = "[L\(layerIndex + 1)]"
@@ -260,8 +260,7 @@ struct ScopeBadgePill: View {
                 Text(label)
                     .font(.system(size: 11, weight: .heavy, design: .monospaced))
                     .foregroundColor(.black)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .frame(width: 62, height: 24)
                     .background(
                         RoundedRectangle(cornerRadius: 5, style: .continuous)
                             .fill(theme.layerAccent)
@@ -271,14 +270,95 @@ struct ScopeBadgePill: View {
                 Text(label)
                     .font(.system(size: 10, weight: .heavy, design: .monospaced))
                     .foregroundColor(.black)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
+                    .frame(width: 32, height: 18)
                     .background(
                         RoundedRectangle(cornerRadius: 3.5, style: .continuous)
                             .fill(theme.layerAccent)
                     )
             }
         }
+    }
+}
+
+// MARK: - Fixed-Width Auto-Scanning Channel Name Marquee (2s Hold -> Scan Across -> Pause -> Scan Back)
+
+struct MarqueeScrollingText: View {
+    let text: String
+    var font: Font = .system(size: 12, weight: .bold)
+    var color: Color = .white
+    var initialHoldSec: Double = 2.0
+    var endHoldSec: Double = 1.0
+    var pixelsPerSecond: Double = 34.0
+
+    @State private var containerWidth: CGFloat = 0
+    @State private var textWidth: CGFloat = 0
+    @State private var offsetX: CGFloat = 0
+
+    private var overflow: CGFloat {
+        max(0, textWidth - containerWidth)
+    }
+
+    private var animationKey: String {
+        "\(text)|\(Int(containerWidth.rounded()))|\(Int(textWidth.rounded()))"
+    }
+
+    var body: some View {
+        Color.clear
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { containerWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { _, newWidth in
+                            containerWidth = newWidth
+                        }
+                }
+            )
+            .overlay(alignment: .leading) {
+                Text(text)
+                    .font(font)
+                    .foregroundColor(color)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear { textWidth = geo.size.width }
+                                .onChange(of: geo.size.width) { _, newWidth in
+                                    textWidth = newWidth
+                                }
+                        }
+                    )
+                    .offset(x: offsetX)
+            }
+            .clipped()
+            .task(id: animationKey) {
+                var snap = Transaction()
+                snap.disablesAnimations = true
+                withTransaction(snap) {
+                    offsetX = 0
+                }
+
+                let dist = overflow
+                guard dist > 1.5 else { return }
+
+                let scanDuration = min(max(Double(dist) / max(10.0, pixelsPerSecond), 0.75), 3.5)
+
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(initialHoldSec))
+                    if Task.isCancelled { break }
+
+                    withAnimation(.easeInOut(duration: scanDuration)) {
+                        offsetX = -dist
+                    }
+                    try? await Task.sleep(for: .seconds(scanDuration + endHoldSec))
+                    if Task.isCancelled { break }
+
+                    withAnimation(.easeInOut(duration: scanDuration)) {
+                        offsetX = 0
+                    }
+                    try? await Task.sleep(for: .seconds(scanDuration))
+                }
+            }
     }
 }
 

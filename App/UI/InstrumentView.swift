@@ -593,7 +593,7 @@ struct InstrumentView: View {
         }
     }
 
-    // MARK: - Waveform Header Strip (Spaced CLEAR + Polarity Ø Flip Beside Options)
+    // MARK: - Waveform Header Strip (Zero-Shift Locked Positions + Auto-Scanning Channel Name)
 
     private var layerHeaderStrip: some View {
         let ch = audio.channels[chIdx]
@@ -611,24 +611,20 @@ struct InstrumentView: View {
             : layer.hasAudio
 
         let isPolarityInverted: Bool = isAllMode ? ch.allInvertPolarity : layer.invertPolarity
+        let showVelocityChip = isAllMode && slotData.layerPlayMode == .velocity
 
-        return HStack(spacing: 8) {
-            HStack(spacing: 7) {
-                Text("CH \(chIdx + 1): \(ch.name)")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-
-                if activeSlot != .main {
-                    Text(activeSlot.label)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 6)
-                        .frame(height: 26)
-                        .background(cyan)
-                        .cornerRadius(5)
-                }
+        return HStack(spacing: 4) {
+            // 1. Fixed-Width Left Cluster: Auto-Scanning Channel Name + Locked Scope Pill + Reserved Slot Badge
+            HStack(spacing: 6) {
+                MarqueeScrollingText(
+                    text: "CH \(chIdx + 1): \(ch.name)",
+                    font: .system(size: 12, weight: .bold),
+                    color: .white,
+                    initialHoldSec: 2.0,
+                    endHoldSec: 1.0,
+                    pixelsPerSecond: 34.0
+                )
+                .frame(width: 120, height: 24)
 
                 ScopeBadgePill(
                     isAllMode: isAllMode,
@@ -636,15 +632,29 @@ struct InstrumentView: View {
                     style: .header,
                     isSpinningGlobe: isAllMode
                 )
+
+                ZStack {
+                    if activeSlot != .main {
+                        Text(activeSlot.label)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(.black)
+                            .frame(width: 24, height: 24)
+                            .background(cyan)
+                            .cornerRadius(5)
+                    }
+                }
+                .frame(width: 24, height: 24)
             }
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
+            // 2. Fixed-Width Gain Cluster (Title, Slider & Readout Never Shift Between ALL and L1–L4)
             HStack(spacing: 7) {
                 Text(gainTitle)
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundColor(isAllMode ? cyan.opacity(0.9) : Color.gray)
                     .lineLimit(1)
+                    .frame(width: 56, alignment: .trailing)
 
                 DrumbaAccentSlider(
                     value: Double(currentGainDb),
@@ -665,7 +675,7 @@ struct InstrumentView: View {
                         }
                     }
                 )
-                .frame(minWidth: 88, maxWidth: 138)
+                .frame(width: 114)
 
                 Button(action: {
                     if isAllMode {
@@ -677,15 +687,15 @@ struct InstrumentView: View {
                     Text(gainLabel)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundColor(abs(currentGainDb) >= 0.05 ? scopeAccent : .white.opacity(0.85))
-                        .frame(width: 52, alignment: .trailing)
+                        .frame(width: 54, alignment: .trailing)
                 }
                 .buttonStyle(.plain)
             }
             .opacity((isAllMode || layer.isEnabled) ? 1.0 : 0.45)
 
-            Spacer(minLength: 10)
+            Spacer(minLength: 4)
 
-            // Isolated Clear/Delete button between 0.0 dB and Polarity/Options to prevent accidental taps
+            // 3. Locked CLEAR Button
             Button {
                 if isAllMode {
                     showClearAllConfirm = true
@@ -700,8 +710,7 @@ struct InstrumentView: View {
                         .font(.system(size: 10, weight: .heavy, design: .monospaced))
                 }
                 .foregroundColor(canClearScope ? Color(red: 0.96, green: 0.44, blue: 0.42) : Color.gray.opacity(0.45))
-                .padding(.horizontal, 9)
-                .frame(height: 28)
+                .frame(width: 68, height: 28)
                 .background(canClearScope ? Color(red: 0.24, green: 0.11, blue: 0.12) : Color(red: 0.14, green: 0.15, blue: 0.17))
                 .cornerRadius(6)
                 .overlay(
@@ -712,210 +721,214 @@ struct InstrumentView: View {
             .buttonStyle(.plain)
             .disabled(!canClearScope)
 
-            Spacer(minLength: 10)
+            Spacer(minLength: 4)
 
-            if isAllMode && slotData.layerPlayMode == .velocity {
-                Menu {
-                    Section("Test Hit Velocity") {
-                        ForEach([32, 64, 96, 127], id: \.self) { vel in
-                            Button {
-                                audio.setTestVelocity(vel, channelIndex: chIdx, slot: activeSlot, triggerPreview: true)
-                            } label: {
-                                if slotData.testVelocity == vel {
-                                    Label("Vel \(vel)", systemImage: "checkmark")
-                                } else {
-                                    Text("Vel \(vel)")
+            // 4. Fixed-Width Right Cluster (Reserved VEL Slot + Locked Polarity Ø + Locked Options)
+            HStack(spacing: 6) {
+                ZStack {
+                    if showVelocityChip {
+                        Menu {
+                            Section("Test Hit Velocity") {
+                                ForEach([32, 64, 96, 127], id: \.self) { vel in
+                                    Button {
+                                        audio.setTestVelocity(vel, channelIndex: chIdx, slot: activeSlot, triggerPreview: true)
+                                    } label: {
+                                        if slotData.testVelocity == vel {
+                                            Label("Vel \(vel)", systemImage: "checkmark")
+                                        } else {
+                                            Text("Vel \(vel)")
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    Divider()
-                    Button("Edit Velocity Zones...") {
-                        showVelocityZonesSheet = true
-                    }
-                } label: {
-                    Text("VEL \(slotData.testVelocity)")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(cyan)
-                        .padding(.horizontal, 8)
-                        .frame(height: 28)
-                        .background(Color(red: 0.12, green: 0.18, blue: 0.22))
-                        .cornerRadius(6)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(cyan.opacity(0.55), lineWidth: 1))
-                }
-            }
-
-            // Polarity Invert (Ø) toggle directly beside Options
-            Button {
-                if isAllMode {
-                    audio.toggleChannelAllPolarity(channelIndex: chIdx)
-                } else {
-                    audio.toggleLayerPolarity(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                }
-            } label: {
-                Text("Ø")
-                    .font(.system(size: 13.5, weight: .heavy, design: .rounded))
-                    .foregroundColor(isPolarityInverted ? .black : .white.opacity(0.86))
-                    .frame(width: 30, height: 28)
-                    .background(isPolarityInverted ? scopeAccent : Color(red: 0.18, green: 0.19, blue: 0.22))
-                    .cornerRadius(6)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(isPolarityInverted ? scopeAccent : Color.white.opacity(0.15), lineWidth: isPolarityInverted ? 1.3 : 1)
-                    )
-            }
-            .buttonStyle(.plain)
-            .opacity((isAllMode || layer.isEnabled) ? 1.0 : 0.45)
-
-            Menu {
-                Section("Layer Play Mode") {
-                    ForEach(LayerPlayMode.allCases) { mode in
-                        Button {
-                            audio.setLayerPlayMode(mode, for: chIdx, slot: activeSlot)
-                        } label: {
-                            if slotData.layerPlayMode == mode && isAllMode {
-                                Label(mode.rawValue, systemImage: "checkmark")
-                            } else {
-                                Text(mode.rawValue)
+                            Divider()
+                            Button("Edit Velocity Zones...") {
+                                showVelocityZonesSheet = true
                             }
+                        } label: {
+                            Text("VEL \(slotData.testVelocity)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(cyan)
+                                .frame(width: 60, height: 28)
+                                .background(Color(red: 0.12, green: 0.18, blue: 0.22))
+                                .cornerRadius(6)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(cyan.opacity(0.55), lineWidth: 1))
                         }
                     }
                 }
+                .frame(width: 60, height: 28)
 
-                if slotData.layerPlayMode == .cycle || slotData.layerPlayMode == .randomNoRepeat {
-                    Button("Reset Round-Robin to L1") {
-                        audio.resetRoundRobin(for: chIdx, slot: activeSlot)
-                    }
-                }
-
-                Menu("Velocity Split Settings") {
-                    Button {
-                        audio.toggleAutoSplitVelocity(channelIndex: chIdx, slot: activeSlot)
-                    } label: {
-                        if slotData.autoSplitVelocity {
-                            Label("Auto-Split Loaded Layers", systemImage: "checkmark")
-                        } else {
-                            Text("Auto-Split Loaded Layers")
-                        }
-                    }
-
-                    Button {
-                        audio.toggleVelocityToVolume(channelIndex: chIdx, slot: activeSlot)
-                    } label: {
-                        if slotData.velocityToVolume {
-                            Label("Velocity → Volume", systemImage: "checkmark")
-                        } else {
-                            Text("Velocity → Volume")
-                        }
-                    }
-
-                    Divider()
-                    Button("Edit Velocity Zones...") {
-                        showVelocityZonesSheet = true
-                    }
-                }
-
-                Divider()
-
+                // Polarity Invert (Ø) toggle directly beside Options
                 Button {
-                    importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                    showFileImporter = true
+                    if isAllMode {
+                        audio.toggleChannelAllPolarity(channelIndex: chIdx)
+                    } else {
+                        audio.toggleLayerPolarity(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    }
                 } label: {
-                    Label("Load WAV into Layer \(editLayerIdx + 1)...", systemImage: "folder")
+                    Text("Ø")
+                        .font(.system(size: 13.5, weight: .heavy, design: .rounded))
+                        .foregroundColor(isPolarityInverted ? .black : .white.opacity(0.86))
+                        .frame(width: 30, height: 28)
+                        .background(isPolarityInverted ? scopeAccent : Color(red: 0.18, green: 0.19, blue: 0.22))
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(isPolarityInverted ? scopeAccent : Color.white.opacity(0.15), lineWidth: isPolarityInverted ? 1.3 : 1)
+                        )
                 }
+                .buttonStyle(.plain)
+                .opacity((isAllMode || layer.isEnabled) ? 1.0 : 0.45)
 
-                Menu("Load WAV into Layer") {
-                    ForEach(0..<AudioEngine.layerCount, id: \.self) { target in
-                        Button("Layer \(target + 1): \(slotData.layers[target].sampleName)") {
-                            importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: target)
-                            showFileImporter = true
+                Menu {
+                    Section("Layer Play Mode") {
+                        ForEach(LayerPlayMode.allCases) { mode in
+                            Button {
+                                audio.setLayerPlayMode(mode, for: chIdx, slot: activeSlot)
+                            } label: {
+                                if slotData.layerPlayMode == mode && isAllMode {
+                                    Label(mode.rawValue, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.rawValue)
+                                }
+                            }
                         }
                     }
-                }
 
-                Button(role: .destructive) {
-                    audio.clearLayer(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                } label: {
-                    Label("Clear Layer \(editLayerIdx + 1)", systemImage: "trash")
-                }
+                    if slotData.layerPlayMode == .cycle || slotData.layerPlayMode == .randomNoRepeat {
+                        Button("Reset Round-Robin to L1") {
+                            audio.resetRoundRobin(for: chIdx, slot: activeSlot)
+                        }
+                    }
 
-                Divider()
+                    Menu("Velocity Split Settings") {
+                        Button {
+                            audio.toggleAutoSplitVelocity(channelIndex: chIdx, slot: activeSlot)
+                        } label: {
+                            if slotData.autoSplitVelocity {
+                                Label("Auto-Split Loaded Layers", systemImage: "checkmark")
+                            } else {
+                                Text("Auto-Split Loaded Layers")
+                            }
+                        }
 
-                Menu("Channel Playback & Routing") {
+                        Button {
+                            audio.toggleVelocityToVolume(channelIndex: chIdx, slot: activeSlot)
+                        } label: {
+                            if slotData.velocityToVolume {
+                                Label("Velocity → Volume", systemImage: "checkmark")
+                            } else {
+                                Text("Velocity → Volume")
+                            }
+                        }
+
+                        Divider()
+                        Button("Edit Velocity Zones...") {
+                            showVelocityZonesSheet = true
+                        }
+                    }
+
+                    Divider()
+
                     Button {
-                        audio.toggleMonoRetrigger(channelIndex: chIdx, slot: activeSlot)
+                        importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                        showFileImporter = true
                     } label: {
-                        if slotData.monoRetrigger {
-                            Label("Mono Retrigger", systemImage: "checkmark")
-                        } else {
-                            Text("Mono Retrigger")
-                        }
+                        Label("Load WAV into Layer \(editLayerIdx + 1)...", systemImage: "folder")
                     }
 
-                    Menu("Choke Group") {
-                        Button {
-                            audio.setChannelChokeGroup(nil, channelIndex: chIdx)
-                        } label: {
-                            if ch.chokeGroup == nil {
-                                Label("Off", systemImage: "checkmark")
-                            } else {
-                                Text("Off")
-                            }
-                        }
-                        ForEach(1...4, id: \.self) { grp in
-                            Button {
-                                audio.setChannelChokeGroup(grp, channelIndex: chIdx)
-                            } label: {
-                                if ch.chokeGroup == grp {
-                                    Label("Group \(grp)", systemImage: "checkmark")
-                                } else {
-                                    Text("Group \(grp)")
-                                }
+                    Menu("Load WAV into Layer") {
+                        ForEach(0..<AudioEngine.layerCount, id: \.self) { target in
+                            Button("Layer \(target + 1): \(slotData.layers[target].sampleName)") {
+                                importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: target)
+                                showFileImporter = true
                             }
                         }
                     }
 
-                    Menu("Output Bus (AUv3 Ready)") {
+                    Button(role: .destructive) {
+                        audio.clearLayer(channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                    } label: {
+                        Label("Clear Layer \(editLayerIdx + 1)", systemImage: "trash")
+                    }
+
+                    Divider()
+
+                    Menu("Channel Playback & Routing") {
                         Button {
-                            audio.setChannelOutputBus(0, channelIndex: chIdx)
+                            audio.toggleMonoRetrigger(channelIndex: chIdx, slot: activeSlot)
                         } label: {
-                            if ch.outputBus == 0 {
-                                Label("Main (0)", systemImage: "checkmark")
+                            if slotData.monoRetrigger {
+                                Label("Mono Retrigger", systemImage: "checkmark")
                             } else {
-                                Text("Main (0)")
+                                Text("Mono Retrigger")
                             }
                         }
-                        ForEach(1..<AudioEngine.channelCount, id: \.self) { bus in
+
+                        Menu("Choke Group") {
                             Button {
-                                audio.setChannelOutputBus(bus, channelIndex: chIdx)
+                                audio.setChannelChokeGroup(nil, channelIndex: chIdx)
                             } label: {
-                                if ch.outputBus == bus {
-                                    Label("Bus \(bus)", systemImage: "checkmark")
+                                if ch.chokeGroup == nil {
+                                    Label("Off", systemImage: "checkmark")
                                 } else {
-                                    Text("Bus \(bus)")
+                                    Text("Off")
+                                }
+                            }
+                            ForEach(1...4, id: \.self) { grp in
+                                Button {
+                                    audio.setChannelChokeGroup(grp, channelIndex: chIdx)
+                                } label: {
+                                    if ch.chokeGroup == grp {
+                                        Label("Group \(grp)", systemImage: "checkmark")
+                                    } else {
+                                        Text("Group \(grp)")
+                                    }
+                                }
+                            }
+                        }
+
+                        Menu("Output Bus (AUv3 Ready)") {
+                            Button {
+                                audio.setChannelOutputBus(0, channelIndex: chIdx)
+                            } label: {
+                                if ch.outputBus == 0 {
+                                    Label("Main (0)", systemImage: "checkmark")
+                                } else {
+                                    Text("Main (0)")
+                                }
+                            }
+                            ForEach(1..<AudioEngine.channelCount, id: \.self) { bus in
+                                Button {
+                                    audio.setChannelOutputBus(bus, channelIndex: chIdx)
+                                } label: {
+                                    if ch.outputBus == bus {
+                                        Label("Bus \(bus)", systemImage: "checkmark")
+                                    } else {
+                                        Text("Bus \(bus)")
+                                    }
                                 }
                             }
                         }
                     }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Options")
+                            .font(.system(size: 11, weight: .semibold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8))
+                    }
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 80, height: 28)
+                    .background(Color(red: 0.18, green: 0.19, blue: 0.22))
+                    .cornerRadius(6)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.15), lineWidth: 1))
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Text("Options")
-                        .font(.system(size: 11, weight: .semibold))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8))
-                }
-                .foregroundColor(.white.opacity(0.9))
-                .padding(.horizontal, 10)
-                .frame(height: 28)
-                .background(Color(red: 0.18, green: 0.19, blue: 0.22))
-                .cornerRadius(6)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.15), lineWidth: 1))
             }
         }
     }
 
-    // MARK: - Bottom Bar: Equal-Width ALL / 1–4 / M / S + In-Pill Scope PRE-EQ + Per-Layer/ALL Pan + Quality
+    // MARK: - Bottom Bar: Raised/Elongated ALL / 1–4 / M / S + 500Hz–1kHz Aligned PRE-EQ & Matched PAN + Quality
 
     private var modeAndLayersStrip: some View {
         let ch = audio.channels[chIdx]
@@ -944,119 +957,153 @@ struct InstrumentView: View {
 
         let bannerTextColor: Color = isLayerMuteHeld ? .white : .black
 
-        return HStack(alignment: .center, spacing: 10) {
-            VStack(spacing: 4) {
-                HStack(spacing: 4) {
-                    layerButton(label: "ALL", index: -1)
-                    ForEach(0..<4, id: \.self) { idx in
-                        layerButton(label: "\(idx + 1)", index: idx)
-                    }
+        return GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let plotW = max(1, w - 60)
+            let x500 = 42 + 0.4660 * plotW
+            let x1000 = 42 + 0.5663 * plotW
 
-                    HoldModifierButton(
-                        title: "M",
-                        isHeld: $isLayerMuteHeld,
-                        hasActiveTargets: audio.hasAnyMutedLayer(channelIndex: chIdx, slot: activeSlot),
-                        activeColor: theme.muteRed,
-                        compact: true
+            let badgeW: CGFloat = 104
+            let rightReserve: CGFloat = 86
+            let minLeftNeeded: CGFloat = min(max(w * 0.40, 360), 430)
+            let idealBadgeStart = (x500 + x1000 - badgeW) * 0.5
+            let maxBadgeStart = max(minLeftNeeded + 12, w - rightReserve - 128 - badgeW)
+            let badgeStartX = min(max(idealBadgeStart, minLeftNeeded + 12), maxBadgeStart)
+            let sliderStartX = badgeStartX + badgeW + 12
+            let sliderW = min(220, max(116, w - sliderStartX - rightReserve))
+            let layersClusterW = min(456, max(320, badgeStartX - 24))
+
+            HStack(alignment: .center, spacing: 0) {
+                // Left Cluster: Slightly elongated & taller ALL / 1–4 / M / S + Divider
+                HStack(alignment: .center, spacing: 0) {
+                    VStack(spacing: 4) {
+                        HStack(spacing: 4) {
+                            layerButton(label: "ALL", index: -1)
+                            ForEach(0..<4, id: \.self) { idx in
+                                layerButton(label: "\(idx + 1)", index: idx)
+                            }
+
+                            HoldModifierButton(
+                                title: "M",
+                                isHeld: $isLayerMuteHeld,
+                                hasActiveTargets: audio.hasAnyMutedLayer(channelIndex: chIdx, slot: activeSlot),
+                                activeColor: theme.muteRed,
+                                compact: true
+                            )
+                            .frame(maxWidth: .infinity, minHeight: 42, maxHeight: 42)
+
+                            HoldModifierButton(
+                                title: "S",
+                                isHeld: $isLayerSoloHeld,
+                                hasActiveTargets: audio.hasAnySoloedLayer(channelIndex: chIdx, slot: activeSlot),
+                                activeColor: theme.soloAmber,
+                                compact: true
+                            )
+                            .frame(maxWidth: .infinity, minHeight: 42, maxHeight: 42)
+                        }
+
+                        HStack(spacing: 5) {
+                            if isAllMode && !isLayerMuteHeld && !isLayerSoloHeld {
+                                WireframeGlobeIcon(size: 10, color: .black, isSpinning: true)
+                            }
+                            Text(bannerTitle)
+                                .font(.system(size: 9, weight: .heavy, design: .rounded))
+                                .tracking(1.1)
+                                .foregroundColor(bannerTextColor)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 17)
+                        .background(bannerFill)
+                        .cornerRadius(4)
+                    }
+                    .frame(width: layersClusterW)
+
+                    Spacer(minLength: 0)
+
+                    Rectangle()
+                        .fill(borderDark)
+                        .frame(width: 1, height: 48)
+
+                    Color.clear.frame(width: 11, height: 1)
+                }
+                .frame(width: badgeStartX, alignment: .leading)
+
+                // Column-Aligned PRE-EQ Button (104pt width = exact match to Q badge above)
+                Button(action: {
+                    let nextMode: CenterViewMode = eqViewOpen ? .waveform : .preEQ
+                    audio.setCenterViewMode(nextMode)
+                }) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(eqIsActiveForScope ? (isAllMode ? cyan : theme.meterGreen) : Color.gray.opacity(0.42))
+                            .frame(width: 6, height: 6)
+
+                        ScopeBadgePill(
+                            isAllMode: isAllMode,
+                            layerIndex: editLayerIdx,
+                            style: .inPill,
+                            isSpinningGlobe: isAllMode
+                        )
+
+                        Text("PRE-EQ")
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .foregroundColor(eqViewOpen ? scopeAccent : .white.opacity(0.88))
+                    }
+                    .frame(width: badgeW, height: 40)
+                    .background(
+                        eqViewOpen
+                            ? scopeAccent.opacity(0.16)
+                            : cardDark
                     )
-                    .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
-
-                    HoldModifierButton(
-                        title: "S",
-                        isHeld: $isLayerSoloHeld,
-                        hasActiveTargets: audio.hasAnySoloedLayer(channelIndex: chIdx, slot: activeSlot),
-                        activeColor: theme.soloAmber,
-                        compact: true
-                    )
-                    .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
-                }
-
-                HStack(spacing: 5) {
-                    if isAllMode && !isLayerMuteHeld && !isLayerSoloHeld {
-                        WireframeGlobeIcon(size: 10, color: .black, isSpinning: true)
-                    }
-                    Text(bannerTitle)
-                        .font(.system(size: 9, weight: .heavy, design: .rounded))
-                        .tracking(1.1)
-                        .foregroundColor(bannerTextColor)
-                }
-                .frame(maxWidth: .infinity, minHeight: 17)
-                .background(bannerFill)
-                .cornerRadius(4)
-            }
-            .frame(minWidth: 320, maxWidth: 420)
-
-            Rectangle().fill(borderDark).frame(width: 1, height: 42)
-
-            Button(action: {
-                let nextMode: CenterViewMode = eqViewOpen ? .waveform : .preEQ
-                audio.setCenterViewMode(nextMode)
-            }) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(eqIsActiveForScope ? (isAllMode ? cyan : theme.meterGreen) : Color.gray.opacity(0.42))
-                        .frame(width: 6, height: 6)
-
-                    ScopeBadgePill(
-                        isAllMode: isAllMode,
-                        layerIndex: editLayerIdx,
-                        style: .inPill,
-                        isSpinningGlobe: isAllMode
-                    )
-
-                    Text("PRE-EQ")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .foregroundColor(eqViewOpen ? scopeAccent : .white.opacity(0.88))
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 36)
-                .background(
-                    eqViewOpen
-                        ? scopeAccent.opacity(0.16)
-                        : cardDark
-                )
-                .cornerRadius(6)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(eqViewOpen ? scopeAccent : borderDark, lineWidth: eqViewOpen ? 1.3 : 1)
-                )
-            }
-            .buttonStyle(.plain)
-
-            BipolarPanSlider(
-                label: isAllMode ? "ALL PAN" : "L\(editLayerIdx + 1) PAN",
-                value: isAllMode ? ch.pan : layer.pan,
-                accentColor: scopeAccent,
-                onChange: { newPan in
-                    if isAllMode {
-                        audio.setChannelPan(newPan, channelIndex: chIdx)
-                    } else {
-                        audio.setLayerPan(newPan, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                    }
-                },
-                onReset: {
-                    if isAllMode {
-                        audio.setChannelPan(0.0, channelIndex: chIdx)
-                    } else {
-                        audio.setLayerPan(0.0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
-                    }
-                }
-            )
-            .frame(minWidth: 112, maxWidth: 185)
-
-            Spacer(minLength: 2)
-
-            Button(action: {}) {
-                Text("Quality")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.8))
-                    .padding(.horizontal, 12)
-                    .frame(height: 36)
-                    .background(cardDark)
                     .cornerRadius(6)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(eqViewOpen ? scopeAccent : borderDark, lineWidth: eqViewOpen ? 1.3 : 1)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Color.clear.frame(width: 12, height: 1)
+
+                // Column-Aligned PAN Slider (exact match to Q slider track start & length above)
+                BipolarPanSlider(
+                    label: isAllMode ? "ALL PAN" : "L\(editLayerIdx + 1) PAN",
+                    value: isAllMode ? ch.pan : layer.pan,
+                    accentColor: scopeAccent,
+                    onChange: { newPan in
+                        if isAllMode {
+                            audio.setChannelPan(newPan, channelIndex: chIdx)
+                        } else {
+                            audio.setLayerPan(newPan, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                        }
+                    },
+                    onReset: {
+                        if isAllMode {
+                            audio.setChannelPan(0.0, channelIndex: chIdx)
+                        } else {
+                            audio.setLayerPan(0.0, channelIndex: chIdx, slot: activeSlot, layerIndex: editLayerIdx)
+                        }
+                    }
+                )
+                .frame(width: sliderW)
+
+                Spacer(minLength: 8)
+
+                Button(action: {}) {
+                    Text("Quality")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.8))
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
+                        .background(cardDark)
+                        .cornerRadius(6)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
+                }
             }
+            .frame(width: w, height: 63, alignment: .leading)
         }
+        .frame(height: 63)
     }
 
     private func layerButton(label: String, index: Int) -> some View {
@@ -1106,7 +1153,7 @@ struct InstrumentView: View {
             Text(label)
                 .font(.system(size: 11.5, weight: .bold))
                 .foregroundColor(labelColor)
-                .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
+                .frame(maxWidth: .infinity, minHeight: 42, maxHeight: 42)
                 .background(bgColor)
                 .cornerRadius(5)
                 .overlay(
