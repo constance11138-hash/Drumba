@@ -13,7 +13,7 @@ private struct AuditionSlotFramesKey: PreferenceKey {
     }
 }
 
-// MARK: - Full-Ceiling Audition Manager Overlay (Instant Column Switching | Drag-and-Drop Move/Swap | One-Tap Clear)
+// MARK: - Full-Ceiling Audition Manager Overlay (Hold-Modifier SOLO/MUTE | Live Columns | Drag-and-Drop Move/Swap)
 
 struct AuditionManagerOverlay: View {
     @ObservedObject var audio: AudioEngine
@@ -27,11 +27,17 @@ struct AuditionManagerOverlay: View {
     @State private var mode: AuditionOverlayMode = .audition
     @State private var selectedMoveSource: AuditionSlotRef? = nil
 
+    // Multi-touch hold modifiers (matches Edit screen SOLO / MUTE workflow)
+    @State private var isChannelSoloHeld: Bool = false
+    @State private var isChannelMuteHeld: Bool = false
+
     // Live drag-and-drop state for Move / Swap mode
     @State private var slotFrames: [String: CGRect] = [:]
     @State private var dragSource: AuditionSlotRef? = nil
     @State private var dragLocation: CGPoint = .zero
     @State private var dragHoverTarget: AuditionSlotRef? = nil
+
+    private var theme: DrumbaThemePalette { DrumbaTheme.current }
 
     // Restrained warm golden yellow (no harsh lime tint) + Clear Slot red
     private let moveGold = Color(red: 0.94, green: 0.74, blue: 0.20)
@@ -46,10 +52,10 @@ struct AuditionManagerOverlay: View {
 
     private var isMoveMode: Bool { mode == .moveSwap }
     private var isClearMode: Bool { mode == .clearSlot }
+    private var isModifierHeld: Bool { isChannelSoloHeld || isChannelMuteHeld }
 
     var body: some View {
         ZStack {
-            // Default dark backdrop across all modes (no blinding full-screen tint)
             screenBase
                 .ignoresSafeArea()
 
@@ -85,7 +91,6 @@ struct AuditionManagerOverlay: View {
                     }
                     .frame(maxHeight: .infinity)
 
-                    // Floating Drag Preview Card under finger
                     if let src = dragSource {
                         dragGhostCard(for: src)
                             .position(dragLocation)
@@ -119,7 +124,21 @@ struct AuditionManagerOverlay: View {
     private var headerBar: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                if isMoveMode {
+                if isChannelMuteHeld {
+                    Text("HOLDING MUTE · TAP CHANNELS TO MUTE / UNMUTE")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundColor(theme.muteRed)
+                    Text("Tap any MAIN pad or A / B / C waveform card to toggle Mute. Switch BANK 1 / 2 freely while holding.")
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.88))
+                } else if isChannelSoloHeld {
+                    Text("HOLDING SOLO · TAP CHANNELS TO SOLO / UNSOLO")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundColor(theme.soloAmber)
+                    Text("Tap any MAIN pad or A / B / C waveform card to toggle Solo. Switch BANK 1 / 2 freely while holding.")
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.88))
+                } else if isMoveMode {
                     if let src = selectedMoveSource {
                         Text("MOVE / SWAP · SELECTED: \(audio.shortRefLabel(src))")
                             .font(.system(size: 13, weight: .bold, design: .monospaced))
@@ -146,7 +165,7 @@ struct AuditionManagerOverlay: View {
                     Text("AUDITION MANAGER")
                         .font(.system(size: 13, weight: .bold, design: .monospaced))
                         .foregroundColor(.white)
-                    Text("Press MAIN or AUDITION A / B / C to switch the active kit column live. Tap any card to audition or + to load.")
+                    Text("Press MAIN or AUDITION A / B / C to switch columns live. Hold SOLO or MUTE below and tap any channel to toggle.")
                         .font(.system(size: 11))
                         .foregroundColor(.gray)
                 }
@@ -245,9 +264,13 @@ struct AuditionManagerOverlay: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(
-            isMoveMode
-                ? Color(red: 0.22, green: 0.17, blue: 0.05)
-                : (isClearMode ? Color(red: 0.22, green: 0.09, blue: 0.10) : panelDark)
+            isChannelMuteHeld
+                ? Color(red: 0.24, green: 0.09, blue: 0.10)
+                : (isChannelSoloHeld
+                    ? Color(red: 0.23, green: 0.17, blue: 0.06)
+                    : (isMoveMode
+                        ? Color(red: 0.22, green: 0.17, blue: 0.05)
+                        : (isClearMode ? Color(red: 0.22, green: 0.09, blue: 0.10) : panelDark)))
         )
         .cornerRadius(10)
         .overlay(
@@ -291,81 +314,60 @@ struct AuditionManagerOverlay: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Bottom Bar (Left: Playable BANK 1 & BANK 2 | Right: SOLO & MUTE Bridged Between Columns)
+    // MARK: - Bottom Bar (Left: Playable BANK 1 & BANK 2 | Right: Hold-Modifier SOLO & MUTE Bridged Between Columns)
 
     private var bottomFooterBar: some View {
-        HStack(spacing: 10) {
-            // Left under the 8 channel pads: Playable BANK 1 / BANK 2
+        let anyChannelSoloed = audio.channels.contains(where: { $0.isSoloed })
+        let anyChannelMuted = audio.channels.contains(where: { $0.isMuted })
+
+        return HStack(spacing: 10) {
+            // Left under the 8 channel pads: Playable BANK 1 / BANK 2 (TouchDownOverlay supports multi-touch while holding SOLO/MUTE)
             HStack(spacing: 6) {
                 bankToggle("BANK 1", bank: 0)
                 bankToggle("BANK 2", bank: 1)
             }
             .frame(width: leftColumnWidth)
 
-            // Right side: SOLO & MUTE housed in a bridged channel monitor cluster spanning across column seams
+            // Right side: Hold-to-Solo & Hold-to-Mute bridged cleanly across column seams
             ZStack {
-                if !audio.channels.isEmpty {
-                    let ch = audio.channels[min(max(audio.selectedChannelId, 0), max(0, audio.channels.count - 1))]
-                    HStack(spacing: 10) {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(Color(hex: ch.colorHex))
-                                .frame(width: 7, height: 7)
-                            Text("CH \(ch.id + 1) · \(ch.name)")
-                                .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.85))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 40)
-                        .background(cardDark)
-                        .cornerRadius(7)
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.black, lineWidth: 1.4))
+                HStack(spacing: 10) {
+                    HoldModifierButton(
+                        title: "SOLO",
+                        isHeld: $isChannelSoloHeld,
+                        hasActiveTargets: anyChannelSoloed,
+                        activeColor: theme.soloAmber,
+                        compact: false
+                    )
+                    .frame(width: 124, height: 40)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(Color.black, lineWidth: 1.6)
+                            .allowsHitTesting(false)
+                    )
 
-                        Button {
-                            audio.toggleChannelSolo(channelIndex: ch.id)
-                        } label: {
-                            Text("SOLO")
-                                .font(.system(size: 12, weight: .heavy, design: .rounded))
-                                .tracking(0.6)
-                                .foregroundColor(ch.isSoloed ? .black : .white.opacity(0.9))
-                                .frame(width: 112, height: 40)
-                                .background(ch.isSoloed ? amber : panelDark)
-                                .cornerRadius(7)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .stroke(ch.isSoloed ? amber : borderDark, lineWidth: 1.2)
-                                        .padding(1.2)
-                                )
-                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.black, lineWidth: 1.6))
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            audio.toggleChannelMute(channelIndex: ch.id)
-                        } label: {
-                            Text("MUTE")
-                                .font(.system(size: 12, weight: .heavy, design: .rounded))
-                                .tracking(0.6)
-                                .foregroundColor(ch.isMuted ? .white : .white.opacity(0.9))
-                                .frame(width: 112, height: 40)
-                                .background(ch.isMuted ? clearRed : panelDark)
-                                .cornerRadius(7)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .stroke(ch.isMuted ? clearRed : borderDark, lineWidth: 1.2)
-                                        .padding(1.2)
-                                )
-                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.black, lineWidth: 1.6))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.32))
-                    .cornerRadius(9)
-                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.black, lineWidth: 1.5))
+                    HoldModifierButton(
+                        title: "MUTE",
+                        isHeld: $isChannelMuteHeld,
+                        hasActiveTargets: anyChannelMuted,
+                        activeColor: theme.muteRed,
+                        compact: false
+                    )
+                    .frame(width: 124, height: 40)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(Color.black, lineWidth: 1.6)
+                            .allowsHitTesting(false)
+                    )
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.black.opacity(0.32))
+                .cornerRadius(9)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .stroke(Color.black, lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                )
 
                 // Status / error message anchored cleanly to far right
                 HStack {
@@ -382,6 +384,7 @@ struct AuditionManagerOverlay: View {
                             .lineLimit(1)
                     }
                 }
+                .allowsHitTesting(false)
             }
             .frame(maxWidth: .infinity)
         }
@@ -389,30 +392,78 @@ struct AuditionManagerOverlay: View {
 
     private func bankToggle(_ title: String, bank: Int) -> some View {
         let isSelected = audio.selectedBank == bank
-        return Button(action: {
-            audio.selectBank(bank, autoSelectChannel: false)
-        }) {
-            Text(title)
-                .font(.system(size: 12, weight: .heavy, design: .rounded))
-                .foregroundColor(isSelected ? .black : .white.opacity(0.75))
-                .frame(maxWidth: .infinity)
-                .frame(height: 40)
-                .background(isSelected ? amber : panelDark)
-                .cornerRadius(7)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke(isSelected ? amber : borderDark, lineWidth: 1.2)
-                        .padding(1.2)
+        return Text(title)
+            .font(.system(size: 12, weight: .heavy, design: .rounded))
+            .foregroundColor(isSelected ? .black : .white.opacity(0.75))
+            .frame(maxWidth: .infinity)
+            .frame(height: 40)
+            .background(isSelected ? amber : panelDark)
+            .cornerRadius(7)
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(isSelected ? amber : borderDark, lineWidth: 1.2)
+                    .padding(1.2)
+                    .allowsHitTesting(false)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(Color.black, lineWidth: 1.6)
+                    .allowsHitTesting(false)
+            )
+            .overlay(
+                TouchDownOverlay(
+                    onTouchDown: {
+                        audio.selectBank(bank, autoSelectChannel: false)
+                    },
+                    onTouchUp: {}
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke(Color.black, lineWidth: 1.6)
-                )
-        }
-        .buttonStyle(.plain)
+            )
     }
 
-    // MARK: - MAIN Channel Cell (Left Column — Black Outer Rim + Solid Inner Highlight in Move/Clear)
+    // MARK: - Prominent M / S Waveform Badges
+
+    @ViewBuilder
+    private func channelStateBadges(isSoloed: Bool, isMuted: Bool, compact: Bool) -> some View {
+        if isSoloed || isMuted {
+            let badgeW: CGFloat = compact ? 26 : 32
+            let badgeH: CGFloat = compact ? 26 : 30
+            let fontSize: CGFloat = compact ? 14 : 16
+            let cornerR: CGFloat = compact ? 5 : 6
+
+            HStack(spacing: compact ? 4 : 7) {
+                if isSoloed {
+                    Text("S")
+                        .font(.system(size: fontSize, weight: .black, design: .rounded))
+                        .foregroundColor(.black)
+                        .frame(width: badgeW, height: badgeH)
+                        .background(theme.soloAmber)
+                        .cornerRadius(cornerR)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerR)
+                                .stroke(Color.black, lineWidth: 1.8)
+                        )
+                        .shadow(color: Color.black.opacity(0.70), radius: 4, x: 0, y: 2)
+                }
+
+                if isMuted {
+                    Text("M")
+                        .font(.system(size: fontSize, weight: .black, design: .rounded))
+                        .foregroundColor(.white)
+                        .frame(width: badgeW, height: badgeH)
+                        .background(theme.muteRed)
+                        .cornerRadius(cornerR)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerR)
+                                .stroke(Color.black, lineWidth: 1.8)
+                        )
+                        .shadow(color: Color.black.opacity(0.70), radius: 4, x: 0, y: 2)
+                }
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    // MARK: - MAIN Channel Cell (Left Column — Hold-Modifier Rim Feedback + Large M / S Badges Over Wave)
 
     private func mainLaneCell(chIdx: Int) -> some View {
         let ch = audio.channels[chIdx]
@@ -425,6 +476,8 @@ struct AuditionManagerOverlay: View {
         let isSelected = (audio.selectedChannelId == chIdx)
 
         let bgColor: Color = {
+            if isChannelMuteHeld && ch.isMuted { return theme.muteRed.opacity(0.22) }
+            if isChannelSoloHeld && ch.isSoloed { return theme.soloAmber.opacity(0.22) }
             if isHoverTarget { return moveGold.opacity(0.28) }
             if isDragSrc || isSelectedSrc { return moveGold.opacity(0.22) }
             if isMoveMode && mainSlot.hasAudio { return moveGold.opacity(0.11) }
@@ -434,6 +487,8 @@ struct AuditionManagerOverlay: View {
         }()
 
         let innerRimColor: Color = {
+            if isChannelMuteHeld { return ch.isMuted ? theme.muteRed : theme.muteRed.opacity(0.42) }
+            if isChannelSoloHeld { return ch.isSoloed ? theme.soloAmber : theme.soloAmber.opacity(0.42) }
             if isHoverTarget { return Color.cyan }
             if isDragSrc || isSelectedSrc { return moveGold }
             if isMoveMode && mainSlot.hasAudio { return moveGold.opacity(0.88) }
@@ -443,13 +498,13 @@ struct AuditionManagerOverlay: View {
 
         let innerRimWidth: CGFloat = (isHoverTarget || isDragSrc || isSelectedSrc)
             ? 2.0
-            : (((isMoveMode || isClearMode) && mainSlot.hasAudio) ? 1.5 : 1.0)
+            : ((isModifierHeld || ((isMoveMode || isClearMode) && mainSlot.hasAudio)) ? 1.5 : 1.0)
 
         let cellContent = HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(ch.name)
                     .font(.system(size: 11.5, weight: .bold))
-                    .foregroundColor(mainSlot.hasAudio ? .white : .gray)
+                    .foregroundColor((!mainSlot.hasAudio || ch.isMuted) ? .gray : .white)
                     .lineLimit(1)
                 Text(
                     isHoverTarget
@@ -460,24 +515,28 @@ struct AuditionManagerOverlay: View {
                 .foregroundColor(isHoverTarget ? .cyan : ((isMoveMode && mainSlot.hasAudio) ? moveGold : .gray))
             }
             Spacer(minLength: 2)
-            if mainSlot.hasAudio {
-                if isClearMode {
-                    Image(systemName: "trash.fill")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(clearRed)
+            ZStack(alignment: .trailing) {
+                if mainSlot.hasAudio {
+                    if isClearMode && !isModifierHeld {
+                        Image(systemName: "trash.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(clearRed)
+                    } else {
+                        MiniWaveformView(
+                            bins: mainSlot.primaryWaveformBins,
+                            color: Color(hex: ch.colorHex),
+                            binStep: 3
+                        )
+                        .frame(width: 56, height: 24)
+                        .opacity(isDragSrc ? 0.35 : (ch.isMuted ? 0.35 : 0.95))
+                    }
                 } else {
-                    MiniWaveformView(
-                        bins: mainSlot.primaryWaveformBins,
-                        color: Color(hex: ch.colorHex),
-                        binStep: 3
-                    )
-                    .frame(width: 50, height: 22)
-                    .opacity(isDragSrc ? 0.35 : 0.95)
+                    Image(systemName: isHoverTarget ? "arrow.down.to.line" : "plus")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(isHoverTarget ? .cyan : .gray.opacity(0.7))
                 }
-            } else {
-                Image(systemName: isHoverTarget ? "arrow.down.to.line" : "plus")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(isHoverTarget ? .cyan : .gray.opacity(0.7))
+
+                channelStateBadges(isSoloed: ch.isSoloed, isMuted: ch.isMuted, compact: true)
             }
         }
         .padding(.horizontal, 9)
@@ -488,17 +547,19 @@ struct AuditionManagerOverlay: View {
             RoundedRectangle(cornerRadius: 6)
                 .stroke(innerRimColor, lineWidth: innerRimWidth)
                 .padding(1.5)
+                .allowsHitTesting(false)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 7)
                 .stroke(Color.black, lineWidth: 1.8)
+                .allowsHitTesting(false)
         )
         .background(slotFrameReader(for: ref))
 
         return applySlotInteractions(to: cellContent, ref: ref, isOccupied: mainSlot.hasAudio)
     }
 
-    // MARK: - Audition Cards (A, B, C — Black Outer Rim + Solid Warm Gold Rim for Loaded Boxes in Move Mode)
+    // MARK: - Audition Cards (A, B, C — Black Outer Rim + Prominent M / S Icons Right Over the Wave)
 
     @ViewBuilder
     private func auditionCard(chIdx: Int, slot: AuditionSlot) -> some View {
@@ -512,26 +573,33 @@ struct AuditionManagerOverlay: View {
         let waveColor = Color(hex: ch.colorHex)
 
         if !data.hasAudio {
-            // Empty slots stay neutral dark in Move/Swap mode (only light up when hovered or explicitly targeted)
+            let emptyStrokeColor: Color = {
+                if isChannelMuteHeld { return ch.isMuted ? theme.muteRed.opacity(0.75) : theme.muteRed.opacity(0.32) }
+                if isChannelSoloHeld { return ch.isSoloed ? theme.soloAmber.opacity(0.75) : theme.soloAmber.opacity(0.32) }
+                if isHoverTarget { return Color.cyan }
+                if isMoveMode && selectedMoveSource != nil { return moveGold.opacity(0.55) }
+                return Color.white.opacity(0.14)
+            }()
+
             let emptyCard = ZStack {
                 RoundedRectangle(cornerRadius: 7)
                     .fill(isHoverTarget ? moveGold.opacity(0.22) : panelDark.opacity(0.72))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
                             .stroke(
-                                isHoverTarget
-                                    ? Color.cyan
-                                    : (isMoveMode && selectedMoveSource != nil ? moveGold.opacity(0.55) : Color.white.opacity(0.14)),
+                                emptyStrokeColor,
                                 style: StrokeStyle(
-                                    lineWidth: isHoverTarget ? 2.0 : 1.0,
-                                    dash: isHoverTarget ? [] : [5, 4]
+                                    lineWidth: (isHoverTarget || isModifierHeld) ? 1.5 : 1.0,
+                                    dash: (isHoverTarget || isModifierHeld) ? [] : [5, 4]
                                 )
                             )
                             .padding(1.5)
+                            .allowsHitTesting(false)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 7)
                             .stroke(Color.black, lineWidth: 1.8)
+                            .allowsHitTesting(false)
                     )
 
                 HStack(spacing: 6) {
@@ -555,6 +623,8 @@ struct AuditionManagerOverlay: View {
             applySlotInteractions(to: emptyCard, ref: ref, isOccupied: false)
         } else {
             let innerRimColor: Color = {
+                if isChannelMuteHeld { return ch.isMuted ? theme.muteRed : theme.muteRed.opacity(0.42) }
+                if isChannelSoloHeld { return ch.isSoloed ? theme.soloAmber : theme.soloAmber.opacity(0.42) }
                 if isHoverTarget { return Color.cyan }
                 if isDragSrc || isSelectedSrc { return moveGold }
                 if isMoveMode { return moveGold.opacity(0.90) }
@@ -564,37 +634,46 @@ struct AuditionManagerOverlay: View {
 
             let innerRimWidth: CGFloat = (isHoverTarget || isDragSrc || isSelectedSrc)
                 ? 2.0
-                : ((isMoveMode || isClearMode) ? 1.5 : 1.0)
+                : ((isModifierHeld || isMoveMode || isClearMode) ? 1.5 : 1.0)
 
             let occupiedCard = ZStack(alignment: .bottomLeading) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 7)
                         .fill(
-                            isHoverTarget
-                                ? moveGold.opacity(0.28)
-                                : (isDragSrc || isSelectedSrc
-                                    ? moveGold.opacity(0.20)
-                                    : (isClearMode
-                                        ? clearRed.opacity(0.14)
-                                        : (isMoveMode
-                                            ? moveGold.opacity(0.11)
-                                            : (isFlashing ? amber.opacity(0.25) : panelDark))))
+                            isChannelMuteHeld && ch.isMuted
+                                ? theme.muteRed.opacity(0.22)
+                                : (isChannelSoloHeld && ch.isSoloed
+                                    ? theme.soloAmber.opacity(0.22)
+                                    : (isHoverTarget
+                                        ? moveGold.opacity(0.28)
+                                        : (isDragSrc || isSelectedSrc
+                                            ? moveGold.opacity(0.20)
+                                            : (isClearMode
+                                                ? clearRed.opacity(0.14)
+                                                : (isMoveMode
+                                                    ? moveGold.opacity(0.11)
+                                                    : (isFlashing ? amber.opacity(0.25) : panelDark))))))
                         )
 
                     MiniWaveformView(bins: data.primaryWaveformBins, color: waveColor, binStep: 2)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
-                        .opacity(isDragSrc ? 0.28 : (isSelectedSrc ? 0.60 : 0.92))
+                        .opacity(isDragSrc ? 0.28 : (ch.isMuted ? 0.36 : (isSelectedSrc ? 0.60 : 0.92)))
+
+                    // Decent-sized S / M badges seated cleanly on top of the waveform block
+                    channelStateBadges(isSoloed: ch.isSoloed, isMuted: ch.isMuted, compact: false)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(innerRimColor, lineWidth: innerRimWidth)
                         .padding(1.5)
+                        .allowsHitTesting(false)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 7)
                         .stroke(Color.black, lineWidth: 1.8)
+                        .allowsHitTesting(false)
                 )
 
                 // Bottom-Left Slot Badge (A / B / C)
@@ -620,7 +699,7 @@ struct AuditionManagerOverlay: View {
                         Spacer()
                         Text(data.primarySampleName)
                             .font(.system(size: 8.5, weight: .medium))
-                            .foregroundColor(.white.opacity(0.85))
+                            .foregroundColor(.white.opacity(ch.isMuted ? 0.55 : 0.85))
                             .lineLimit(1)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
@@ -633,45 +712,47 @@ struct AuditionManagerOverlay: View {
                 .allowsHitTesting(false)
 
                 // Contextual Mode Pill (drag target / cross-bank selected / clear badge)
-                if isHoverTarget {
-                    HStack {
-                        Spacer()
-                        Text("SWAP")
-                            .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
-                            .foregroundColor(.black)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.cyan)
-                            .cornerRadius(3)
+                if !isModifierHeld {
+                    if isHoverTarget {
+                        HStack {
+                            Spacer()
+                            Text("SWAP")
+                                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.cyan)
+                                .cornerRadius(3)
+                        }
+                        .padding(6)
+                        .allowsHitTesting(false)
+                    } else if isSelectedSrc {
+                        HStack {
+                            Spacer()
+                            Text("SELECTED")
+                                .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.cyan)
+                                .cornerRadius(3)
+                        }
+                        .padding(6)
+                        .allowsHitTesting(false)
+                    } else if isClearMode {
+                        HStack {
+                            Spacer()
+                            Image(systemName: "trash.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(clearRed)
+                                .cornerRadius(4)
+                        }
+                        .padding(6)
+                        .allowsHitTesting(false)
                     }
-                    .padding(6)
-                    .allowsHitTesting(false)
-                } else if isSelectedSrc {
-                    HStack {
-                        Spacer()
-                        Text("SELECTED")
-                            .font(.system(size: 8, weight: .heavy, design: .monospaced))
-                            .foregroundColor(.black)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.cyan)
-                            .cornerRadius(3)
-                    }
-                    .padding(6)
-                    .allowsHitTesting(false)
-                } else if isClearMode {
-                    HStack {
-                        Spacer()
-                        Image(systemName: "trash.fill")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(clearRed)
-                            .cornerRadius(4)
-                    }
-                    .padding(6)
-                    .allowsHitTesting(false)
                 }
             }
             .background(slotFrameReader(for: ref))
@@ -680,7 +761,7 @@ struct AuditionManagerOverlay: View {
         }
     }
 
-    // MARK: - Unified Mode Interaction Wrapper (Zero Gesture Conflicts)
+    // MARK: - Unified Mode Interaction Wrapper (Multi-Touch Safe Hold SOLO / MUTE + Drag-and-Drop)
 
     @ViewBuilder
     private func applySlotInteractions<Content: View>(
@@ -688,72 +769,92 @@ struct AuditionManagerOverlay: View {
         ref: AuditionSlotRef,
         isOccupied: Bool
     ) -> some View {
-        switch mode {
-        case .audition:
-            if isOccupied {
+        if isModifierHeld {
+            content
+                .overlay(
+                    TouchDownOverlay(
+                        onTouchDown: {
+                            if isChannelSoloHeld {
+                                audio.toggleChannelSolo(channelIndex: ref.channelIndex)
+                            } else if isChannelMuteHeld {
+                                audio.toggleChannelMute(channelIndex: ref.channelIndex)
+                            }
+                        },
+                        onTouchUp: {}
+                    )
+                )
+        } else {
+            switch mode {
+            case .audition:
                 content
                     .overlay(
                         TouchDownOverlay(
                             onTouchDown: {
-                                audio.triggerChannel(ref.channelIndex, slotOverride: ref.slot)
-                                if audio.selectedChannelId != ref.channelIndex {
-                                    audio.selectChannel(ref.channelIndex)
+                                if isChannelSoloHeld {
+                                    audio.toggleChannelSolo(channelIndex: ref.channelIndex)
+                                } else if isChannelMuteHeld {
+                                    audio.toggleChannelMute(channelIndex: ref.channelIndex)
+                                } else if isOccupied {
+                                    audio.triggerChannel(ref.channelIndex, slotOverride: ref.slot)
+                                    if audio.selectedChannelId != ref.channelIndex {
+                                        audio.selectChannel(ref.channelIndex)
+                                    }
+                                } else {
+                                    DispatchQueue.main.async {
+                                        onRequestImport(ImportTarget(channelIndex: ref.channelIndex, slot: ref.slot, layerIndex: 0))
+                                    }
                                 }
                             },
                             onTouchUp: {
-                                audio.releaseChannel(ref.channelIndex)
+                                if !isChannelSoloHeld && !isChannelMuteHeld && isOccupied {
+                                    audio.releaseChannel(ref.channelIndex)
+                                }
                             }
                         )
                     )
-            } else {
-                content
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onRequestImport(ImportTarget(channelIndex: ref.channelIndex, slot: ref.slot, layerIndex: 0))
-                    }
-            }
 
-        case .moveSwap:
-            if isOccupied {
-                content
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        handleMoveModeTap(ref, isOccupied: true)
-                    }
-                    .highPriorityGesture(
-                        DragGesture(minimumDistance: 6, coordinateSpace: .named("auditionGrid"))
-                            .onChanged { value in
-                                if dragSource == nil {
-                                    dragSource = ref
-                                    selectedMoveSource = nil
+            case .moveSwap:
+                if isOccupied {
+                    content
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            handleMoveModeTap(ref, isOccupied: true)
+                        }
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 6, coordinateSpace: .named("auditionGrid"))
+                                .onChanged { value in
+                                    if dragSource == nil {
+                                        dragSource = ref
+                                        selectedMoveSource = nil
+                                    }
+                                    dragLocation = value.location
+                                    dragHoverTarget = hitTestSlot(at: value.location)
                                 }
-                                dragLocation = value.location
-                                dragHoverTarget = hitTestSlot(at: value.location)
-                            }
-                            .onEnded { value in
-                                let target = hitTestSlot(at: value.location)
-                                if let src = dragSource, let dst = target, src != dst {
-                                    performMoveOrSwap(from: src, to: dst)
+                                .onEnded { value in
+                                    let target = hitTestSlot(at: value.location)
+                                    if let src = dragSource, let dst = target, src != dst {
+                                        performMoveOrSwap(from: src, to: dst)
+                                    }
+                                    clearDragState()
                                 }
-                                clearDragState()
-                            }
-                    )
-            } else {
-                content
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        handleMoveModeTap(ref, isOccupied: false)
-                    }
-            }
-
-        case .clearSlot:
-            content
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if isOccupied {
-                        audio.clearSlot(ref)
-                    }
+                        )
+                } else {
+                    content
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            handleMoveModeTap(ref, isOccupied: false)
+                        }
                 }
+
+            case .clearSlot:
+                content
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if isOccupied {
+                            audio.clearSlot(ref)
+                        }
+                    }
+            }
         }
     }
 
