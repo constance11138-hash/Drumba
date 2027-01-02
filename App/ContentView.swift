@@ -1,5 +1,23 @@
 import SwiftUI
 
+// MARK: - Header Geometry Preference Keys (Exact Browser Centering Without Right-Cluster Overlap)
+
+private struct HeaderWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
+private struct HeaderRightClusterWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
 // MARK: - Standalone App Shell (Hosts Standalone Header Bar + Shared InstrumentView)
 
 struct ContentView: View {
@@ -10,6 +28,13 @@ struct ContentView: View {
     @State private var showWrenchSettings = false
     @State private var browserTab: BrowserLibraryTab = .oneShots
 
+    // Blink-fade header alignment state (centered over browser toolbar when browsing, default center on Edit)
+    @State private var modeTabsAlignedToBrowser = false
+    @State private var modeTabsOpacity: Double = 1.0
+    @State private var modeTabsTransitionTask: Task<Void, Never>? = nil
+    @State private var headerContentWidth: CGFloat = 0
+    @State private var rightClusterWidth: CGFloat = 0
+
     // Temporary test-reference performance bar (flip to false or remove for final release)
     private let showDebugPerfBar = true
 
@@ -17,6 +42,18 @@ struct ContentView: View {
     private let cardDark = Color(red: 0.13, green: 0.14, blue: 0.16)
     private let borderDark = Color(red: 0.22, green: 0.23, blue: 0.26)
     private let amber = Color(red: 0.96, green: 0.65, blue: 0.20)
+
+    /// Exact offset from full-bar center to the center of the browser toolbar (`(174pt sidebar + 10pt spacing) / 2 = 92pt`),
+    /// clamped only on narrow screens so the mode tabs never touch the right Undo/meter cluster.
+    private var browserAlignedTabsOffsetX: CGFloat {
+        guard modeTabsAlignedToBrowser else { return 0 }
+        let idealOffset: CGFloat = 92.0
+        guard headerContentWidth > 0, rightClusterWidth > 0 else { return idealOffset }
+        let tabsHalfWidth: CGFloat = 143.0 // (92 * 3 + 4 + 6) / 2
+        let minClearance: CGFloat = 10.0
+        let maxSafeOffset = max(0, headerContentWidth * 0.5 - rightClusterWidth - tabsHalfWidth - minClearance)
+        return min(idealOffset, maxSafeOffset)
+    }
 
     var body: some View {
         ZStack {
@@ -41,14 +78,42 @@ struct ContentView: View {
         .sheet(isPresented: $showSaveKitSheet) {
             SaveKitWithTagsSheet(audio: audio, amber: amber)
         }
+        .onChange(of: showSoundBrowser) { _, isOpen in
+            blinkRepositionModeTabs(alignToBrowser: isOpen)
+        }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .inactive || newPhase == .background {
                 audio.saveSessionNow()
             }
         }
+        .onDisappear {
+            modeTabsTransitionTask?.cancel()
+        }
     }
 
-    // MARK: - Standalone Top Header Bar (Dead-Center Edit | Sequencer | Mixer)
+    private func blinkRepositionModeTabs(alignToBrowser: Bool) {
+        modeTabsTransitionTask?.cancel()
+        modeTabsTransitionTask = Task { @MainActor in
+            withAnimation(.easeOut(duration: 0.09)) {
+                modeTabsOpacity = 0.0
+            }
+            try? await Task.sleep(nanoseconds: 95_000_000)
+            guard !Task.isCancelled else { return }
+
+            // Snap position instantaneously while invisible so it blinks cleanly instead of sliding
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                modeTabsAlignedToBrowser = alignToBrowser
+            }
+
+            withAnimation(.easeIn(duration: 0.11)) {
+                modeTabsOpacity = 1.0
+            }
+        }
+    }
+
+    // MARK: - Standalone Top Header Bar (Dead-Center on Edit | Browser-Centered Over RANDOM...TAGS When Browsing)
 
     private var topHeaderBar: some View {
         ZStack {
@@ -182,9 +247,14 @@ struct ContentView: View {
                         .preferredColorScheme(.dark)
                     }
                 }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(key: HeaderRightClusterWidthKey.self, value: geo.size.width)
+                    }
+                )
             }
 
-            // Mathematically Dead-Center Mode Tabs
+            // Mode Tabs: Dead-center on Edit page, aligned dead-center over RANDOM...TAGS while browsing
             HStack(spacing: 2) {
                 headerTab("Edit", isActive: true)
                 headerTab("Sequencer", isActive: false)
@@ -194,6 +264,19 @@ struct ContentView: View {
             .background(cardDark)
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
+            .offset(x: browserAlignedTabsOffsetX)
+            .opacity(modeTabsOpacity)
+        }
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: HeaderWidthKey.self, value: geo.size.width)
+            }
+        )
+        .onPreferenceChange(HeaderWidthKey.self) { width in
+            headerContentWidth = width
+        }
+        .onPreferenceChange(HeaderRightClusterWidthKey.self) { width in
+            rightClusterWidth = width
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -211,7 +294,7 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Save Drum Kit With Custom Tags Sheet (Shared by Top Header & Constellation Browser)
+// MARK: - Save Drum Kit With Custom Tags Sheet (Shared by Top Header & Sound Browser)
 
 struct SaveKitWithTagsSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -295,7 +378,7 @@ struct SaveKitWithTagsSheet: View {
                         }
 
                         if audio.kitTagCatalog.catalogTags.isEmpty {
-                            Text("Add tags above to filter this kit inside the Milky Way Constellation.")
+                            Text("Add tags above to filter this kit inside the Drum Kits browser.")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(.gray)
                         } else {
@@ -614,7 +697,6 @@ struct DrumbaBootOverlay: View {
 
     private func terminalCascadeLayer(progress: Double, elapsed: Double) -> some View {
         let count = Self.terminalLines.count
-        // Stutter-stepped descent that finishes right as the hold/fade handoff completes
         let eased = 1.0 - pow(1.0 - progress, 2.2)
         let settleFade = progress > 0.82 ? max(0.0, (1.0 - progress) / 0.18) : 1.0
 

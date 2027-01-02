@@ -1,12 +1,11 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Browser Center Sub-Modes
+// MARK: - Browser Center Sub-Modes (TAGS Is Now a Floating Dropdown Overlay)
 
 private enum BrowserCenterMode: String, CaseIterable, Identifiable {
     case constellation = "CONSTELLATION"
     case files = "FILES"
-    case tags = "TAGS"
 
     var id: String { rawValue }
 }
@@ -14,6 +13,13 @@ private enum BrowserCenterMode: String, CaseIterable, Identifiable {
 private enum PreviewSliderPage {
     case pitchFilter
     case ahd
+}
+
+private struct TagsButtonBoundsKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
 }
 
 // MARK: - Full-Screen Constellation Sample & Drum Kit Browser
@@ -54,6 +60,16 @@ struct ConstellationBrowserView: View {
     @State private var previewSliderPage: PreviewSliderPage = .pitchFilter
     @State private var showFXDrawer: Bool = false
 
+    // Floating TAGS dropdown & Audition full-ceiling launcher
+    @State private var showTagsDropdown: Bool = false
+    @State private var showAuditionManager: Bool = false
+    @State private var showAuditionFileImporter: Bool = false
+    @State private var auditionImportTarget: ImportTarget? = nil
+
+    // Multi-touch hold modifiers on left sidebar (1:1 match with Edit screen)
+    @State private var isChannelSoloHeld: Bool = false
+    @State private var isChannelMuteHeld: Bool = false
+
     // Sheets, dialogs & banners
     @State private var showFolderPicker: Bool = false
     @State private var showSettingsSheet: Bool = false
@@ -62,11 +78,8 @@ struct ConstellationBrowserView: View {
     @State private var storeToastMessage: String? = nil
     @State private var storeToastTask: Task<Void, Never>? = nil
 
-    // Tag manager state (used in Part 2)
+    // Tag manager draft input inside floating dropdown
     @State private var newTagDraft: String = ""
-    @State private var renamingTagTarget: String? = nil
-    @State private var renameTagDraft: String = ""
-    @State private var bulkFolderTagInput: String = ""
 
     var theme: DrumbaThemePalette { DrumbaTheme.current }
     var panelDark: Color { theme.panelFill }
@@ -142,28 +155,77 @@ struct ConstellationBrowserView: View {
             Color(red: 0.045, green: 0.05, blue: 0.065)
                 .ignoresSafeArea()
 
-            VStack(spacing: 8) {
-                topBrowserToolbar
-                    .frame(height: 44)
+            // Outer geometry matches InstrumentView.swift 1:1 so left sidebar never shifts
+            HStack(spacing: 10) {
+                leftChannelSidebar
+                    .frame(width: 174)
 
-                HStack(spacing: 10) {
-                    leftChannelSidebar
-                        .frame(width: 174)
+                VStack(spacing: 8) {
+                    topBrowserToolbar
+                        .frame(height: 36)
 
-                    VStack(spacing: 8) {
-                        centerBrowserStage
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    centerBrowserStage
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                        bottomTargetAndPreviewRow
-                            .frame(height: 190)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    bottomTargetAndPreviewRow
+                        .frame(height: 190)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .padding(.horizontal, 10)
             .padding(.top, 8)
             .padding(.bottom, 10)
+        }
+        .overlayPreferenceValue(TagsButtonBoundsKey.self) { anchor in
+            if showTagsDropdown, let anchor {
+                GeometryReader { proxy in
+                    let btnRect = proxy[anchor]
+                    let panelW = min(680, max(440, proxy.size.width - 216))
+                    let idealLeft = btnRect.midX - panelW * 0.5
+                    let panelLeft = min(max(194, idealLeft), max(194, proxy.size.width - panelW - 12))
+                    let panelTop = btnRect.maxY + 4
+                    let pointerX = btnRect.midX - panelLeft
+
+                    ZStack(alignment: .topLeading) {
+                        Color.black.opacity(0.32)
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.easeOut(duration: 0.12)) {
+                                    showTagsDropdown = false
+                                }
+                            }
+
+                        tagsDropdownOverlayPanel(pointerX: pointerX, panelWidth: panelW)
+                            .offset(x: panelLeft, y: panelTop)
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
+        .fullScreenCover(isPresented: $showAuditionManager) {
+            AuditionManagerOverlay(
+                audio: audio,
+                amber: amber,
+                panelDark: panelDark,
+                cardDark: cardDark,
+                borderDark: borderDark,
+                onRequestImport: { target in
+                    auditionImportTarget = target
+                    showAuditionFileImporter = true
+                },
+                onClose: {
+                    audio.syncAllGraphsToGlobalSlot()
+                    showAuditionManager = false
+                }
+            )
+            .fileImporter(
+                isPresented: $showAuditionFileImporter,
+                allowedContentTypes: [.audio]
+            ) { result in
+                handleAuditionAudioImport(result)
+            }
+            .preferredColorScheme(.dark)
         }
         .onAppear {
             library.beginBrowserSession()
@@ -173,6 +235,7 @@ struct ConstellationBrowserView: View {
             selectedKit = nil
             inspectedKit = nil
             inspectedKitState = nil
+            showTagsDropdown = false
             centerMode = (activeTab == .drumKits) ? .files : .constellation
         }
         .onDisappear {
@@ -186,8 +249,12 @@ struct ConstellationBrowserView: View {
         .onChange(of: activeTab) { _, newTab in
             previewBus.stop()
             showFXDrawer = false
-            if newTab == .drumKits && centerMode == .constellation {
+            showTagsDropdown = false
+            if newTab == .drumKits {
                 centerMode = .files
+            } else {
+                inspectedKit = nil
+                inspectedKitState = nil
             }
         }
         .onChange(of: library.libraryRevision) { _, _ in
@@ -237,132 +304,157 @@ struct ConstellationBrowserView: View {
         }
     }
 
-    // MARK: - Top Toolbar (Pinned Dead-Center Over Center Stage — Constellation Hidden for Drum Kits)
+    private func handleAuditionAudioImport(_ result: Result<URL, Error>) {
+        guard let target = auditionImportTarget else { return }
+        switch result {
+        case .success(let url):
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessing { url.stopAccessingSecurityScopedResource() }
+            }
+            audio.loadWavFile(
+                at: url,
+                toChannel: target.channelIndex,
+                slot: target.slot,
+                layer: target.layerIndex
+            )
+        case .failure(let error):
+            audio.reportError("Import error: \(error.localizedDescription)")
+        }
+        auditionImportTarget = nil
+    }
+
+    // MARK: - Top Browser Toolbar (Dead-Center RANDOM / CONSTELLATION / FILES / TAGS Over Center Stage)
 
     private var topBrowserToolbar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 3) {
-                ForEach(BrowserLibraryTab.allCases) { tab in
-                    let isOn = (activeTab == tab)
-                    Button {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            activeTab = tab
-                            if tab == .drumKits && centerMode == .constellation {
-                                centerMode = .files
-                            }
-                        }
-                    } label: {
-                        Text(tab.rawValue)
+        ZStack {
+            HStack(spacing: 6) {
+                Button {
+                    showTagsDropdown = false
+                    triggerStoreComingSoon()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "record.circle")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(amber)
+                        Text("STORE")
                             .font(.system(size: 10, weight: .heavy, design: .rounded))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .foregroundColor(isOn ? .white : .gray)
-                            .frame(maxWidth: .infinity, minHeight: 32)
-                            .background(isOn ? Color(red: 0.22, green: 0.23, blue: 0.27) : Color.clear)
-                            .cornerRadius(6)
+                            .tracking(0.8)
+                            .foregroundColor(.white.opacity(0.92))
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 11)
+                    .frame(height: 34)
+                    .background(Color(red: 0.16, green: 0.13, blue: 0.09))
+                    .cornerRadius(17)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 17)
+                            .stroke(amber.opacity(0.72), lineWidth: 1.1)
+                    )
                 }
-            }
-            .padding(3)
-            .frame(width: 174, height: 38)
-            .background(panelDark)
-            .cornerRadius(8)
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
+                .buttonStyle(.plain)
 
-            ZStack {
-                HStack(spacing: 8) {
-                    Button {
-                        triggerStoreComingSoon()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "record.circle")
-                                .font(.system(size: 11.5, weight: .bold))
-                                .foregroundColor(amber)
-                            Text("STORE")
-                                .font(.system(size: 10.5, weight: .heavy, design: .rounded))
-                                .tracking(0.8)
-                                .foregroundColor(.white.opacity(0.92))
-                        }
-                        .padding(.horizontal, 13)
-                        .frame(height: 36)
-                        .background(Color(red: 0.16, green: 0.13, blue: 0.09))
-                        .cornerRadius(18)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 18)
-                                .stroke(amber.opacity(0.72), lineWidth: 1.1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer(minLength: 8)
-
-                    if let banner = transientRightBanner {
-                        Text(banner)
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundColor(library.lastLibraryError != nil ? .red : amber)
+                Button {
+                    showTagsDropdown = false
+                    showFolderPicker = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("Folder")
+                            .font(.system(size: 10.5, weight: .bold))
                             .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: 155, alignment: .trailing)
-                            .transition(.opacity)
                     }
-
-                    Button(action: onClose) {
-                        Text("DONE")
-                            .font(.system(size: 11.5, weight: .heavy, design: .rounded))
-                            .tracking(0.6)
-                            .foregroundColor(.black)
-                            .padding(.horizontal, 18)
-                            .frame(height: 36)
-                            .background(amber)
-                            .cornerRadius(8)
-                    }
-                    .buttonStyle(.plain)
+                    .foregroundColor(.white.opacity(0.88))
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .background(cardDark)
+                    .cornerRadius(7)
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
                 }
+                .buttonStyle(.plain)
 
-                HStack(spacing: 4) {
-                    Button {
-                        triggerRandomSelection()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "shuffle")
-                                .font(.system(size: 10.5, weight: .bold))
-                            Text("RANDOM")
-                                .font(.system(size: 10.5, weight: .heavy, design: .rounded))
-                        }
-                        .foregroundColor(.white.opacity(0.9))
-                        .padding(.horizontal, 11)
-                        .frame(height: 32)
+                Button {
+                    showTagsDropdown = false
+                    showSettingsSheet = true
+                } label: {
+                    Image(systemName: "wrench.and.screwdriver")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .frame(width: 34, height: 34)
                         .background(cardDark)
                         .cornerRadius(7)
                         .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-
-                    if activeTab == .oneShots {
-                        modeTabButton(mode: .constellation, icon: "sparkles", label: "CONSTELLATION")
-                    }
-                    modeTabButton(mode: .files, icon: "folder", label: "FILES")
-                    modeTabButton(
-                        mode: .tags,
-                        icon: "tag",
-                        label: activeFilterTagCount > 0 ? "TAGS (\(activeFilterTagCount))" : "TAGS"
-                    )
                 }
-                .padding(3)
-                .background(panelDark)
-                .cornerRadius(9)
-                .overlay(RoundedRectangle(cornerRadius: 9).stroke(borderDark, lineWidth: 1))
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 8)
+
+                if let banner = transientRightBanner {
+                    Text(banner)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(library.lastLibraryError != nil ? .red : amber)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 155, alignment: .trailing)
+                        .transition(.opacity)
+                }
+
+                Button {
+                    showTagsDropdown = false
+                    onClose()
+                } label: {
+                    Text("DONE")
+                        .font(.system(size: 11.5, weight: .heavy, design: .rounded))
+                        .tracking(0.6)
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 18)
+                        .frame(height: 34)
+                        .background(amber)
+                        .cornerRadius(8)
+                }
+                .buttonStyle(.plain)
             }
-            .frame(maxWidth: .infinity)
+
+            // Dead-center navigation bar (aligns vertically with centered Edit | Sequencer | Mixer above)
+            HStack(spacing: 4) {
+                Button {
+                    showTagsDropdown = false
+                    triggerRandomSelection()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("RANDOM")
+                            .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                    }
+                    .foregroundColor(.white.opacity(0.9))
+                    .padding(.horizontal, 11)
+                    .frame(height: 30)
+                    .background(cardDark)
+                    .cornerRadius(7)
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+
+                if activeTab == .oneShots {
+                    modeTabButton(mode: .constellation, icon: "sparkles", label: "CONSTELLATION")
+                }
+                modeTabButton(mode: .files, icon: "folder", label: "FILES")
+                tagsDropdownTriggerButton
+            }
+            .padding(3)
+            .background(panelDark)
+            .cornerRadius(9)
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(borderDark, lineWidth: 1))
         }
+        .frame(maxWidth: .infinity)
     }
 
     private func modeTabButton(mode: BrowserCenterMode, icon: String, label: String) -> some View {
-        let isActive = (centerMode == mode)
-        let accent = (mode == .tags && activeFilterTagCount > 0 && !isActive) ? cyan : amber
+        let isActive = (centerMode == mode) && !showTagsDropdown
         return Button {
             withAnimation(.easeOut(duration: 0.14)) {
+                showTagsDropdown = false
                 centerMode = mode
             }
         } label: {
@@ -373,41 +465,109 @@ struct ConstellationBrowserView: View {
                     .font(.system(size: 10.5, weight: .heavy, design: .rounded))
                     .lineLimit(1)
             }
-            .foregroundColor(isActive ? amber : (mode == .tags && activeFilterTagCount > 0 ? cyan : .white.opacity(0.84)))
+            .foregroundColor(isActive ? amber : .white.opacity(0.84))
             .padding(.horizontal, 11)
-            .frame(height: 32)
+            .frame(height: 30)
             .background(isActive ? amber.opacity(0.16) : Color.clear)
             .cornerRadius(7)
             .overlay(
                 RoundedRectangle(cornerRadius: 7)
-                    .stroke(isActive ? amber.opacity(0.85) : (mode == .tags && activeFilterTagCount > 0 ? accent.opacity(0.45) : Color.clear), lineWidth: 1.1)
+                    .stroke(isActive ? amber.opacity(0.85) : Color.clear, lineWidth: 1.1)
             )
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Left Channel & Bank Target Sidebar (174pt — TouchDownOverlay for Instant Trigger & Loop Release)
+    private var tagsDropdownTriggerButton: some View {
+        let hasFilters = activeFilterTagCount > 0
+        let label = hasFilters ? "TAGS (\(activeFilterTagCount))" : "TAGS"
+        return Button {
+            withAnimation(.easeOut(duration: 0.12)) {
+                showTagsDropdown.toggle()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "tag")
+                    .font(.system(size: 10.5, weight: .bold))
+                Text(label)
+                    .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                    .lineLimit(1)
+                Image(systemName: showTagsDropdown ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+            }
+            .foregroundColor(showTagsDropdown ? amber : (hasFilters ? cyan : .white.opacity(0.84)))
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .background(showTagsDropdown ? amber.opacity(0.16) : (hasFilters ? cyan.opacity(0.12) : Color.clear))
+            .cornerRadius(7)
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(
+                        showTagsDropdown ? amber.opacity(0.85) : (hasFilters ? cyan.opacity(0.55) : Color.clear),
+                        lineWidth: 1.1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .anchorPreference(key: TagsButtonBoundsKey.self, value: .bounds) { $0 }
+    }
+
+    // MARK: - Left Sidebar (100% Pixel-Identical to Edit Page: AUDITION + MAIN/A/B/C + BANK 1/2 + 8 Lanes + Hold SOLO/MUTE)
 
     private var leftChannelSidebar: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 4) {
-                ForEach(AuditionSlot.allCases) { slot in
-                    let isSelected = audio.globalAuditionSlot == slot
-                    Button {
-                        audio.setGlobalAuditionSlot(slot)
-                    } label: {
-                        Text(slot.label)
-                            .font(.system(size: slot == .main ? 9.5 : 11.5, weight: .bold))
-                            .foregroundColor(isSelected ? .black : .white.opacity(0.85))
-                            .frame(maxWidth: .infinity, minHeight: 28)
-                            .background(isSelected ? amber : cardDark)
-                            .cornerRadius(5)
-                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(isSelected ? amber : borderDark, lineWidth: 1))
+        let anyChannelSoloed = audio.channels.contains(where: { $0.isSoloed })
+        let anyChannelMuted = audio.channels.contains(where: { $0.isMuted })
+
+        return VStack(spacing: 6) {
+            VStack(spacing: 6) {
+                Button(action: {
+                    showTagsDropdown = false
+                    showAuditionManager = true
+                }) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "square.grid.3x3.fill")
+                            .font(.system(size: 13))
+                            .foregroundColor(amber)
+                        Text("AUDITION")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.white)
+                            .tracking(1.0)
+                        Spacer(minLength: 2)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(amber.opacity(0.9))
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, minHeight: 34)
+                    .background(Color(red: 0.20, green: 0.15, blue: 0.09))
+                    .cornerRadius(6)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(amber.opacity(0.85), lineWidth: 1.2)
+                    )
+                }
+
+                HStack(spacing: 4) {
+                    ForEach(AuditionSlot.allCases) { slot in
+                        let isSelected = audio.globalAuditionSlot == slot
+                        Button(action: { audio.setGlobalAuditionSlot(slot) }) {
+                            Text(slot.label)
+                                .font(.system(size: slot == .main ? 10 : 12, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .foregroundColor(isSelected ? .black : .white.opacity(0.85))
+                                .frame(maxWidth: .infinity, minHeight: 30)
+                                .background(isSelected ? amber : Color(red: 0.17, green: 0.18, blue: 0.21))
+                                .cornerRadius(5)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .stroke(isSelected ? amber : borderDark, lineWidth: 1)
+                                )
+                        }
+                    }
                 }
             }
-            .padding(5)
+            .padding(6)
             .background(panelDark)
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
@@ -426,139 +586,221 @@ struct ConstellationBrowserView: View {
             }
             .frame(maxHeight: .infinity)
 
-            HStack(spacing: 6) {
-                Button {
-                    showFolderPicker = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 10.5, weight: .heavy))
-                        Text("Link Folder")
-                            .font(.system(size: 11, weight: .bold))
-                            .lineLimit(1)
-                    }
-                    .foregroundColor(.white.opacity(0.9))
-                    .frame(maxWidth: .infinity, minHeight: 34)
-                    .background(cardDark)
-                    .cornerRadius(7)
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
+            HStack(spacing: 5) {
+                HoldModifierButton(
+                    title: "SOLO",
+                    isHeld: $isChannelSoloHeld,
+                    hasActiveTargets: anyChannelSoloed,
+                    activeColor: theme.soloAmber,
+                    compact: false
+                )
+                .frame(height: 38)
 
-                Button {
-                    showSettingsSheet = true
-                } label: {
-                    Image(systemName: "wrench.and.screwdriver")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.85))
-                        .frame(width: 34, height: 34)
-                        .background(cardDark)
-                        .cornerRadius(7)
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
+                HoldModifierButton(
+                    title: "MUTE",
+                    isHeld: $isChannelMuteHeld,
+                    hasActiveTargets: anyChannelMuted,
+                    activeColor: theme.muteRed,
+                    compact: false
+                )
+                .frame(height: 38)
             }
         }
     }
 
     private func bankPill(_ title: String, bank: Int) -> some View {
         let isSelected = audio.selectedBank == bank
-        return Button {
-            audio.selectBank(bank, autoSelectChannel: true)
-        } label: {
+        let isHoldingModifier = isChannelSoloHeld || isChannelMuteHeld
+        return Button(action: {
+            audio.selectBank(bank, autoSelectChannel: !isHoldingModifier)
+        }) {
             Text(title)
-                .font(.system(size: 10.5, weight: .bold))
+                .font(.system(size: 11, weight: .bold))
                 .foregroundColor(isSelected ? .black : .gray)
-                .frame(maxWidth: .infinity, minHeight: 26)
+                .frame(maxWidth: .infinity, minHeight: 28)
                 .background(isSelected ? amber : panelDark)
                 .cornerRadius(6)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(isSelected ? amber : borderDark, lineWidth: 1))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isSelected ? amber : borderDark, lineWidth: 1)
+                )
         }
-        .buttonStyle(.plain)
     }
 
     private func browserChannelRow(idx: Int) -> some View {
         let ch = audio.channels[idx]
+        let slotData = ch.slots[sIdx]
         let isSelected = (audio.selectedChannelId == idx)
-        let isFlashing = audio.activePads.contains(idx)
+        let isTriggered = audio.activePads.contains(idx)
+        let activeCount = slotData.activeLayerCount
+
+        let modifierActive = isChannelSoloHeld || isChannelMuteHeld
+        let borderColor: Color = {
+            if isChannelMuteHeld {
+                return ch.isMuted ? theme.muteRed : theme.muteRed.opacity(0.45)
+            }
+            if isChannelSoloHeld {
+                return ch.isSoloed ? theme.soloAmber : theme.soloAmber.opacity(0.45)
+            }
+            return isSelected ? amber : borderDark
+        }()
+
+        let fillColor: Color = {
+            if isChannelMuteHeld && ch.isMuted {
+                return theme.muteRed.opacity(0.20)
+            }
+            if isChannelSoloHeld && ch.isSoloed {
+                return theme.soloAmber.opacity(0.20)
+            }
+            if isTriggered {
+                return amber.opacity(0.28)
+            }
+            return isSelected ? Color(red: 0.18, green: 0.15, blue: 0.11) : panelDark
+        }()
 
         return HStack(spacing: 6) {
-            Text("\(idx + 1)")
-                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                .foregroundColor(isSelected ? amber : .gray)
-                .frame(width: 16, alignment: .leading)
-
-            Text(ch.name)
-                .font(.system(size: 11.5, weight: .bold))
-                .foregroundColor(ch.isMuted ? .gray : .white)
-                .lineLimit(1)
-
+            VStack(alignment: .leading, spacing: 1) {
+                Text(ch.name)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor((ch.isMuted || activeCount == 0) ? .gray : .white)
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text("CH \(idx + 1)")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(.gray)
+                    if slotData.activeLayerIndex == -1 && slotData.layerPlayMode != .stack {
+                        Text(slotData.layerPlayMode.shortLabel)
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundColor(cyan)
+                    }
+                    if ch.isSoloed {
+                        Text("S")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 3)
+                            .background(theme.soloAmber)
+                            .cornerRadius(2)
+                    }
+                    if ch.isMuted {
+                        Text("M")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 3)
+                            .background(theme.muteRed.opacity(0.9))
+                            .cornerRadius(2)
+                    }
+                }
+            }
             Spacer(minLength: 4)
-
             ChannelPadVUMeter(
                 meters: audio.meters,
                 channelIndex: idx,
                 accentColor: ch.isMuted ? Color.gray.opacity(0.4) : Color(hex: ch.colorHex)
             )
-            .frame(width: 7, height: 24)
+            .frame(width: 8, height: 26)
         }
         .padding(.horizontal, 9)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            isFlashing
-                ? amber.opacity(0.28)
-                : (isSelected ? Color(red: 0.18, green: 0.15, blue: 0.11) : panelDark)
-        )
+        .background(fillColor)
         .cornerRadius(6)
         .overlay(
             RoundedRectangle(cornerRadius: 6)
-                .stroke(isSelected ? amber : borderDark, lineWidth: isSelected ? 1.4 : 1)
+                .stroke(borderColor, lineWidth: (isSelected || modifierActive) ? 1.4 : 1)
         )
         .overlay(
             TouchDownOverlay(
                 onTouchDown: {
-                    audio.triggerChannel(idx)
-                    if audio.selectedChannelId != idx {
-                        audio.selectChannel(idx)
+                    if isChannelSoloHeld {
+                        audio.toggleChannelSolo(channelIndex: idx)
+                    } else if isChannelMuteHeld {
+                        audio.toggleChannelMute(channelIndex: idx)
+                    } else {
+                        audio.triggerChannel(idx)
+                        if audio.selectedChannelId != idx {
+                            audio.selectChannel(idx)
+                        }
                     }
                 },
                 onTouchUp: {
-                    audio.releaseChannel(idx)
+                    if !isChannelSoloHeld && !isChannelMuteHeld {
+                        audio.releaseChannel(idx)
+                    }
                 }
             )
         )
     }
 
-    // MARK: - Center Stage Router (One-Shots: Constellation / Files / Tags | Drum Kits: Files / Tags Only)
+    // MARK: - Inline DRUM KITS / ONE-SHOTS Switcher (Placed Directly Below Search Bar in FILES, Compact Pill on CONSTELLATION)
+
+    func libraryTypeSwitcher(compact: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            ForEach(BrowserLibraryTab.allCases) { tab in
+                let isOn = (activeTab == tab)
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        activeTab = tab
+                        if tab == .drumKits {
+                            centerMode = .files
+                        }
+                    }
+                } label: {
+                    Text(tab.rawValue)
+                        .font(.system(size: compact ? 9.5 : 10.5, weight: .heavy, design: .rounded))
+                        .tracking(0.5)
+                        .lineLimit(1)
+                        .foregroundColor(isOn ? .black : .white.opacity(0.76))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: compact ? 24 : 28)
+                        .background(isOn ? amber : Color.clear)
+                        .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .frame(width: compact ? 186 : 244)
+        .background(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(compact ? 0.90 : 1.0))
+        .cornerRadius(7)
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
+    }
+
+    // MARK: - Center Stage Router (One-Shots: Constellation / Files | Drum Kits: Files Only)
 
     private var centerBrowserStage: some View {
         ZStack {
             switch centerMode {
             case .constellation:
                 if activeTab == .oneShots {
-                    ConstellationStarfieldView(
-                        samples: filteredOneShots,
-                        libraryRevision: library.libraryRevision,
-                        selectedSample: selectedSample,
-                        focusedGalaxy: $focusedGalaxy,
-                        isUniverseMode: $isUniverseMode,
-                        viewStyle: viewStyleBinding,
-                        gyroEnabled: gyroEnabled,
-                        sunPulseTrigger: sunPulseTrigger,
-                        hasLinkedFolders: !library.linkedFolders.isEmpty,
-                        isScanning: library.isScanning,
-                        scanProgress: library.scanProgress,
-                        scanStatusText: library.scanStatusText,
-                        onAuditionSample: { sample, force in
-                            auditionOneShot(sample, forcePlay: force)
-                        },
-                        onTriggerSunRandom: {
-                            triggerRandomSelection()
-                        },
-                        onRequestLinkFolder: {
-                            showFolderPicker = true
-                        }
-                    )
+                    ZStack(alignment: .topLeading) {
+                        ConstellationStarfieldView(
+                            samples: filteredOneShots,
+                            libraryRevision: library.libraryRevision,
+                            selectedSample: selectedSample,
+                            focusedGalaxy: $focusedGalaxy,
+                            isUniverseMode: $isUniverseMode,
+                            viewStyle: viewStyleBinding,
+                            gyroEnabled: gyroEnabled,
+                            sunPulseTrigger: sunPulseTrigger,
+                            hasLinkedFolders: !library.linkedFolders.isEmpty,
+                            isScanning: library.isScanning,
+                            scanProgress: library.scanProgress,
+                            scanStatusText: library.scanStatusText,
+                            onAuditionSample: { sample, force in
+                                auditionOneShot(sample, forcePlay: force)
+                            },
+                            onTriggerSunRandom: {
+                                triggerRandomSelection()
+                            },
+                            onRequestLinkFolder: {
+                                showFolderPicker = true
+                            }
+                        )
+
+                        // Quick tab switcher tucked neatly under UNIVERSE so Drum Kits is always 1 tap away
+                        libraryTypeSwitcher(compact: true)
+                            .padding(.leading, 10)
+                            .padding(.top, 46)
+                    }
                 } else {
                     drumKitFilesBrowserView
                 }
@@ -568,12 +810,6 @@ struct ConstellationBrowserView: View {
                 } else {
                     drumKitFilesBrowserView
                 }
-            case .tags:
-                if activeTab == .oneShots {
-                    oneShotTagsManagerView
-                } else {
-                    drumKitTagsManagerView
-                }
             }
         }
         .background(panelDark)
@@ -582,7 +818,7 @@ struct ConstellationBrowserView: View {
         .clipped()
     }
 
-    // MARK: - Bottom Target Layers Card + Overhauled Preview & Load Card
+    // MARK: - Bottom Target Layers Card + Preview & Load Card
 
     private var bottomTargetAndPreviewRow: some View {
         HStack(spacing: 10) {
@@ -688,7 +924,7 @@ struct ConstellationBrowserView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderDark, lineWidth: 1))
     }
 
-    // MARK: - Overhauled PREVIEW & LOAD Card (AHD Swap + Wider FLAT + Shortened LOAD + Slide-Over FX Drawer)
+    // MARK: - PREVIEW & LOAD Card
 
     private var oneShotPreviewAndLoadCard: some View {
         let s = previewBus.settings
@@ -1164,9 +1400,273 @@ struct ConstellationBrowserView: View {
     }
 }
 
-// MARK: - ConstellationBrowserView Extension (Drum Kit Panel, Files, 2D Inspect, Tags & Actions)
+// MARK: - ConstellationBrowserView Extension (Drum Kit Panel, Files, 2D Inspect, Floating Tags Dropdown & Actions)
 
 extension ConstellationBrowserView {
+
+    // MARK: - Floating TAGS Dropdown Overlay (Sits Over Current Page — Dismiss via OK or Tap Outside)
+
+    func tagsDropdownOverlayPanel(pointerX: CGFloat, panelWidth: CGFloat) -> some View {
+        let pointerH: CGFloat = 9
+        let bubble = BrowserCalloutBubbleShape(pointerX: pointerX, pointerWidth: 18, pointerHeight: pointerH, cornerRadius: 11)
+        let accent = activeTab == .oneShots ? cyan : amber
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "tag.fill")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundColor(accent)
+
+                Text(activeTab == .oneShots ? "FILTER ONE-SHOT TAGS" : "FILTER DRUM KIT TAGS")
+                    .font(.system(size: 12, weight: .heavy, design: .rounded))
+                    .tracking(0.6)
+                    .foregroundColor(.white)
+
+                if activeFilterTagCount > 0 {
+                    Text("\(activeFilterTagCount) ACTIVE")
+                        .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(accent)
+                        .cornerRadius(4)
+                }
+
+                Spacer()
+
+                if activeFilterTagCount > 0 {
+                    Button {
+                        if activeTab == .oneShots {
+                            selectedAutoTags.removeAll()
+                            selectedUserTags.removeAll()
+                        } else {
+                            selectedKitTags.removeAll()
+                        }
+                    } label: {
+                        Text("CLEAR ALL")
+                            .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.86))
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(cardDark)
+                            .cornerRadius(6)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        showTagsDropdown = false
+                    }
+                } label: {
+                    Text("OK")
+                        .font(.system(size: 11.5, weight: .heavy, design: .rounded))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 18)
+                        .frame(height: 28)
+                        .background(amber)
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider().background(borderDark)
+
+            ScrollView {
+                if activeTab == .oneShots {
+                    oneShotTagsDropdownContent
+                } else {
+                    drumKitTagsDropdownContent
+                }
+            }
+            .frame(maxHeight: 370)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 14)
+        .padding(.top, 12 + pointerH)
+        .frame(width: panelWidth, alignment: .topLeading)
+        .background(
+            bubble
+                .fill(panelDark)
+                .shadow(color: Color.black.opacity(0.72), radius: 22, x: 0, y: 10)
+        )
+        .overlay(
+            bubble
+                .stroke(accent.opacity(0.55), lineWidth: 1.25)
+        )
+    }
+
+    private var oneShotTagsDropdownContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(AcousticTagCategory.allCases) { category in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(category.rawValue)
+                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                        .foregroundColor(cyan)
+
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], spacing: 6) {
+                        ForEach(AcousticTag.tags(in: category)) { tag in
+                            let isOn = selectedAutoTags.contains(tag)
+                            Button {
+                                if isOn { selectedAutoTags.remove(tag) }
+                                else { selectedAutoTags.insert(tag) }
+                            } label: {
+                                Text(tag.rawValue)
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(isOn ? .black : .white.opacity(0.86))
+                                    .frame(maxWidth: .infinity, minHeight: 28)
+                                    .background(isOn ? cyan : cardDark)
+                                    .cornerRadius(14)
+                                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(cyan.opacity(isOn ? 1.0 : 0.35), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            Divider().background(borderDark)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("MY CUSTOM SAMPLE TAGS")
+                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                    .foregroundColor(amber)
+
+                HStack(spacing: 8) {
+                    TextField("Create new custom tag...", text: $newTagDraft)
+                        .font(.system(size: 12))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(Color.black.opacity(0.38))
+                        .cornerRadius(7)
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
+                        .onSubmit {
+                            if library.createCustomTag(newTagDraft) != nil { newTagDraft = "" }
+                        }
+
+                    Button("Add") {
+                        if library.createCustomTag(newTagDraft) != nil { newTagDraft = "" }
+                    }
+                    .font(.system(size: 11, weight: .heavy))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 14)
+                    .frame(height: 32)
+                    .background(amber)
+                    .cornerRadius(7)
+                }
+
+                if library.customTagCatalog.isEmpty {
+                    Text("No custom tags yet.")
+                        .font(.system(size: 11))
+                        .foregroundColor(.gray)
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 116), spacing: 6)], spacing: 6) {
+                        ForEach(library.customTagCatalog, id: \.self) { tag in
+                            let isOn = selectedUserTags.contains(tag)
+                            Button {
+                                if isOn { selectedUserTags.remove(tag) }
+                                else { selectedUserTags.insert(tag) }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(tag).lineLimit(1)
+                                    Text("(\(library.sampleCount(forUserTag: tag)))")
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .opacity(0.75)
+                                }
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(isOn ? .black : .white.opacity(0.88))
+                                .frame(maxWidth: .infinity, minHeight: 30)
+                                .padding(.horizontal, 8)
+                                .background(isOn ? amber : cardDark)
+                                .cornerRadius(15)
+                                .overlay(RoundedRectangle(cornerRadius: 15).stroke(amber.opacity(isOn ? 1.0 : 0.4), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    selectedUserTags.remove(tag)
+                                    library.deleteCustomTag(tag)
+                                } label: {
+                                    Label("Delete Tag", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.bottom, 4)
+    }
+
+    private var drumKitTagsDropdownContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                TextField("Create new kit tag (e.g. Boom Bap, Trap, Acoustic)...", text: $newTagDraft)
+                    .font(.system(size: 12))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(Color.black.opacity(0.38))
+                    .cornerRadius(7)
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
+                    .onSubmit {
+                        if audio.createKitTag(newTagDraft) != nil { newTagDraft = "" }
+                    }
+
+                Button("Add") {
+                    if audio.createKitTag(newTagDraft) != nil { newTagDraft = "" }
+                }
+                .font(.system(size: 11, weight: .heavy))
+                .foregroundColor(.black)
+                .padding(.horizontal, 14)
+                .frame(height: 32)
+                .background(amber)
+                .cornerRadius(7)
+            }
+
+            if audio.kitTagCatalog.catalogTags.isEmpty {
+                Text("No Drum Kit tags yet.")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.gray)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], spacing: 8) {
+                    ForEach(audio.kitTagCatalog.catalogTags, id: \.self) { tag in
+                        let isOn = selectedKitTags.contains(tag)
+                        Button {
+                            if isOn { selectedKitTags.remove(tag) }
+                            else { selectedKitTags.insert(tag) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(tag).lineLimit(1)
+                                Text("(\(audio.kitCount(forTag: tag)))")
+                                    .font(.system(size: 9, design: .monospaced))
+                                    .opacity(0.75)
+                            }
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(isOn ? .black : .white.opacity(0.88))
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .padding(.horizontal, 8)
+                            .background(isOn ? amber : cardDark)
+                            .cornerRadius(16)
+                            .overlay(RoundedRectangle(cornerRadius: 16).stroke(amber.opacity(isOn ? 1.0 : 0.4), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                selectedKitTags.remove(tag)
+                                audio.deleteKitTag(tag)
+                            } label: {
+                                Label("Delete Kit Tag", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.bottom, 4)
+    }
 
     // MARK: - Drum Kit Bottom Action Card (Macro Load / 2D Inspect & Channel Swap)
 
@@ -1350,44 +1850,11 @@ extension ConstellationBrowserView {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderDark, lineWidth: 1))
     }
 
-    // MARK: - One-Shots FILES Browser
+    // MARK: - One-Shots FILES Browser (Search Bar + DRUM KITS / ONE-SHOTS Directly Below It)
 
     var oneShotFilesBrowserView: some View {
         let items = filteredOneShots
-        return HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("FOLDERS")
-                    .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                    .foregroundColor(.gray)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 10)
-
-                ScrollView {
-                    VStack(spacing: 4) {
-                        folderRowButton(title: "All Folders", count: library.samples.count, isSelected: selectedFolderID == nil) {
-                            selectedFolderID = nil
-                            currentSubfolderPath = ""
-                        }
-
-                        ForEach(library.linkedFolders) { folder in
-                            folderRowButton(
-                                title: folder.displayName,
-                                count: folder.sampleCount,
-                                isSelected: selectedFolderID == folder.id
-                            ) {
-                                selectedFolderID = folder.id
-                                currentSubfolderPath = ""
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                }
-            }
-            .frame(width: 196)
-            .background(Color.black.opacity(0.24))
-
-            Rectangle().fill(borderDark).frame(width: 1)
-
+        return VStack(spacing: 8) {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
@@ -1408,15 +1875,64 @@ extension ConstellationBrowserView {
                 .background(Color.black.opacity(0.35))
                 .cornerRadius(7)
                 .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
-                .padding(.horizontal, 10)
-                .padding(.top, 10)
+
+                HStack {
+                    libraryTypeSwitcher(compact: false)
+                    Spacer()
+                    Text("\(items.count) ONE-SHOTS")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.gray)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
+
+            Divider().background(borderDark)
+
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("FOLDERS")
+                        .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.gray)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 6)
+
+                    ScrollView {
+                        VStack(spacing: 4) {
+                            folderRowButton(title: "All Folders", count: library.samples.count, isSelected: selectedFolderID == nil) {
+                                selectedFolderID = nil
+                                currentSubfolderPath = ""
+                            }
+
+                            ForEach(library.linkedFolders) { folder in
+                                folderRowButton(
+                                    title: folder.displayName,
+                                    count: folder.sampleCount,
+                                    isSelected: selectedFolderID == folder.id
+                                ) {
+                                    selectedFolderID = folder.id
+                                    currentSubfolderPath = ""
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 10)
+                    }
+                }
+                .frame(width: 196)
+                .background(Color.black.opacity(0.24))
+
+                Rectangle().fill(borderDark).frame(width: 1)
 
                 if items.isEmpty {
-                    Spacer()
-                    Text("No one-shots match current filters.")
-                        .font(.system(size: 12))
-                        .foregroundColor(.gray)
-                    Spacer()
+                    VStack {
+                        Spacer()
+                        Text("No one-shots match current filters.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.gray)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 4) {
@@ -1462,7 +1978,7 @@ extension ConstellationBrowserView {
                             }
                         }
                         .padding(.horizontal, 10)
-                        .padding(.bottom, 10)
+                        .padding(.vertical, 8)
                     }
                 }
             }
@@ -1489,7 +2005,7 @@ extension ConstellationBrowserView {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Drum Kits FILES Browser (List View + Clean 2D 16-Channel Inspect Grid)
+    // MARK: - Drum Kits FILES Browser (Search Bar + DRUM KITS / ONE-SHOTS Directly Below It + 2D 16-Channel Inspect)
 
     @ViewBuilder
     var drumKitFilesBrowserView: some View {
@@ -1498,27 +2014,39 @@ extension ConstellationBrowserView {
         } else {
             let kits = filteredKits
             VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11))
-                        .foregroundColor(.gray)
-                    TextField("Search saved Drum Kits or tags...", text: $kitSearchText)
-                        .font(.system(size: 12))
-                        .foregroundColor(.white)
-                    if !kitSearchText.isEmpty {
-                        Button { kitSearchText = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundColor(.gray)
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11))
+                            .foregroundColor(.gray)
+                        TextField("Search saved Drum Kits or tags...", text: $kitSearchText)
+                            .font(.system(size: 12))
+                            .foregroundColor(.white)
+                        if !kitSearchText.isEmpty {
+                            Button { kitSearchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundColor(.gray)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(Color.black.opacity(0.35))
+                    .cornerRadius(7)
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
+
+                    HStack {
+                        libraryTypeSwitcher(compact: false)
+                        Spacer()
+                        Text("\(kits.count) SAVED KITS")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.gray)
                     }
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 32)
-                .background(Color.black.opacity(0.35))
-                .cornerRadius(7)
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
-                .padding(.horizontal, 10)
                 .padding(.top, 10)
+
+                Divider().background(borderDark)
 
                 if audio.savedKitSummaries.isEmpty {
                     Spacer()
@@ -1644,9 +2172,7 @@ extension ConstellationBrowserView {
 
                 Spacer()
 
-                Text("Tap any pad to audition · SWAP below")
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundColor(.gray)
+                libraryTypeSwitcher(compact: true)
             }
             .padding(.horizontal, 12)
             .padding(.top, 10)
@@ -1724,220 +2250,6 @@ extension ConstellationBrowserView {
             .padding(.bottom, 10)
 
             Spacer(minLength: 0)
-        }
-    }
-
-    // MARK: - One-Shots TAGS Filter & Manager
-
-    var oneShotTagsManagerView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text("FILTER BY ACOUSTIC & CUSTOM TAGS")
-                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.9))
-                    Spacer()
-                    if !selectedAutoTags.isEmpty || !selectedUserTags.isEmpty {
-                        Button("CLEAR ALL") {
-                            selectedAutoTags.removeAll()
-                            selectedUserTags.removeAll()
-                        }
-                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 10)
-                        .frame(height: 24)
-                        .background(amber)
-                        .cornerRadius(5)
-                    }
-                }
-
-                ForEach(AcousticTagCategory.allCases) { category in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(category.rawValue)
-                            .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                            .foregroundColor(cyan)
-
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], spacing: 6) {
-                            ForEach(AcousticTag.tags(in: category)) { tag in
-                                let isOn = selectedAutoTags.contains(tag)
-                                Button {
-                                    if isOn { selectedAutoTags.remove(tag) }
-                                    else { selectedAutoTags.insert(tag) }
-                                } label: {
-                                    Text(tag.rawValue)
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundColor(isOn ? .black : .white.opacity(0.86))
-                                        .frame(maxWidth: .infinity, minHeight: 28)
-                                        .background(isOn ? cyan : cardDark)
-                                        .cornerRadius(14)
-                                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(cyan.opacity(isOn ? 1.0 : 0.35), lineWidth: 1))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-
-                Divider().background(borderDark)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("MY CUSTOM SAMPLE TAGS")
-                        .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
-                        .foregroundColor(amber)
-
-                    HStack(spacing: 8) {
-                        TextField("Create new custom tag...", text: $newTagDraft)
-                            .font(.system(size: 12))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 10)
-                            .frame(height: 32)
-                            .background(Color.black.opacity(0.38))
-                            .cornerRadius(7)
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
-                            .onSubmit {
-                                if library.createCustomTag(newTagDraft) != nil { newTagDraft = "" }
-                            }
-
-                        Button("Add") {
-                            if library.createCustomTag(newTagDraft) != nil { newTagDraft = "" }
-                        }
-                        .font(.system(size: 11, weight: .heavy))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 14)
-                        .frame(height: 32)
-                        .background(amber)
-                        .cornerRadius(7)
-                    }
-
-                    if library.customTagCatalog.isEmpty {
-                        Text("No custom tags yet.")
-                            .font(.system(size: 11))
-                            .foregroundColor(.gray)
-                    } else {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 116), spacing: 6)], spacing: 6) {
-                            ForEach(library.customTagCatalog, id: \.self) { tag in
-                                let isOn = selectedUserTags.contains(tag)
-                                Button {
-                                    if isOn { selectedUserTags.remove(tag) }
-                                    else { selectedUserTags.insert(tag) }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text(tag).lineLimit(1)
-                                        Text("(\(library.sampleCount(forUserTag: tag)))")
-                                            .font(.system(size: 9, design: .monospaced))
-                                            .opacity(0.75)
-                                    }
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundColor(isOn ? .black : .white.opacity(0.88))
-                                    .frame(maxWidth: .infinity, minHeight: 30)
-                                    .padding(.horizontal, 8)
-                                    .background(isOn ? amber : cardDark)
-                                    .cornerRadius(15)
-                                    .overlay(RoundedRectangle(cornerRadius: 15).stroke(amber.opacity(isOn ? 1.0 : 0.4), lineWidth: 1))
-                                }
-                                .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button(role: .destructive) {
-                                        selectedUserTags.remove(tag)
-                                        library.deleteCustomTag(tag)
-                                    } label: {
-                                        Label("Delete Tag", systemImage: "trash")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(14)
-        }
-    }
-
-    // MARK: - Drum Kits TAGS Filter & Manager
-
-    var drumKitTagsManagerView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text("DRUM KIT TAGS")
-                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                        .foregroundColor(amber)
-                    Spacer()
-                    if !selectedKitTags.isEmpty {
-                        Button("CLEAR") { selectedKitTags.removeAll() }
-                            .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                            .foregroundColor(.black)
-                            .padding(.horizontal, 10)
-                            .frame(height: 24)
-                            .background(amber)
-                            .cornerRadius(5)
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    TextField("Create new kit tag (e.g. Boom Bap, Trap, Acoustic)...", text: $newTagDraft)
-                        .font(.system(size: 12))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 10)
-                        .frame(height: 32)
-                        .background(Color.black.opacity(0.38))
-                        .cornerRadius(7)
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
-                        .onSubmit {
-                            if audio.createKitTag(newTagDraft) != nil { newTagDraft = "" }
-                        }
-
-                    Button("Add") {
-                        if audio.createKitTag(newTagDraft) != nil { newTagDraft = "" }
-                    }
-                    .font(.system(size: 11, weight: .heavy))
-                    .foregroundColor(.black)
-                    .padding(.horizontal, 14)
-                    .frame(height: 32)
-                    .background(amber)
-                    .cornerRadius(7)
-                }
-
-                if audio.kitTagCatalog.catalogTags.isEmpty {
-                    Text("No Drum Kit tags yet.")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.gray)
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], spacing: 8) {
-                        ForEach(audio.kitTagCatalog.catalogTags, id: \.self) { tag in
-                            let isOn = selectedKitTags.contains(tag)
-                            Button {
-                                if isOn { selectedKitTags.remove(tag) }
-                                else { selectedKitTags.insert(tag) }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(tag).lineLimit(1)
-                                    Text("(\(audio.kitCount(forTag: tag)))")
-                                        .font(.system(size: 9, design: .monospaced))
-                                        .opacity(0.75)
-                                }
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(isOn ? .black : .white.opacity(0.88))
-                                .frame(maxWidth: .infinity, minHeight: 32)
-                                .padding(.horizontal, 8)
-                                .background(isOn ? amber : cardDark)
-                                .cornerRadius(16)
-                                .overlay(RoundedRectangle(cornerRadius: 16).stroke(amber.opacity(isOn ? 1.0 : 0.4), lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button(role: .destructive) {
-                                    selectedKitTags.remove(tag)
-                                    audio.deleteKitTag(tag)
-                                } label: {
-                                    Label("Delete Kit Tag", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(14)
         }
     }
 
@@ -2029,6 +2341,62 @@ extension ConstellationBrowserView {
         previewBus.stop()
         inspectedKit = nil
         inspectedKitState = nil
+    }
+}
+
+// MARK: - Callout Bubble Shape for Floating TAGS Dropdown
+
+private struct BrowserCalloutBubbleShape: Shape {
+    var pointerX: CGFloat
+    var pointerWidth: CGFloat = 18
+    var pointerHeight: CGFloat = 9
+    var cornerRadius: CGFloat = 11
+
+    func path(in rect: CGRect) -> Path {
+        let r = min(cornerRadius, min(rect.width * 0.5, (rect.height - pointerHeight) * 0.5))
+        let halfW = pointerWidth * 0.5
+        let clampedX = min(max(pointerX, r + halfW + 4), rect.width - r - halfW - 4)
+        let topY = pointerHeight
+
+        var p = Path()
+        p.move(to: CGPoint(x: r, y: topY))
+        p.addLine(to: CGPoint(x: clampedX - halfW, y: topY))
+        p.addLine(to: CGPoint(x: clampedX, y: 0))
+        p.addLine(to: CGPoint(x: clampedX + halfW, y: topY))
+        p.addLine(to: CGPoint(x: rect.width - r, y: topY))
+        p.addArc(
+            center: CGPoint(x: rect.width - r, y: topY + r),
+            radius: r,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(0),
+            clockwise: false
+        )
+        p.addLine(to: CGPoint(x: rect.width, y: rect.height - r))
+        p.addArc(
+            center: CGPoint(x: rect.width - r, y: rect.height - r),
+            radius: r,
+            startAngle: .degrees(0),
+            endAngle: .degrees(90),
+            clockwise: false
+        )
+        p.addLine(to: CGPoint(x: r, y: rect.height))
+        p.addArc(
+            center: CGPoint(x: r, y: rect.height - r),
+            radius: r,
+            startAngle: .degrees(90),
+            endAngle: .degrees(180),
+            clockwise: false
+        )
+        p.addLine(to: CGPoint(x: 0, y: topY + r))
+        p.addArc(
+            center: CGPoint(x: r, y: topY + r),
+            radius: r,
+            startAngle: .degrees(180),
+            endAngle: .degrees(270),
+            clockwise: false
+        )
+        p.closeSubpath()
+        return p
     }
 }
 
