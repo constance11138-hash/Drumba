@@ -1,12 +1,21 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Anchor Key for Pixel-Exact Options Callout Alignment
+// MARK: - Anchor Preference Key for Options Callout & Live Left-Sidebar Cutout
 
-private struct OptionsButtonBoundsKey: PreferenceKey {
-    static var defaultValue: Anchor<CGRect>? = nil
-    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
-        value = nextValue() ?? value
+private struct EditOverlayAnchors {
+    var optionsButton: Anchor<CGRect>? = nil
+    var slotButtons: Anchor<CGRect>? = nil
+    var bankAndChannels: Anchor<CGRect>? = nil
+}
+
+private struct EditOverlayAnchorsKey: PreferenceKey {
+    static var defaultValue = EditOverlayAnchors()
+    static func reduce(value: inout EditOverlayAnchors, nextValue: () -> EditOverlayAnchors) {
+        let next = nextValue()
+        if let o = next.optionsButton { value.optionsButton = o }
+        if let s = next.slotButtons { value.slotButtons = s }
+        if let b = next.bankAndChannels { value.bankAndChannels = b }
     }
 }
 
@@ -21,6 +30,7 @@ struct InstrumentView: View {
     @StateObject private var sampleLibrary = SampleLibraryManager()
 
     @State private var showFileImporter = false
+    @State private var showAuditionFileImporter = false
     @State private var importTarget: ImportTarget? = nil
     @State private var showVelocityZonesSheet = false
     @State private var showAuditionManager = false
@@ -87,6 +97,16 @@ struct InstrumentView: View {
         timeStretchEnabledKeys.contains(currentTimeStretchKey)
     }
 
+    private var dismissScrimRect: some View {
+        Color.black.opacity(0.28)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeOut(duration: 0.12)) {
+                    showOptionsPopover = false
+                }
+            }
+    }
+
     var body: some View {
         ZStack {
             if !audio.channels.isEmpty {
@@ -103,26 +123,7 @@ struct InstrumentView: View {
                 .padding(.horizontal, 10)
                 .padding(.top, 8)
                 .padding(.bottom, 10)
-                .blur(radius: (showAuditionManager || showSoundBrowser) ? 2 : 0)
-            }
-
-            if showAuditionManager {
-                AuditionManagerOverlay(
-                    audio: audio,
-                    amber: amber,
-                    panelDark: panelDark,
-                    cardDark: cardDark,
-                    borderDark: borderDark,
-                    onRequestImport: { target in
-                        importTarget = target
-                        showFileImporter = true
-                    },
-                    onClose: {
-                        audio.syncAllGraphsToGlobalSlot()
-                        showAuditionManager = false
-                    }
-                )
-                .transition(.opacity)
+                .blur(radius: showSoundBrowser ? 2 : 0)
             }
 
             if showSoundBrowser {
@@ -140,24 +141,63 @@ struct InstrumentView: View {
                 .transition(.opacity)
             }
         }
-        .overlayPreferenceValue(OptionsButtonBoundsKey.self) { anchor in
-            if showOptionsPopover, !audio.channels.isEmpty, let anchor {
+        .overlayPreferenceValue(EditOverlayAnchorsKey.self) { anchors in
+            if showOptionsPopover, !audio.channels.isEmpty, let optAnchor = anchors.optionsButton {
                 GeometryReader { proxy in
-                    let btnRect = proxy[anchor]
-                    let panelW = min(740, max(540, proxy.size.width - 36))
-                    let panelLeft = max(12, btnRect.maxX - panelW)
+                    let btnRect = proxy[optAnchor]
+                    let liveRect: CGRect = {
+                        var combined: CGRect? = nil
+                        if let sAnchor = anchors.slotButtons {
+                            combined = proxy[sAnchor].insetBy(dx: -6, dy: -4)
+                        }
+                        if let bAnchor = anchors.bankAndChannels {
+                            let br = proxy[bAnchor]
+                            combined = combined?.union(br) ?? br
+                        }
+                        return combined ?? .zero
+                    }()
+
+                    let minPanelLeft = liveRect.width > 0 ? (liveRect.maxX + 10) : 12
+                    let maxPanelW = max(480, proxy.size.width - minPanelLeft - 12)
+                    let panelW = min(740, maxPanelW)
+                    let panelLeft = max(minPanelLeft, btnRect.maxX - panelW)
                     let panelTop = btnRect.maxY + 3
                     let pointerX = btnRect.midX - panelLeft
 
                     ZStack(alignment: .topLeading) {
-                        Color.black.opacity(0.28)
-                            .ignoresSafeArea()
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                withAnimation(.easeOut(duration: 0.12)) {
-                                    showOptionsPopover = false
-                                }
+                        // 4-part dismiss scrim leaves MAIN/A/B/C, BANK 1/2, and CH 1–8 completely live & touch-through
+                        if liveRect.width > 1 && liveRect.height > 1 {
+                            let topH = max(0, liveRect.minY)
+                            if topH > 0 {
+                                dismissScrimRect
+                                    .frame(width: proxy.size.width, height: topH)
+                                    .position(x: proxy.size.width * 0.5, y: topH * 0.5)
                             }
+
+                            let bottomH = max(0, proxy.size.height - liveRect.maxY)
+                            if bottomH > 0 {
+                                dismissScrimRect
+                                    .frame(width: proxy.size.width, height: bottomH)
+                                    .position(x: proxy.size.width * 0.5, y: liveRect.maxY + bottomH * 0.5)
+                            }
+
+                            let leftW = max(0, liveRect.minX)
+                            if leftW > 0 {
+                                dismissScrimRect
+                                    .frame(width: leftW, height: liveRect.height)
+                                    .position(x: leftW * 0.5, y: liveRect.midY)
+                            }
+
+                            let rightW = max(0, proxy.size.width - liveRect.maxX)
+                            if rightW > 0 {
+                                dismissScrimRect
+                                    .frame(width: rightW, height: liveRect.height)
+                                    .position(x: liveRect.maxX + rightW * 0.5, y: liveRect.midY)
+                            }
+                        } else {
+                            dismissScrimRect
+                                .ignoresSafeArea()
+                        }
 
                         WaveformOptionsCalloutPanel(
                             audio: audio,
@@ -184,27 +224,35 @@ struct InstrumentView: View {
                 .transition(.opacity)
             }
         }
+        .fullScreenCover(isPresented: $showAuditionManager) {
+            AuditionManagerOverlay(
+                audio: audio,
+                amber: amber,
+                panelDark: panelDark,
+                cardDark: cardDark,
+                borderDark: borderDark,
+                onRequestImport: { target in
+                    importTarget = target
+                    showAuditionFileImporter = true
+                },
+                onClose: {
+                    audio.syncAllGraphsToGlobalSlot()
+                    showAuditionManager = false
+                }
+            )
+            .fileImporter(
+                isPresented: $showAuditionFileImporter,
+                allowedContentTypes: [.audio]
+            ) { result in
+                handleAudioImportResult(result)
+            }
+            .preferredColorScheme(.dark)
+        }
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: [.audio]
         ) { result in
-            guard let target = importTarget else { return }
-            switch result {
-            case .success(let url):
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer {
-                    if accessing { url.stopAccessingSecurityScopedResource() }
-                }
-                audio.loadWavFile(
-                    at: url,
-                    toChannel: target.channelIndex,
-                    slot: target.slot,
-                    layer: target.layerIndex
-                )
-            case .failure(let error):
-                audio.reportError("Import error: \(error.localizedDescription)")
-            }
-            importTarget = nil
+            handleAudioImportResult(result)
         }
         .sheet(isPresented: $showVelocityZonesSheet) {
             VelocityZonesSheet(audio: audio, channelIndex: chIdx, slot: activeSlot, amber: amber)
@@ -240,6 +288,26 @@ struct InstrumentView: View {
         }
     }
 
+    private func handleAudioImportResult(_ result: Result<URL, Error>) {
+        guard let target = importTarget else { return }
+        switch result {
+        case .success(let url):
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessing { url.stopAccessingSecurityScopedResource() }
+            }
+            audio.loadWavFile(
+                at: url,
+                toChannel: target.channelIndex,
+                slot: target.slot,
+                layer: target.layerIndex
+            )
+        case .failure(let error):
+            audio.reportError("Import error: \(error.localizedDescription)")
+        }
+        importTarget = nil
+    }
+
     private func commitChannelRename() {
         audio.renameChannel(channelRenameDraft, channelIndex: chIdx)
     }
@@ -262,9 +330,7 @@ struct InstrumentView: View {
             VStack(spacing: 6) {
                 Button(action: {
                     showOptionsPopover = false
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        showAuditionManager = true
-                    }
+                    showAuditionManager = true
                 }) {
                     HStack(spacing: 7) {
                         Image(systemName: "square.grid.3x3.fill")
@@ -308,25 +374,34 @@ struct InstrumentView: View {
                         }
                     }
                 }
+                .transformAnchorPreference(key: EditOverlayAnchorsKey.self, value: .bounds) { value, anchor in
+                    value.slotButtons = anchor
+                }
             }
             .padding(6)
             .background(panelDark)
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderDark, lineWidth: 1))
 
-            HStack(spacing: 4) {
-                bankButton(title: "BANK 1", bank: 0)
-                bankButton(title: "BANK 2", bank: 1)
-            }
+            VStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    bankButton(title: "BANK 1", bank: 0)
+                    bankButton(title: "BANK 2", bank: 1)
+                }
 
-            VStack(spacing: 4) {
-                ForEach((audio.selectedBank * 8)..<(audio.selectedBank * 8 + 8), id: \.self) { idx in
-                    if idx < audio.channels.count {
-                        laneRow(idx: idx)
+                VStack(spacing: 4) {
+                    ForEach((audio.selectedBank * 8)..<(audio.selectedBank * 8 + 8), id: \.self) { idx in
+                        if idx < audio.channels.count {
+                            laneRow(idx: idx)
+                        }
                     }
                 }
+                .frame(maxHeight: .infinity)
             }
             .frame(maxHeight: .infinity)
+            .transformAnchorPreference(key: EditOverlayAnchorsKey.self, value: .bounds) { value, anchor in
+                value.bankAndChannels = anchor
+            }
 
             HStack(spacing: 5) {
                 HoldModifierButton(
@@ -694,7 +769,7 @@ struct InstrumentView: View {
         }
     }
 
-    // MARK: - Waveform Header Strip (Tap-to-Rename + Zero-Shift Locked Positions + Anchored Horizontal Options Menu)
+    // MARK: - Waveform Header Strip (Tap-to-Rename + Matched 12pt Bold Gain Label + Anchored Horizontal Options Menu)
 
     private var layerHeaderStrip: some View {
         let ch = audio.channels[chIdx]
@@ -762,13 +837,13 @@ struct InstrumentView: View {
 
             Spacer(minLength: 4)
 
-            // 2. Fixed-Width Gain Cluster (Title, Slider & Readout Never Shift Between ALL and L1–L4)
+            // 2. Fixed-Width Gain Cluster (Font Matched 1:1 to CH X: NAME Title — Original Colors Preserved)
             HStack(spacing: 7) {
                 Text(gainTitle)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(isAllMode ? cyan.opacity(0.9) : Color.gray)
                     .lineLimit(1)
-                    .frame(width: 56, alignment: .trailing)
+                    .frame(width: 68, alignment: .trailing)
 
                 DrumbaAccentSlider(
                     value: Double(currentGainDb),
@@ -914,12 +989,14 @@ struct InstrumentView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .anchorPreference(key: OptionsButtonBoundsKey.self, value: .bounds) { $0 }
+                .transformAnchorPreference(key: EditOverlayAnchorsKey.self, value: .bounds) { value, anchor in
+                    value.optionsButton = anchor
+                }
             }
         }
     }
 
-    // MARK: - Bottom Bar: Raised/Elongated ALL / 1–4 / M / S + 500Hz–1kHz Aligned PRE-EQ & Matched PAN + Quality
+    // MARK: - Bottom Bar: Raised/Elongated ALL / 1–4 / M / S + 500Hz–1kHz Aligned PRE-EQ & Matched PAN + Quality (72×32 = FREEZE)
 
     private var modeAndLayersStrip: some View {
         let ch = audio.channels[chIdx]
@@ -1081,16 +1158,17 @@ struct InstrumentView: View {
 
                 Spacer(minLength: 8)
 
+                // Matched 72×32 dimensions to align cleanly with FREEZE above
                 Button(action: {}) {
                     Text("Quality")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.8))
-                        .padding(.horizontal, 12)
-                        .frame(height: 38)
+                        .foregroundColor(.white.opacity(0.84))
+                        .frame(width: 72, height: 32)
                         .background(cardDark)
                         .cornerRadius(6)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(borderDark, lineWidth: 1))
                 }
+                .buttonStyle(.plain)
             }
             .frame(width: w, height: 63, alignment: .leading)
         }
@@ -1741,7 +1819,7 @@ private struct CalloutBubbleShape: Shape {
     }
 }
 
-// MARK: - Horizontal 3-Column Channel Options Callout (No Scrolling, Right-Edge Aligned to Options)
+// MARK: - Horizontal 3-Column Channel Options Callout (Live Updates Across Channel / Bank / Slot Switches)
 
 private struct WaveformOptionsCalloutPanel: View {
     @ObservedObject var audio: AudioEngine
@@ -1772,9 +1850,10 @@ private struct WaveformOptionsCalloutPanel: View {
                     .tracking(0.8)
                     .foregroundColor(.white)
 
-                Text("CH \(channelIndex + 1) · \(slot.label)")
+                Text("CH \(channelIndex + 1) · \(ch.name) · \(slot.label)")
                     .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
                     .foregroundColor(.black)
+                    .lineLimit(1)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(scopeAccent)
