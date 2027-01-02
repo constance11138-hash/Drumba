@@ -25,7 +25,7 @@ struct ConstellationBrowserView: View {
     @Binding var activeTab: BrowserLibraryTab
     let onClose: () -> Void
 
-    @AppStorage("drumba.constellation.viewStyle.v2") private var storedViewStyleRaw: String = ConstellationViewStyle.hd.rawValue
+    @AppStorage("drumba.constellation.viewStyle.v3") private var storedViewStyleRaw: String = ConstellationViewStyle.hd.rawValue
     @AppStorage("drumba.constellation.gyroEnabled") private var gyroEnabled: Bool = true
 
     // Center navigation & Universe state
@@ -1161,6 +1161,7 @@ struct ConstellationBrowserView: View {
         }
     }
 }
+
 // MARK: - ConstellationBrowserView Extension (Drum Kit Panel, Files, Tags & Actions)
 
 extension ConstellationBrowserView {

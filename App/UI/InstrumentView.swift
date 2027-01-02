@@ -1,6 +1,15 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+// MARK: - Anchor Key for Pixel-Exact Options Callout Alignment
+
+private struct OptionsButtonBoundsKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
 // MARK: - Reusable Instrument Interface (Shared by Standalone App & Future AUv3)
 
 struct InstrumentView: View {
@@ -22,7 +31,7 @@ struct InstrumentView: View {
     @State private var showRenameChannelAlert = false
     @State private var channelRenameDraft = ""
 
-    // Custom themed dropdown popover state
+    // Custom themed dropdown state
     @State private var showCopyPastePopover = false
     @State private var showOptionsPopover = false
     @State private var showVelocityPopover = false
@@ -131,6 +140,50 @@ struct InstrumentView: View {
                 .transition(.opacity)
             }
         }
+        .overlayPreferenceValue(OptionsButtonBoundsKey.self) { anchor in
+            if showOptionsPopover, !audio.channels.isEmpty, let anchor {
+                GeometryReader { proxy in
+                    let btnRect = proxy[anchor]
+                    let panelW = min(740, max(540, proxy.size.width - 36))
+                    let panelLeft = max(12, btnRect.maxX - panelW)
+                    let panelTop = btnRect.maxY + 3
+                    let pointerX = btnRect.midX - panelLeft
+
+                    ZStack(alignment: .topLeading) {
+                        Color.black.opacity(0.28)
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.easeOut(duration: 0.12)) {
+                                    showOptionsPopover = false
+                                }
+                            }
+
+                        WaveformOptionsCalloutPanel(
+                            audio: audio,
+                            channelIndex: chIdx,
+                            slot: activeSlot,
+                            isAllMode: isAllMode,
+                            amber: amber,
+                            cyan: cyan,
+                            scopeAccent: scopeAccent,
+                            pointerX: pointerX,
+                            panelWidth: panelW,
+                            onEditVelocityZones: {
+                                presentVelocityZonesAfterPopoverDismiss()
+                            },
+                            onDismiss: {
+                                withAnimation(.easeOut(duration: 0.12)) {
+                                    showOptionsPopover = false
+                                }
+                            }
+                        )
+                        .offset(x: panelLeft, y: panelTop)
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: [.audio]
@@ -191,18 +244,10 @@ struct InstrumentView: View {
         audio.renameChannel(channelRenameDraft, channelIndex: chIdx)
     }
 
-    private func presentImportAfterPopoverDismiss(forLayer targetLayer: Int) {
-        showOptionsPopover = false
-        importTarget = ImportTarget(channelIndex: chIdx, slot: activeSlot, layerIndex: targetLayer)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            showFileImporter = true
-        }
-    }
-
     private func presentVelocityZonesAfterPopoverDismiss() {
         showOptionsPopover = false
         showVelocityPopover = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
             showVelocityZonesSheet = true
         }
     }
@@ -216,6 +261,7 @@ struct InstrumentView: View {
         return VStack(spacing: 6) {
             VStack(spacing: 6) {
                 Button(action: {
+                    showOptionsPopover = false
                     withAnimation(.easeOut(duration: 0.15)) {
                         showAuditionManager = true
                     }
@@ -426,7 +472,7 @@ struct InstrumentView: View {
         )
     }
 
-    // MARK: - Center Panel (Waveform / 2x2 ALL / Pre-EQ + Equal-Height Bottom Cards)
+    // MARK: - Center Panel (Top Actions + EFFECTS RACK + Waveform / 2x2 ALL / Pre-EQ + Equal-Height Bottom Cards)
 
     private var centerPanel: some View {
         let ch = audio.channels[chIdx]
@@ -441,6 +487,7 @@ struct InstrumentView: View {
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     actionButton("Sounds") {
+                        showOptionsPopover = false
                         browserTab = .oneShots
                         withAnimation(.easeOut(duration: 0.15)) {
                             showSoundBrowser = true
@@ -448,11 +495,12 @@ struct InstrumentView: View {
                     }
                     copyPasteMenuButton
                     actionButton("Save") {
+                        showOptionsPopover = false
                         showSaveOneShotSheet = true
                     }
                     actionButton("Bounce") {}
 
-                    Spacer()
+                    Spacer(minLength: 8)
 
                     if let err = audio.lastError {
                         Text(err)
@@ -465,6 +513,8 @@ struct InstrumentView: View {
                             .foregroundColor(.green)
                             .lineLimit(1)
                     }
+
+                    effectsRackButton
                 }
 
                 VStack(spacing: 8) {
@@ -554,10 +604,43 @@ struct InstrumentView: View {
         }
     }
 
+    // MARK: - Standout EFFECTS RACK Button (AUDITION / LOAD Accent Style, Right-Aligned Above Options)
+
+    private var effectsRackButton: some View {
+        Button(action: {
+            showOptionsPopover = false
+        }) {
+            HStack(spacing: 8) {
+                Image(systemName: "slider.vertical.3")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(amber)
+                Text("EFFECTS RACK")
+                    .font(.system(size: 12, weight: .heavy, design: .rounded))
+                    .tracking(1.1)
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(amber.opacity(0.92))
+            }
+            .padding(.horizontal, 14)
+            .frame(width: 214, height: 34)
+            .background(Color(red: 0.20, green: 0.15, blue: 0.09))
+            .cornerRadius(7)
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(amber.opacity(0.88), lineWidth: 1.3)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: - Custom Themed Copy/Paste Dropdown Button
 
     private var copyPasteMenuButton: some View {
         Button {
+            showOptionsPopover = false
             showCopyPastePopover.toggle()
         } label: {
             HStack(spacing: 5) {
@@ -611,7 +694,7 @@ struct InstrumentView: View {
         }
     }
 
-    // MARK: - Waveform Header Strip (Tap-to-Rename + Zero-Shift Locked Positions + Custom Options Dropdown)
+    // MARK: - Waveform Header Strip (Tap-to-Rename + Zero-Shift Locked Positions + Anchored Horizontal Options Menu)
 
     private var layerHeaderStrip: some View {
         let ch = audio.channels[chIdx]
@@ -754,11 +837,12 @@ struct InstrumentView: View {
 
             Spacer(minLength: 4)
 
-            // 4. Fixed-Width Right Cluster (Reserved Custom VEL Popover + Locked Polarity Ø + Custom Options Popover)
+            // 4. Fixed-Width Right Cluster (Reserved Custom VEL Popover + Locked Polarity Ø + Anchored Options Callout)
             HStack(spacing: 6) {
                 ZStack {
                     if showVelocityChip {
                         Button {
+                            showOptionsPopover = false
                             showVelocityPopover.toggle()
                         } label: {
                             Text("VEL \(slotData.testVelocity)")
@@ -808,9 +892,11 @@ struct InstrumentView: View {
                 .buttonStyle(.plain)
                 .opacity((isAllMode || layer.isEnabled) ? 1.0 : 0.45)
 
-                // Custom Themed Options Dropdown Button
+                // Anchored Horizontal Options Dropdown Trigger
                 Button {
-                    showOptionsPopover.toggle()
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        showOptionsPopover.toggle()
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Text("Options")
@@ -828,27 +914,7 @@ struct InstrumentView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .popover(isPresented: $showOptionsPopover, arrowEdge: .top) {
-                    WaveformOptionsDropdownView(
-                        audio: audio,
-                        channelIndex: chIdx,
-                        slot: activeSlot,
-                        layerIndex: editLayerIdx,
-                        isAllMode: isAllMode,
-                        amber: amber,
-                        cyan: cyan,
-                        scopeAccent: scopeAccent,
-                        onRequestImportLayer: { targetLayer in
-                            presentImportAfterPopoverDismiss(forLayer: targetLayer)
-                        },
-                        onEditVelocityZones: {
-                            presentVelocityZonesAfterPopoverDismiss()
-                        },
-                        onDismiss: { showOptionsPopover = false }
-                    )
-                    .presentationBackground(panelDark)
-                    .preferredColorScheme(.dark)
-                }
+                .anchorPreference(key: OptionsButtonBoundsKey.self, value: .bounds) { $0 }
             }
         }
     }
@@ -1619,6 +1685,367 @@ struct InstrumentView: View {
     }
 }
 
+// MARK: - Unified Callout Bubble Shape (Seamless Upward Pointer Triangle Aligned Under Options)
+
+private struct CalloutBubbleShape: Shape {
+    var pointerX: CGFloat
+    var pointerWidth: CGFloat = 18
+    var pointerHeight: CGFloat = 9
+    var cornerRadius: CGFloat = 11
+
+    func path(in rect: CGRect) -> Path {
+        let r = min(cornerRadius, min(rect.width * 0.5, (rect.height - pointerHeight) * 0.5))
+        let halfW = pointerWidth * 0.5
+        let clampedX = min(max(pointerX, r + halfW + 4), rect.width - r - halfW - 4)
+        let topY = pointerHeight
+
+        var p = Path()
+        p.move(to: CGPoint(x: r, y: topY))
+        p.addLine(to: CGPoint(x: clampedX - halfW, y: topY))
+        p.addLine(to: CGPoint(x: clampedX, y: 0))
+        p.addLine(to: CGPoint(x: clampedX + halfW, y: topY))
+        p.addLine(to: CGPoint(x: rect.width - r, y: topY))
+        p.addArc(
+            center: CGPoint(x: rect.width - r, y: topY + r),
+            radius: r,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(0),
+            clockwise: false
+        )
+        p.addLine(to: CGPoint(x: rect.width, y: rect.height - r))
+        p.addArc(
+            center: CGPoint(x: rect.width - r, y: rect.height - r),
+            radius: r,
+            startAngle: .degrees(0),
+            endAngle: .degrees(90),
+            clockwise: false
+        )
+        p.addLine(to: CGPoint(x: r, y: rect.height))
+        p.addArc(
+            center: CGPoint(x: r, y: rect.height - r),
+            radius: r,
+            startAngle: .degrees(90),
+            endAngle: .degrees(180),
+            clockwise: false
+        )
+        p.addLine(to: CGPoint(x: 0, y: topY + r))
+        p.addArc(
+            center: CGPoint(x: r, y: topY + r),
+            radius: r,
+            startAngle: .degrees(180),
+            endAngle: .degrees(270),
+            clockwise: false
+        )
+        p.closeSubpath()
+        return p
+    }
+}
+
+// MARK: - Horizontal 3-Column Channel Options Callout (No Scrolling, Right-Edge Aligned to Options)
+
+private struct WaveformOptionsCalloutPanel: View {
+    @ObservedObject var audio: AudioEngine
+    let channelIndex: Int
+    let slot: AuditionSlot
+    let isAllMode: Bool
+    let amber: Color
+    let cyan: Color
+    let scopeAccent: Color
+    let pointerX: CGFloat
+    let panelWidth: CGFloat
+    let onEditVelocityZones: () -> Void
+    let onDismiss: () -> Void
+
+    private var theme: DrumbaThemePalette { DrumbaTheme.current }
+    private let pointerHeight: CGFloat = 9
+
+    var body: some View {
+        let ch = audio.channels[channelIndex]
+        let slotData = ch.slots[slot.rawValue]
+        let bubble = CalloutBubbleShape(pointerX: pointerX, pointerWidth: 18, pointerHeight: pointerHeight, cornerRadius: 11)
+
+        VStack(alignment: .leading, spacing: 12) {
+            // Header
+            HStack(spacing: 10) {
+                Text("CHANNEL OPTIONS")
+                    .font(.system(size: 13, weight: .heavy, design: .rounded))
+                    .tracking(0.8)
+                    .foregroundColor(.white)
+
+                Text("CH \(channelIndex + 1) · \(slot.label)")
+                    .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(scopeAccent)
+                    .cornerRadius(5)
+
+                Spacer()
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white.opacity(0.72))
+                        .frame(width: 26, height: 26)
+                        .background(Color.white.opacity(0.07))
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider().background(theme.panelBorder)
+
+            // 3 Horizontal Columns (All Options Visible Without Scrolling)
+            HStack(alignment: .top, spacing: 14) {
+                // Column 1: Layer Play Mode
+                VStack(alignment: .leading, spacing: 7) {
+                    sectionTitle("LAYER PLAY MODE", color: cyan)
+
+                    ForEach(LayerPlayMode.allCases) { mode in
+                        let isSelected = (slotData.layerPlayMode == mode && isAllMode)
+                        Button {
+                            audio.setLayerPlayMode(mode, for: channelIndex, slot: slot)
+                            onDismiss()
+                        } label: {
+                            HStack {
+                                Text(mode.rawValue)
+                                    .font(.system(size: 12.5, weight: .bold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                    .foregroundColor(isSelected ? .black : .white.opacity(0.9))
+                                Spacer(minLength: 4)
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .heavy))
+                                        .foregroundColor(.black)
+                                }
+                            }
+                            .padding(.horizontal, 11)
+                            .frame(maxWidth: .infinity, minHeight: 35)
+                            .background(isSelected ? cyan : theme.cardFill)
+                            .cornerRadius(7)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(isSelected ? cyan : theme.panelBorder, lineWidth: isSelected ? 1.3 : 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if slotData.layerPlayMode == .cycle || slotData.layerPlayMode == .randomNoRepeat {
+                        Button {
+                            audio.resetRoundRobin(for: channelIndex, slot: slot)
+                            onDismiss()
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .foregroundColor(cyan)
+                                Text("Reset Round-Robin")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.white)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .background(theme.cardFill)
+                            .cornerRadius(7)
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(cyan.opacity(0.45), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                Rectangle()
+                    .fill(theme.panelBorder)
+                    .frame(width: 1)
+
+                // Column 2: Velocity Split Settings
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionTitle("VELOCITY SPLIT", color: amber)
+
+                    toggleRowBox(
+                        title: "Auto-Split Loaded Layers",
+                        isOn: slotData.autoSplitVelocity,
+                        accent: amber
+                    ) {
+                        audio.toggleAutoSplitVelocity(channelIndex: channelIndex, slot: slot)
+                    }
+
+                    toggleRowBox(
+                        title: "Velocity → Volume",
+                        isOn: slotData.velocityToVolume,
+                        accent: amber
+                    ) {
+                        audio.toggleVelocityToVolume(channelIndex: channelIndex, slot: slot)
+                    }
+
+                    Button {
+                        onEditVelocityZones()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(amber)
+                            Text("Edit Velocity Zones...")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .foregroundColor(.white)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(.gray)
+                        }
+                        .padding(.horizontal, 11)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(theme.cardFill)
+                        .cornerRadius(7)
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(amber.opacity(0.45), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                Rectangle()
+                    .fill(theme.panelBorder)
+                    .frame(width: 1)
+
+                // Column 3: Playback & Routing
+                VStack(alignment: .leading, spacing: 9) {
+                    sectionTitle("PLAYBACK & ROUTING", color: .white.opacity(0.8))
+
+                    toggleRowBox(
+                        title: "Mono Retrigger",
+                        isOn: slotData.monoRetrigger,
+                        accent: amber
+                    ) {
+                        audio.toggleMonoRetrigger(channelIndex: channelIndex, slot: slot)
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("CHOKE GROUP")
+                            .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                            .foregroundColor(.gray)
+
+                        HStack(spacing: 5) {
+                            chokePill(label: "Off", group: nil, current: ch.chokeGroup)
+                            ForEach(1...4, id: \.self) { grp in
+                                chokePill(label: "G\(grp)", group: grp, current: ch.chokeGroup)
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("OUTPUT BUS (AUv3 READY)")
+                            .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                            .foregroundColor(.gray)
+
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 4), spacing: 5) {
+                            busPill(label: "Main", bus: 0, current: ch.outputBus)
+                            ForEach(1..<AudioEngine.channelCount, id: \.self) { bus in
+                                busPill(label: "B\(bus)", bus: bus, current: ch.outputBus)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 15)
+        .padding(.top, 14 + pointerHeight)
+        .frame(width: panelWidth, alignment: .topLeading)
+        .background(
+            bubble
+                .fill(theme.panelFill)
+                .shadow(color: Color.black.opacity(0.65), radius: 20, x: 0, y: 10)
+        )
+        .overlay(
+            bubble
+                .stroke(scopeAccent.opacity(0.55), lineWidth: 1.25)
+        )
+    }
+
+    private func sectionTitle(_ title: String, color: Color) -> some View {
+        Text(title)
+            .font(.system(size: 10, weight: .heavy, design: .monospaced))
+            .tracking(0.6)
+            .foregroundColor(color)
+    }
+
+    private func toggleRowBox(title: String, isOn: Bool, accent: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                    .foregroundColor(.white)
+                Spacer(minLength: 4)
+                Text(isOn ? "ON" : "OFF")
+                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                    .foregroundColor(isOn ? .black : .gray)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(isOn ? accent : Color.white.opacity(0.08))
+                    .cornerRadius(5)
+            }
+            .padding(.horizontal, 11)
+            .frame(maxWidth: .infinity, minHeight: 38)
+            .background(theme.cardFill)
+            .cornerRadius(7)
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(isOn ? accent.opacity(0.55) : theme.panelBorder, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func chokePill(label: String, group: Int?, current: Int?) -> some View {
+        let isSelected = (group == current)
+        return Button {
+            audio.setChannelChokeGroup(group, channelIndex: channelIndex)
+        } label: {
+            Text(label)
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundColor(isSelected ? .black : .white.opacity(0.85))
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .background(isSelected ? amber : theme.cardFill)
+                .cornerRadius(6)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isSelected ? amber : theme.panelBorder, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func busPill(label: String, bus: Int, current: Int) -> some View {
+        let isSelected = (bus == current)
+        return Button {
+            audio.setChannelOutputBus(bus, channelIndex: channelIndex)
+        } label: {
+            Text(label)
+                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundColor(isSelected ? .black : .white.opacity(0.82))
+                .frame(maxWidth: .infinity, minHeight: 28)
+                .background(isSelected ? scopeAccent : theme.cardFill)
+                .cornerRadius(5)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(isSelected ? scopeAccent : theme.panelBorder, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 // MARK: - Custom Themed Copy/Paste Dropdown Panel
 
 private struct CopyPasteDropdownView: View {
@@ -1777,348 +2204,6 @@ private struct CopyPasteDropdownView: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
-    }
-}
-
-// MARK: - Custom Themed Options Dropdown Panel
-
-private struct WaveformOptionsDropdownView: View {
-    @ObservedObject var audio: AudioEngine
-    let channelIndex: Int
-    let slot: AuditionSlot
-    let layerIndex: Int
-    let isAllMode: Bool
-    let amber: Color
-    let cyan: Color
-    let scopeAccent: Color
-    let onRequestImportLayer: (Int) -> Void
-    let onEditVelocityZones: () -> Void
-    let onDismiss: () -> Void
-
-    private var theme: DrumbaThemePalette { DrumbaTheme.current }
-
-    var body: some View {
-        let ch = audio.channels[channelIndex]
-        let slotData = ch.slots[slot.rawValue]
-        let activeLayer = slotData.layers[layerIndex]
-
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                // Header
-                HStack {
-                    Text("CHANNEL OPTIONS")
-                        .font(.system(size: 12.5, weight: .heavy, design: .rounded))
-                        .tracking(0.8)
-                        .foregroundColor(.white)
-                    Spacer()
-                    Text("CH \(channelIndex + 1) · \(slot.label)")
-                        .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(scopeAccent)
-                        .cornerRadius(5)
-                }
-
-                // 1. Layer Play Mode (2-Column Tactile Grid)
-                VStack(alignment: .leading, spacing: 7) {
-                    sectionTitle("LAYER PLAY MODE", color: cyan)
-
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                        ForEach(LayerPlayMode.allCases) { mode in
-                            let isSelected = (slotData.layerPlayMode == mode && isAllMode)
-                            Button {
-                                audio.setLayerPlayMode(mode, for: channelIndex, slot: slot)
-                                onDismiss()
-                            } label: {
-                                Text(mode.rawValue)
-                                    .font(.system(size: 12.5, weight: .bold))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.82)
-                                    .foregroundColor(isSelected ? .black : .white.opacity(0.9))
-                                    .frame(maxWidth: .infinity, minHeight: 36)
-                                    .padding(.horizontal, 8)
-                                    .background(isSelected ? cyan : theme.cardFill)
-                                    .cornerRadius(7)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 7)
-                                            .stroke(isSelected ? cyan : theme.panelBorder, lineWidth: isSelected ? 1.3 : 1)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    if slotData.layerPlayMode == .cycle || slotData.layerPlayMode == .randomNoRepeat {
-                        Button {
-                            audio.resetRoundRobin(for: channelIndex, slot: slot)
-                            onDismiss()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "arrow.counterclockwise")
-                                    .font(.system(size: 12.5, weight: .bold))
-                                    .foregroundColor(cyan)
-                                Text("Reset Round-Robin to L1")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundColor(.white)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(maxWidth: .infinity, minHeight: 36)
-                            .background(theme.cardFill)
-                            .cornerRadius(7)
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(cyan.opacity(0.45), lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Divider().background(theme.panelBorder)
-
-                // 2. Velocity Split Settings
-                VStack(alignment: .leading, spacing: 7) {
-                    sectionTitle("VELOCITY SPLIT", color: amber)
-
-                    toggleRowBox(
-                        title: "Auto-Split Loaded Layers",
-                        isOn: slotData.autoSplitVelocity,
-                        accent: amber
-                    ) {
-                        audio.toggleAutoSplitVelocity(channelIndex: channelIndex, slot: slot)
-                    }
-
-                    toggleRowBox(
-                        title: "Velocity → Volume",
-                        isOn: slotData.velocityToVolume,
-                        accent: amber
-                    ) {
-                        audio.toggleVelocityToVolume(channelIndex: channelIndex, slot: slot)
-                    }
-
-                    Button {
-                        onEditVelocityZones()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(amber)
-                            Text("Edit Velocity Zones...")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.white)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(.gray)
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(maxWidth: .infinity, minHeight: 38)
-                        .background(theme.cardFill)
-                        .cornerRadius(7)
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(amber.opacity(0.42), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Divider().background(theme.panelBorder)
-
-                // 3. Layer WAV Loading & Clear
-                VStack(alignment: .leading, spacing: 7) {
-                    sectionTitle("LOAD / CLEAR WAV", color: amber)
-
-                    Button {
-                        onRequestImportLayer(layerIndex)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "folder.fill")
-                                .font(.system(size: 13))
-                                .foregroundColor(.black)
-                            Text("Load WAV into Layer \(layerIndex + 1)...")
-                                .font(.system(size: 13, weight: .heavy))
-                                .foregroundColor(.black)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(maxWidth: .infinity, minHeight: 38)
-                        .background(amber)
-                        .cornerRadius(7)
-                    }
-                    .buttonStyle(.plain)
-
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                        ForEach(0..<AudioEngine.layerCount, id: \.self) { target in
-                            let targetLayer = slotData.layers[target]
-                            Button {
-                                onRequestImportLayer(target)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("LOAD L\(target + 1)")
-                                        .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                                        .foregroundColor(target == layerIndex ? amber : .gray)
-                                    Text(targetLayer.sampleName)
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundColor(.white.opacity(0.88))
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(theme.cardFill)
-                                .cornerRadius(7)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .stroke(target == layerIndex ? amber.opacity(0.55) : theme.panelBorder, lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    Button {
-                        audio.clearLayer(channelIndex: channelIndex, slot: slot, layerIndex: layerIndex)
-                        onDismiss()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "trash.fill")
-                                .font(.system(size: 12.5))
-                            Text("Clear Layer \(layerIndex + 1)")
-                                .font(.system(size: 13, weight: .bold))
-                            Spacer()
-                        }
-                        .foregroundColor(activeLayer.hasAudio ? Color(red: 0.96, green: 0.44, blue: 0.42) : .gray.opacity(0.45))
-                        .padding(.horizontal, 12)
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(activeLayer.hasAudio ? Color(red: 0.24, green: 0.11, blue: 0.12) : Color.white.opacity(0.03))
-                        .cornerRadius(7)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7)
-                                .stroke(activeLayer.hasAudio ? theme.muteRed.opacity(0.65) : theme.panelBorder, lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!activeLayer.hasAudio)
-                }
-
-                Divider().background(theme.panelBorder)
-
-                // 4. Playback & Routing
-                VStack(alignment: .leading, spacing: 9) {
-                    sectionTitle("PLAYBACK & ROUTING", color: .white.opacity(0.75))
-
-                    toggleRowBox(
-                        title: "Mono Retrigger",
-                        isOn: slotData.monoRetrigger,
-                        accent: amber
-                    ) {
-                        audio.toggleMonoRetrigger(channelIndex: channelIndex, slot: slot)
-                    }
-
-                    // Choke Group Inline Pills
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("CHOKE GROUP")
-                            .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                            .foregroundColor(.gray)
-
-                        HStack(spacing: 6) {
-                            chokePill(label: "Off", group: nil, current: ch.chokeGroup)
-                            ForEach(1...4, id: \.self) { grp in
-                                chokePill(label: "G\(grp)", group: grp, current: ch.chokeGroup)
-                            }
-                        }
-                    }
-
-                    // Output Bus Grid (AUv3 Ready)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("OUTPUT BUS (AUv3 READY)")
-                            .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                            .foregroundColor(.gray)
-
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 4), spacing: 5) {
-                            busPill(label: "Main", bus: 0, current: ch.outputBus)
-                            ForEach(1..<AudioEngine.channelCount, id: \.self) { bus in
-                                busPill(label: "Bus \(bus)", bus: bus, current: ch.outputBus)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(14)
-        }
-        .frame(width: 344, height: 540)
-        .background(theme.panelFill)
-    }
-
-    private func sectionTitle(_ title: String, color: Color) -> some View {
-        Text(title)
-            .font(.system(size: 10, weight: .heavy, design: .monospaced))
-            .tracking(0.6)
-            .foregroundColor(color)
-    }
-
-    private func toggleRowBox(title: String, isOn: Bool, accent: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white)
-                Spacer()
-                Text(isOn ? "ON" : "OFF")
-                    .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
-                    .foregroundColor(isOn ? .black : .gray)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(isOn ? accent : Color.white.opacity(0.08))
-                    .cornerRadius(5)
-            }
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, minHeight: 38)
-            .background(theme.cardFill)
-            .cornerRadius(7)
-            .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(isOn ? accent.opacity(0.55) : theme.panelBorder, lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func chokePill(label: String, group: Int?, current: Int?) -> some View {
-        let isSelected = (group == current)
-        return Button {
-            audio.setChannelChokeGroup(group, channelIndex: channelIndex)
-        } label: {
-            Text(label)
-                .font(.system(size: 12, weight: .bold))
-                .foregroundColor(isSelected ? .black : .white.opacity(0.85))
-                .frame(maxWidth: .infinity, minHeight: 34)
-                .background(isSelected ? amber : theme.cardFill)
-                .cornerRadius(6)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(isSelected ? amber : theme.panelBorder, lineWidth: 1)
-                )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func busPill(label: String, bus: Int, current: Int) -> some View {
-        let isSelected = (bus == current)
-        return Button {
-            audio.setChannelOutputBus(bus, channelIndex: channelIndex)
-        } label: {
-            Text(label)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .foregroundColor(isSelected ? .black : .white.opacity(0.82))
-                .frame(maxWidth: .infinity, minHeight: 32)
-                .background(isSelected ? scopeAccent : theme.cardFill)
-                .cornerRadius(6)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(isSelected ? scopeAccent : theme.panelBorder, lineWidth: 1)
-                )
-        }
-        .buttonStyle(.plain)
     }
 }
 
