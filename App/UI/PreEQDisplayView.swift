@@ -5,6 +5,7 @@ import SwiftUI
 private struct PreEQSpectrumLayer: View {
     @ObservedObject var meters: MeterStore
     let accentColor: Color
+    let isFrozen: Bool
 
     var body: some View {
         Canvas { context, size in
@@ -13,17 +14,26 @@ private struct PreEQSpectrumLayer: View {
             guard count > 0 else { return }
             let gap: CGFloat = 2.0
             let barW = max(1.5, (size.width - gap * CGFloat(count - 1)) / CGFloat(count))
+            let fillOpacity: Double = isFrozen ? 0.22 : 0.16
 
             for i in 0..<count {
                 let v = CGFloat(min(max(bars[i], 0.0), 1.0))
                 guard v > 0.004 else { continue }
                 let h = v * size.height * 0.92
                 let x = CGFloat(i) * (barW + gap)
-                let rect = CGRect(x: x, y: size.height - h, width: barW, height: h)
+                let topY = size.height - h
+                let rect = CGRect(x: x, y: topY, width: barW, height: h)
                 context.fill(
                     Path(roundedRect: rect, cornerRadius: 1.5),
-                    with: .color(accentColor.opacity(0.16))
+                    with: .color(accentColor.opacity(fillOpacity))
                 )
+                if isFrozen {
+                    let capRect = CGRect(x: x, y: topY, width: barW, height: 1.6)
+                    context.fill(
+                        Path(roundedRect: capRect, cornerRadius: 0.8),
+                        with: .color(accentColor.opacity(0.75))
+                    )
+                }
             }
         }
         .allowsHitTesting(false)
@@ -430,7 +440,7 @@ struct PreEQDisplayView: View {
             .padding(.horizontal, 10)
             .padding(.top, 4)
 
-            // Interactive Frequency Response Graph + Live FFT Spectrum (Direct Node Touch Only)
+            // Interactive Frequency Response Graph + Live / Frozen FFT Spectrum (Direct Node Touch Only)
             GeometryReader { geo in
                 let padL: CGFloat = 34
                 let padR: CGFloat = 10
@@ -453,9 +463,13 @@ struct PreEQDisplayView: View {
                 )
 
                 ZStack {
-                    PreEQSpectrumLayer(meters: engine.meters, accentColor: accentColor)
-                        .frame(width: plotW, height: plotH)
-                        .position(x: padL + plotW * 0.5, y: padT + plotH * 0.5)
+                    PreEQSpectrumLayer(
+                        meters: engine.meters,
+                        accentColor: accentColor,
+                        isFrozen: engine.freezeEQSpectrum
+                    )
+                    .frame(width: plotW, height: plotH)
+                    .position(x: padL + plotW * 0.5, y: padT + plotH * 0.5)
 
                     Canvas { context, _ in
                         for db in Self.dbTicks {
@@ -654,7 +668,7 @@ struct PreEQDisplayView: View {
             )
             .padding(.horizontal, 8)
 
-            // Bottom Strip: Flush-Left Band Chips + CUT | 500Hz–1kHz Aligned Sleek Q Badge | Matched Q Slider
+            // Bottom Strip: Flush-Left Band Chips + CUT | 500Hz–1kHz Aligned Sleek Q Badge | Matched Q Slider | Right FREEZE Toggle
             GeometryReader { geo in
                 let w = max(1, geo.size.width)
                 let plotW = max(1, w - 60)
@@ -668,7 +682,10 @@ struct PreEQDisplayView: View {
                 let maxBadgeStart = max(minLeftNeeded + 12, w - rightReserve - 128 - badgeW)
                 let badgeStartX = min(max(idealBadgeStart, minLeftNeeded + 12), maxBadgeStart)
                 let sliderStartX = badgeStartX + badgeW + 12
-                let sliderW = min(220, max(116, w - sliderStartX - rightReserve))
+
+                // Keep exact 220pt match with PAN below on 11"/13" iPads while leaving clean room for Q readout + FREEZE
+                let maxSliderForFreeze = max(108, w - sliderStartX - 6 - 38 - 8 - 72)
+                let sliderW = min(220, max(108, min(w - sliderStartX - rightReserve, maxSliderForFreeze)))
 
                 HStack(spacing: 0) {
                     // Left Cluster: LOW / MID / HIGH / CUT (unchanged 32pt height, flush with ALL below)
@@ -711,12 +728,14 @@ struct PreEQDisplayView: View {
                     qSliderControl(eq: eq)
                         .frame(width: sliderW, height: 32)
 
-                    Color.clear.frame(width: 8, height: 1)
+                    Color.clear.frame(width: 6, height: 1)
 
                     qReadoutButton(eq: eq)
-                        .frame(width: 44, height: 32, alignment: .trailing)
+                        .frame(width: 38, height: 32, alignment: .trailing)
 
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 8)
+
+                    freezeSpectrumButton
                 }
                 .frame(width: w, height: 32, alignment: .leading)
             }
@@ -726,6 +745,32 @@ struct PreEQDisplayView: View {
     }
 
     // MARK: - Subviews
+
+    private var freezeSpectrumButton: some View {
+        let isFrozen = engine.freezeEQSpectrum
+        return Button {
+            engine.toggleFreezeEQSpectrum()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "snowflake")
+                    .font(.system(size: 9.5, weight: .bold))
+                Text("FREEZE")
+                    .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                    .lineLimit(1)
+            }
+            .foregroundColor(isFrozen ? .black : theme.textPrimary.opacity(0.84))
+            .frame(width: 72, height: 32)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isFrozen ? accentColor : Color.white.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(isFrozen ? accentColor : theme.panelBorder, lineWidth: isFrozen ? 1.3 : 1.0)
+            )
+        }
+        .buttonStyle(.plain)
+    }
 
     private func bandChip(
         title: String,

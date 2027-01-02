@@ -110,6 +110,7 @@ final class AudioEngine: ObservableObject {
     private var flashTokens: [Int: Int] = [:]
     private var auditionFlashToken: Int = 0
     private var isRestoringState = false
+    private var pendingFreezeSpectrumReset = false
     private var autosaveWorkItem: DispatchWorkItem?
     private var statusClearWorkItem: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
@@ -140,6 +141,7 @@ final class AudioEngine: ObservableObject {
     @Published private(set) var selectedBank: Int = 0
     @Published private(set) var globalAuditionSlot: AuditionSlot = .main
     @Published private(set) var centerViewMode: CenterViewMode = .waveform
+    @Published private(set) var freezeEQSpectrum: Bool = false
     @Published private(set) var isPlaying = false
     @Published private(set) var bpm: Double = 133.0
     @Published private(set) var currentKitName: String = "SONG KIT"
@@ -1274,14 +1276,26 @@ final class AudioEngine: ObservableObject {
         channels[channelIndex].slots[slot.rawValue].layers[layerIndex].lastTouchedEQBand = band
     }
 
-    // MARK: - View Mode & Audition Kit Switching
+    // MARK: - View Mode, Spectrum Freeze & Audition Kit Switching
 
     func setCenterViewMode(_ mode: CenterViewMode) {
         centerViewMode = mode
         if mode != .preEQ {
+            pendingFreezeSpectrumReset = false
             for i in 0..<smoothedBars.count { smoothedBars[i] = 0.0 }
             meters.spectrumBars = smoothedBars
         }
+    }
+
+    func setFreezeEQSpectrum(_ enabled: Bool) {
+        freezeEQSpectrum = enabled
+        if !enabled {
+            pendingFreezeSpectrumReset = false
+        }
+    }
+
+    func toggleFreezeEQSpectrum() {
+        setFreezeEQSpectrum(!freezeEQSpectrum)
     }
 
     func setGlobalAuditionSlot(_ slot: AuditionSlot) {
@@ -1611,7 +1625,7 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    // MARK: - Native Drum Kit Custom Tags (Filtered in Drum Kits Constellation & Files)
+    // MARK: - Native Drum Kit Custom Tags (Filtered in Drum Kits Files & Tags)
 
     @discardableResult
     func createKitTag(_ rawName: String) -> String? {
@@ -1702,13 +1716,13 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    // MARK: - Drum Kit Constellation Inspect (Non-Destructive Channel Audition & Single-Channel Swap)
+    // MARK: - Drum Kit Inspect (Non-Destructive Channel Audition & Single-Channel Swap)
 
     func loadKitForInspect(named name: String) -> KitState? {
         try? storage.loadKit(named: name)
     }
 
-    /// Auditions a channel star from an inspected Drum Kit via the preview bus without mutating your active kit
+    /// Auditions a channel from an inspected Drum Kit via the preview bus without mutating your active kit
     func auditionSavedKitChannel(kitState: KitState, sourceChannelIndex: Int, layerIndex: Int? = nil) {
         guard let savedCh = kitState.channels.first(where: { $0.id == sourceChannelIndex }),
               let mainSlot = savedCh.auditionSlots.first else { return }
@@ -2309,6 +2323,7 @@ final class AudioEngine: ObservableObject {
     // MARK: - 60 FPS Lock-Free Metering, FFT Spectrum & Telemetry
 
     private func resetSelectedStripMeterDisplays() {
+        pendingFreezeSpectrumReset = false
         for i in 0..<smoothedBars.count { smoothedBars[i] = 0.0 }
         meters.level = 0.0
         meters.levelL = 0.0
@@ -2374,7 +2389,21 @@ final class AudioEngine: ObservableObject {
         var ringPeak: Float = 0.0
         vDSP_maxmgv(tapMono, 1, &ringPeak, vDSP_Length(Self.fftSize))
         let anyBarLit = smoothedBars.contains(where: { $0 > 0.002 })
-        if ringPeak < 1e-6 && !anyBarLit { return }
+
+        if ringPeak < 1e-6 {
+            if freezeEQSpectrum || !anyBarLit { return }
+            for bar in 0..<Self.spectrumBarCount {
+                let decayed = smoothedBars[bar] * 0.84
+                smoothedBars[bar] = decayed < 0.002 ? 0.0 : decayed
+            }
+            meters.spectrumBars = smoothedBars
+            return
+        }
+
+        if freezeEQSpectrum && pendingFreezeSpectrumReset {
+            for bar in 0..<Self.spectrumBarCount { smoothedBars[bar] = 0.0 }
+            pendingFreezeSpectrumReset = false
+        }
 
         let halfSize = Self.fftSize / 2
         vDSP_vmul(tapMono, 1, hannWindow, 1, &tapWindowed, 1, vDSP_Length(Self.fftSize))
@@ -2418,7 +2447,7 @@ final class AudioEngine: ObservableObject {
 
             if normBar > smoothedBars[bar] {
                 smoothedBars[bar] = normBar
-            } else {
+            } else if !freezeEQSpectrum {
                 let decayed = smoothedBars[bar] * 0.84 + normBar * 0.16
                 smoothedBars[bar] = decayed < 0.002 ? 0.0 : decayed
             }
@@ -2473,6 +2502,10 @@ final class AudioEngine: ObservableObject {
         let targets = resolveLayersToTrigger(channelIndex: channelIndex, slot: slot, velocity: clampedVel)
         channels[channelIndex].slots[sIdx].lastVelocity = midiVel
         guard !targets.isEmpty else { return }
+
+        if channelIndex == selectedChannelId && freezeEQSpectrum {
+            pendingFreezeSpectrumReset = true
+        }
 
         var layerMask: UInt32 = 0
         for lIdx in targets { layerMask |= (1 << UInt32(lIdx)) }
@@ -2540,6 +2573,9 @@ final class AudioEngine: ObservableObject {
         if attachHardwareOutput && !engine.isRunning { startEngineIfNeeded() }
         let layer = channels[channelIndex].slots[slot.rawValue].layers[layerIndex]
         guard layer.hasAudio else { return }
+        if channelIndex == selectedChannelId && freezeEQSpectrum {
+            pendingFreezeSpectrumReset = true
+        }
         drumba_dsp_trigger_layers(
             dsp,
             Int32(channelIndex),
@@ -2557,6 +2593,9 @@ final class AudioEngine: ObservableObject {
         if attachHardwareOutput && !engine.isRunning { startEngineIfNeeded() }
         let active = activeLayerIndices(for: channelIndex, slot: slot)
         guard !active.isEmpty else { return }
+        if channelIndex == selectedChannelId && freezeEQSpectrum {
+            pendingFreezeSpectrumReset = true
+        }
         var mask: UInt32 = 0
         for lIdx in active { mask |= (1 << UInt32(lIdx)) }
         drumba_dsp_trigger_layers(

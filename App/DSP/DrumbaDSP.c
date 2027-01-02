@@ -110,6 +110,7 @@ struct DrumbaDSP {
 
     _Atomic uint64_t renderEpoch;
     _Atomic int32_t meterChannel;
+    int32_t lastMeterChannel;
     _Atomic float meterL;
     _Atomic float meterR;
     _Atomic float masterMeterL;
@@ -712,6 +713,11 @@ void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outL, float *outR, int32_t 
     float selPeakR = 0.0f;
 
     uint32_t ringW = atomic_load_explicit(&dsp->ringWrite, memory_order_relaxed);
+    if (meterCh != dsp->lastMeterChannel) {
+        memset(dsp->meterRing, 0, sizeof(dsp->meterRing));
+        ringW = 0;
+        dsp->lastMeterChannel = meterCh;
+    }
 
     for (int ch = 0; ch < DRUMBA_MAX_CHANNELS; ++ch) {
         // Fast-path idle channel skip + live loop/trim bound refresh for held voices
@@ -741,6 +747,13 @@ void drumba_dsp_render_stereo(DrumbaDSP *dsp, float *outL, float *outR, int32_t 
                 atomic_store_explicit(&dsp->channelMeters[ch], prev * 0.85f, memory_order_relaxed);
             } else if (prev != 0.0f) {
                 atomic_store_explicit(&dsp->channelMeters[ch], 0.0f, memory_order_relaxed);
+            }
+            // Feed silence into the Pre-EQ FFT ring so live spectrum drops cleanly once the hit ends
+            if (ch == meterCh) {
+                for (int f = 0; f < frameCount; ++f) {
+                    dsp->meterRing[ringW] = 0.0f;
+                    ringW = (ringW + 1) & DRUMBA_RING_MASK;
+                }
             }
             continue;
         }

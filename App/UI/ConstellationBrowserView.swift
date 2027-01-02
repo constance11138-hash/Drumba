@@ -28,12 +28,11 @@ struct ConstellationBrowserView: View {
     @AppStorage("drumba.constellation.viewStyle.v3") private var storedViewStyleRaw: String = ConstellationViewStyle.hd.rawValue
     @AppStorage("drumba.constellation.gyroEnabled") private var gyroEnabled: Bool = true
 
-    // Center navigation & Universe state
+    // Center navigation & Universe state (One-Shots only)
     @State private var centerMode: BrowserCenterMode = .constellation
     @State private var focusedGalaxy: SampleGalaxy? = nil
     @State private var isUniverseMode: Bool = false
     @State private var sunPulseTrigger = UUID()
-    @State private var kitRandomPulseTrigger = UUID()
 
     // One-Shots selection & filtering (nil on open for a clean, unobstructed Constellation)
     @State private var selectedSample: SampleItem? = nil
@@ -43,7 +42,7 @@ struct ConstellationBrowserView: View {
     @State private var selectedFolderID: UUID? = nil
     @State private var currentSubfolderPath: String = ""
 
-    // Drum Kits selection, Inspect mode & filtering
+    // Drum Kits selection, 2D Inspect mode & filtering
     @State private var selectedKit: SavedKitSummary? = nil
     @State private var inspectedKit: SavedKitSummary? = nil
     @State private var inspectedKitState: KitState? = nil
@@ -174,15 +173,22 @@ struct ConstellationBrowserView: View {
             selectedKit = nil
             inspectedKit = nil
             inspectedKitState = nil
+            centerMode = (activeTab == .drumKits) ? .files : .constellation
         }
         .onDisappear {
             storeToastTask?.cancel()
             previewBus.stop()
+            for idx in 0..<audio.channels.count {
+                audio.releaseChannel(idx)
+            }
             library.endBrowserSession()
         }
-        .onChange(of: activeTab) { _, _ in
+        .onChange(of: activeTab) { _, newTab in
             previewBus.stop()
             showFXDrawer = false
+            if newTab == .drumKits && centerMode == .constellation {
+                centerMode = .files
+            }
         }
         .onChange(of: library.libraryRevision) { _, _ in
             if let current = selectedSample {
@@ -231,7 +237,7 @@ struct ConstellationBrowserView: View {
         }
     }
 
-    // MARK: - Top Toolbar (Pinned Dead-Center Over Cluster Categories — Immune to STORE & Status Text)
+    // MARK: - Top Toolbar (Pinned Dead-Center Over Center Stage — Constellation Hidden for Drum Kits)
 
     private var topBrowserToolbar: some View {
         HStack(spacing: 10) {
@@ -241,6 +247,9 @@ struct ConstellationBrowserView: View {
                     Button {
                         withAnimation(.easeOut(duration: 0.14)) {
                             activeTab = tab
+                            if tab == .drumKits && centerMode == .constellation {
+                                centerMode = .files
+                            }
                         }
                     } label: {
                         Text(tab.rawValue)
@@ -330,7 +339,9 @@ struct ConstellationBrowserView: View {
                     }
                     .buttonStyle(.plain)
 
-                    modeTabButton(mode: .constellation, icon: "sparkles", label: "CONSTELLATION")
+                    if activeTab == .oneShots {
+                        modeTabButton(mode: .constellation, icon: "sparkles", label: "CONSTELLATION")
+                    }
                     modeTabButton(mode: .files, icon: "folder", label: "FILES")
                     modeTabButton(
                         mode: .tags,
@@ -375,7 +386,7 @@ struct ConstellationBrowserView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Left Channel & Bank Target Sidebar (174pt)
+    // MARK: - Left Channel & Bank Target Sidebar (174pt — TouchDownOverlay for Instant Trigger & Loop Release)
 
     private var leftChannelSidebar: some View {
         VStack(spacing: 6) {
@@ -471,47 +482,54 @@ struct ConstellationBrowserView: View {
         let isSelected = (audio.selectedChannelId == idx)
         let isFlashing = audio.activePads.contains(idx)
 
-        return Button {
-            audio.selectChannel(idx)
-            audio.triggerChannel(idx)
-        } label: {
-            HStack(spacing: 6) {
-                Text("\(idx + 1)")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(isSelected ? amber : .gray)
-                    .frame(width: 16, alignment: .leading)
+        return HStack(spacing: 6) {
+            Text("\(idx + 1)")
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundColor(isSelected ? amber : .gray)
+                .frame(width: 16, alignment: .leading)
 
-                Text(ch.name)
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundColor(ch.isMuted ? .gray : .white)
-                    .lineLimit(1)
+            Text(ch.name)
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundColor(ch.isMuted ? .gray : .white)
+                .lineLimit(1)
 
-                Spacer(minLength: 4)
+            Spacer(minLength: 4)
 
-                ChannelPadVUMeter(
-                    meters: audio.meters,
-                    channelIndex: idx,
-                    accentColor: ch.isMuted ? Color.gray.opacity(0.4) : Color(hex: ch.colorHex)
-                )
-                .frame(width: 7, height: 24)
-            }
-            .padding(.horizontal, 9)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(
-                isFlashing
-                    ? amber.opacity(0.28)
-                    : (isSelected ? Color(red: 0.18, green: 0.15, blue: 0.11) : panelDark)
+            ChannelPadVUMeter(
+                meters: audio.meters,
+                channelIndex: idx,
+                accentColor: ch.isMuted ? Color.gray.opacity(0.4) : Color(hex: ch.colorHex)
             )
-            .cornerRadius(6)
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(isSelected ? amber : borderDark, lineWidth: isSelected ? 1.4 : 1)
-            )
+            .frame(width: 7, height: 24)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 9)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            isFlashing
+                ? amber.opacity(0.28)
+                : (isSelected ? Color(red: 0.18, green: 0.15, blue: 0.11) : panelDark)
+        )
+        .cornerRadius(6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isSelected ? amber : borderDark, lineWidth: isSelected ? 1.4 : 1)
+        )
+        .overlay(
+            TouchDownOverlay(
+                onTouchDown: {
+                    audio.triggerChannel(idx)
+                    if audio.selectedChannelId != idx {
+                        audio.selectChannel(idx)
+                    }
+                },
+                onTouchUp: {
+                    audio.releaseChannel(idx)
+                }
+            )
+        )
     }
 
-    // MARK: - Center Stage Router (Constellation / Files / Tags)
+    // MARK: - Center Stage Router (One-Shots: Constellation / Files / Tags | Drum Kits: Files / Tags Only)
 
     private var centerBrowserStage: some View {
         ZStack {
@@ -542,35 +560,7 @@ struct ConstellationBrowserView: View {
                         }
                     )
                 } else {
-                    DrumKitConstellationView(
-                        kits: filteredKits,
-                        totalSavedKitCount: audio.savedKitSummaries.count,
-                        selectedKit: selectedKit,
-                        inspectedKit: inspectedKit,
-                        inspectedKitState: inspectedKitState,
-                        selectedInspectChannel: selectedInspectChannel,
-                        viewStyle: viewStyleBinding,
-                        gyroEnabled: gyroEnabled,
-                        randomPulseTrigger: kitRandomPulseTrigger,
-                        onSelectKit: { kit in
-                            selectedKit = kit
-                        },
-                        onEnterInspect: { kit in
-                            enterKitInspect(kit)
-                        },
-                        onExitInspect: {
-                            exitKitInspect()
-                        },
-                        onSelectAndAuditionChannel: { chIndex in
-                            selectedInspectChannel = chIndex
-                            if let state = inspectedKitState {
-                                audio.auditionSavedKitChannel(kitState: state, sourceChannelIndex: chIndex)
-                            }
-                        },
-                        onRequestSaveKit: {
-                            showQuickSaveKitSheet = true
-                        }
-                    )
+                    drumKitFilesBrowserView
                 }
             case .files:
                 if activeTab == .oneShots {
@@ -621,61 +611,73 @@ struct ConstellationBrowserView: View {
                     .foregroundColor(.white.opacity(0.92))
                     .lineLimit(1)
                 Spacer()
-                Button {
-                    audio.selectLayerButton(-1, for: chIdx, slot: activeSlot)
-                    audio.triggerAllLayersInSlot(channelIndex: chIdx, slot: activeSlot)
-                } label: {
-                    Text("ALL")
-                        .font(.system(size: 9.5, weight: .heavy, design: .rounded))
-                        .foregroundColor(isAllSelected ? .black : cyan)
-                        .padding(.horizontal, 10)
-                        .frame(height: 22)
-                        .background(isAllSelected ? cyan : cyan.opacity(0.14))
-                        .cornerRadius(5)
-                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(cyan.opacity(0.75), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
+                Text("ALL")
+                    .font(.system(size: 9.5, weight: .heavy, design: .rounded))
+                    .foregroundColor(isAllSelected ? .black : cyan)
+                    .padding(.horizontal, 10)
+                    .frame(height: 22)
+                    .background(isAllSelected ? cyan : cyan.opacity(0.14))
+                    .cornerRadius(5)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(cyan.opacity(0.75), lineWidth: 1))
+                    .overlay(
+                        TouchDownOverlay(
+                            onTouchDown: {
+                                audio.selectLayerButton(-1, for: chIdx, slot: activeSlot)
+                                audio.triggerAllLayersInSlot(channelIndex: chIdx, slot: activeSlot)
+                            },
+                            onTouchUp: {
+                                audio.releaseChannel(chIdx)
+                            }
+                        )
+                    )
             }
 
             VStack(spacing: 4) {
                 ForEach(0..<AudioEngine.layerCount, id: \.self) { lIdx in
                     let layer = slotData.layers[lIdx]
                     let isTarget = (targetLayerIdx == lIdx)
-                    Button {
-                        audio.selectLayerButton(lIdx, for: chIdx, slot: activeSlot)
+                    HStack(spacing: 8) {
+                        Text("L\(lIdx + 1)")
+                            .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                            .foregroundColor(isTarget ? amber : .gray)
+                            .frame(width: 22, alignment: .leading)
+
+                        Text(layer.hasAudio ? layer.sampleName : "Empty")
+                            .font(.system(size: 11, weight: isTarget ? .bold : .medium))
+                            .foregroundColor(layer.hasAudio ? .white.opacity(0.92) : .gray.opacity(0.55))
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
                         if layer.hasAudio {
-                            audio.triggerSpecificLayer(lIdx, channelIndex: chIdx, slot: activeSlot)
+                            Circle()
+                                .fill(layer.isEnabled ? amber : Color.gray.opacity(0.4))
+                                .frame(width: 5, height: 5)
                         }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text("L\(lIdx + 1)")
-                                .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                                .foregroundColor(isTarget ? amber : .gray)
-                                .frame(width: 22, alignment: .leading)
-
-                            Text(layer.hasAudio ? layer.sampleName : "Empty")
-                                .font(.system(size: 11, weight: isTarget ? .bold : .medium))
-                                .foregroundColor(layer.hasAudio ? .white.opacity(0.92) : .gray.opacity(0.55))
-                                .lineLimit(1)
-
-                            Spacer(minLength: 4)
-
-                            if layer.hasAudio {
-                                Circle()
-                                    .fill(layer.isEnabled ? amber : Color.gray.opacity(0.4))
-                                    .frame(width: 5, height: 5)
-                            }
-                        }
-                        .padding(.horizontal, 9)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(isTarget ? Color(red: 0.19, green: 0.15, blue: 0.10) : cardDark)
-                        .cornerRadius(6)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(isTarget ? amber : borderDark, lineWidth: isTarget ? 1.3 : 1)
-                        )
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 9)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(isTarget ? Color(red: 0.19, green: 0.15, blue: 0.10) : cardDark)
+                    .cornerRadius(6)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(isTarget ? amber : borderDark, lineWidth: isTarget ? 1.3 : 1)
+                    )
+                    .overlay(
+                        TouchDownOverlay(
+                            onTouchDown: {
+                                audio.selectLayerButton(lIdx, for: chIdx, slot: activeSlot)
+                                if layer.hasAudio {
+                                    audio.triggerSpecificLayer(lIdx, channelIndex: chIdx, slot: activeSlot)
+                                }
+                            },
+                            onTouchUp: {
+                                if layer.hasAudio {
+                                    audio.releaseChannel(chIdx)
+                                }
+                            }
+                        )
+                    )
                 }
             }
             .frame(maxHeight: .infinity)
@@ -1025,7 +1027,7 @@ struct ConstellationBrowserView: View {
                     fxStatusChip(title: "AHD", active: s.isAhdActive, tint: cyan)
                 }
 
-                Text("Send-FX slots (Drive, Crush, Verb) will dock directly into this drawer when the FX tab engine is wired.")
+                Text("Send-FX slots (Drive, Crush, Verb) will dock directly into this drawer when the FX rack engine is wired.")
                     .font(.system(size: 9.5))
                     .foregroundColor(.gray)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1162,11 +1164,11 @@ struct ConstellationBrowserView: View {
     }
 }
 
-// MARK: - ConstellationBrowserView Extension (Drum Kit Panel, Files, Tags & Actions)
+// MARK: - ConstellationBrowserView Extension (Drum Kit Panel, Files, 2D Inspect, Tags & Actions)
 
 extension ConstellationBrowserView {
 
-    // MARK: - Drum Kit Bottom Action Card (Macro Load / Inspect & Channel Swap)
+    // MARK: - Drum Kit Bottom Action Card (Macro Load / 2D Inspect & Channel Swap)
 
     var drumKitBottomActionCard: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1302,7 +1304,7 @@ extension ConstellationBrowserView {
                         }
                     }
                 } else {
-                    Text("Hover or tap any Milky Way galaxy to inspect or load a Drum Kit.")
+                    Text("Select any saved Drum Kit above to inspect individual channels or load the full kit.")
                         .font(.system(size: 11))
                         .foregroundColor(.gray)
                 }
@@ -1487,97 +1489,241 @@ extension ConstellationBrowserView {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Drum Kits FILES Browser
+    // MARK: - Drum Kits FILES Browser (List View + Clean 2D 16-Channel Inspect Grid)
 
+    @ViewBuilder
     var drumKitFilesBrowserView: some View {
-        let kits = filteredKits
-        return VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
-                    .foregroundColor(.gray)
-                TextField("Search saved Drum Kits or tags...", text: $kitSearchText)
-                    .font(.system(size: 12))
-                    .foregroundColor(.white)
-                if !kitSearchText.isEmpty {
-                    Button { kitSearchText = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundColor(.gray)
+        if let activeInspect = inspectedKit {
+            drumKit2DInspectView(kit: activeInspect)
+        } else {
+            let kits = filteredKits
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundColor(.gray)
+                    TextField("Search saved Drum Kits or tags...", text: $kitSearchText)
+                        .font(.system(size: 12))
+                        .foregroundColor(.white)
+                    if !kitSearchText.isEmpty {
+                        Button { kitSearchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundColor(.gray)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(Color.black.opacity(0.35))
+                .cornerRadius(7)
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
+                .padding(.horizontal, 10)
+                .padding(.top, 10)
+
+                if audio.savedKitSummaries.isEmpty {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        Text("No Saved Drum Kits Yet")
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundColor(.white)
+                        Text("Save your current kit to build your Drum Kit library.")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.gray)
+                        Button {
+                            showQuickSaveKitSheet = true
+                        } label: {
+                            Text("+ Save Current Kit")
+                                .font(.system(size: 11.5, weight: .heavy))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 16)
+                                .frame(height: 34)
+                                .background(amber)
+                                .cornerRadius(7)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                } else if kits.isEmpty {
+                    Spacer()
+                    Text("No saved Drum Kits match current filters.")
+                        .font(.system(size: 12))
+                        .foregroundColor(.gray)
+                    Spacer()
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(kits) { kit in
+                                let isSel = (selectedKit?.name == kit.name)
+                                HStack(spacing: 10) {
+                                    Circle()
+                                        .fill(MilkyWayPalette.color(for: kit.colorIndex))
+                                        .frame(width: 10, height: 10)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(kit.name)
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundColor(.white)
+                                        Text("\(kit.activeChannelCount) CH\(kit.userTags.isEmpty ? "" : " · \(kit.userTags.joined(separator: ", "))")")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundColor(.gray)
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer()
+
+                                    Button("INSPECT") {
+                                        enterKitInspect(kit)
+                                    }
+                                    .font(.system(size: 9.5, weight: .heavy, design: .rounded))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 26)
+                                    .background(cardDark)
+                                    .cornerRadius(5)
+                                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(cyan.opacity(0.6), lineWidth: 1))
+                                    .buttonStyle(.plain)
+
+                                    Button("LOAD") {
+                                        audio.loadKit(named: kit.name)
+                                        onClose()
+                                    }
+                                    .font(.system(size: 9.5, weight: .heavy, design: .rounded))
+                                    .foregroundColor(.black)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 26)
+                                    .background(amber)
+                                    .cornerRadius(5)
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(isSel ? Color(red: 0.20, green: 0.16, blue: 0.10) : cardDark)
+                                .cornerRadius(7)
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(isSel ? amber : borderDark, lineWidth: 1))
+                                .contentShape(Rectangle())
+                                .onTapGesture { selectedKit = kit }
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 10)
+                    }
                 }
             }
-            .padding(.horizontal, 10)
-            .frame(height: 32)
-            .background(Color.black.opacity(0.35))
-            .cornerRadius(7)
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderDark, lineWidth: 1))
-            .padding(.horizontal, 10)
+        }
+    }
+
+    private func drumKit2DInspectView(kit: SavedKitSummary) -> some View {
+        let kitAccent = MilkyWayPalette.color(for: kit.colorIndex)
+        return VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    exitKitInspect()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10, weight: .heavy))
+                        Text("ALL KITS")
+                            .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                    }
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                    .background(amber)
+                    .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+
+                Circle()
+                    .fill(kitAccent)
+                    .frame(width: 8, height: 8)
+
+                Text("INSPECTING: \(kit.name)")
+                    .font(.system(size: 11.5, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+
+                Spacer()
+
+                Text("Tap any pad to audition · SWAP below")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundColor(.gray)
+            }
+            .padding(.horizontal, 12)
             .padding(.top, 10)
 
-            if kits.isEmpty {
-                Spacer()
-                Text("No saved Drum Kits match current filters.")
-                    .font(.system(size: 12))
-                    .foregroundColor(.gray)
-                Spacer()
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(kits) { kit in
-                            let isSel = (selectedKit?.name == kit.name)
-                            HStack(spacing: 10) {
-                                Circle()
-                                    .fill(MilkyWayPalette.color(for: kit.colorIndex))
-                                    .frame(width: 10, height: 10)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(kit.name)
-                                        .font(.system(size: 12, weight: .bold))
-                                        .foregroundColor(.white)
-                                    Text("\(kit.activeChannelCount) CH\(kit.userTags.isEmpty ? "" : " · \(kit.userTags.joined(separator: ", "))")")
-                                        .font(.system(size: 9.5, design: .monospaced))
-                                        .foregroundColor(.gray)
-                                        .lineLimit(1)
-                                }
-
-                                Spacer()
-
-                                Button("INSPECT") {
-                                    enterKitInspect(kit)
-                                    centerMode = .constellation
-                                }
-                                .font(.system(size: 9.5, weight: .heavy, design: .rounded))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 10)
-                                .frame(height: 26)
-                                .background(cardDark)
-                                .cornerRadius(5)
-                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(cyan.opacity(0.6), lineWidth: 1))
-
-                                Button("LOAD") {
-                                    audio.loadKit(named: kit.name)
-                                    onClose()
-                                }
-                                .font(.system(size: 9.5, weight: .heavy, design: .rounded))
-                                .foregroundColor(.black)
-                                .padding(.horizontal, 12)
-                                .frame(height: 26)
-                                .background(amber)
-                                .cornerRadius(5)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(isSel ? Color(red: 0.20, green: 0.16, blue: 0.10) : cardDark)
-                            .cornerRadius(7)
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(isSel ? amber : borderDark, lineWidth: 1))
-                            .contentShape(Rectangle())
-                            .onTapGesture { selectedKit = kit }
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4),
+                spacing: 8
+            ) {
+                ForEach(0..<DrumbaConstants.channelCount, id: \.self) { chIndex in
+                    let isSel = (selectedInspectChannel == chIndex)
+                    let name = chIndex < kit.channelNames.count ? kit.channelNames[chIndex] : "CH \(chIndex + 1)"
+                    let hasAudio = chIndex < kit.channelHasAudio.count ? kit.channelHasAudio[chIndex] : false
+                    let layerSummary: String = {
+                        if let savedCh = inspectedKitState?.channels.first(where: { $0.id == chIndex }),
+                           let mainSlot = savedCh.auditionSlots.first {
+                            let activeNames = mainSlot.layers
+                                .filter { $0.isEnabled && ($0.relativeSampleFile != nil || $0.syntheticStarterIndex != nil || $0.isSyntheticStarter) }
+                                .map(\.sampleName)
+                            if activeNames.isEmpty { return "Empty" }
+                            return "\(activeNames.count)L · \(activeNames[0])"
                         }
+                        return hasAudio ? "Loaded" : "Empty"
+                    }()
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("CH \(chIndex + 1)")
+                                .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                .foregroundColor(isSel ? amber : .gray)
+                            Spacer()
+                            Circle()
+                                .fill(hasAudio ? (isSel ? amber : kitAccent) : Color.gray.opacity(0.28))
+                                .frame(width: 6, height: 6)
+                        }
+
+                        Text(name)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(hasAudio ? .white : .gray.opacity(0.55))
+                            .lineLimit(1)
+
+                        Text(layerSummary)
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundColor(isSel ? amber.opacity(0.95) : .gray)
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 10)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, minHeight: 68, alignment: .topLeading)
+                    .background(
+                        isSel
+                            ? Color(red: 0.21, green: 0.17, blue: 0.10)
+                            : (hasAudio ? cardDark : Color.black.opacity(0.25))
+                    )
+                    .cornerRadius(8)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(
+                                isSel ? amber : (hasAudio ? kitAccent.opacity(0.35) : borderDark.opacity(0.6)),
+                                lineWidth: isSel ? 1.5 : 1
+                            )
+                    )
+                    .overlay(
+                        TouchDownOverlay(
+                            onTouchDown: {
+                                selectedInspectChannel = chIndex
+                                if hasAudio, let state = inspectedKitState {
+                                    audio.auditionSavedKitChannel(kitState: state, sourceChannelIndex: chIndex)
+                                }
+                            },
+                            onTouchUp: {}
+                        )
+                    )
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+
+            Spacer(minLength: 0)
         }
     }
 
@@ -1850,7 +1996,6 @@ extension ConstellationBrowserView {
                 if let picked = candidates.randomElement() {
                     selectedInspectChannel = picked
                     audio.auditionSavedKitChannel(kitState: state, sourceChannelIndex: picked)
-                    kitRandomPulseTrigger = UUID()
                 }
             } else {
                 let pool = filteredKits
@@ -1860,7 +2005,6 @@ extension ConstellationBrowserView {
                     : pool
                 if let picked = candidates.randomElement() {
                     selectedKit = picked
-                    kitRandomPulseTrigger = UUID()
                 }
             }
         }

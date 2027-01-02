@@ -74,7 +74,7 @@ enum ConstellationViewStyle: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
-// MARK: - Milky Way Signature Palette (6 Intermingled Drum Kit Galaxy Tints)
+// MARK: - Saved Drum Kit Color Palette (Shared by Kit List, Save Sheet & 2D Inspect Grid)
 
 enum MilkyWayPalette {
     static let rgb: [(Float, Float, Float)] = [
@@ -226,7 +226,7 @@ final class GyroParallaxSensor: @unchecked Sendable {
     }
 }
 
-// MARK: - 3D Camera Rig & Shared Projected Item Cache (Camera Angles Untouched)
+// MARK: - 3D Camera Rig & Shared Projected Item Cache (One-Shots Constellation)
 
 struct BackgroundDustStar {
     let x: Double
@@ -242,14 +242,6 @@ struct ProjectedStar {
     let depth: Double
     let scale: Double
     let isInteractive: Bool
-}
-
-struct ProjectedKitNode {
-    let index: Int
-    let screenPt: CGPoint
-    let depth: Double
-    let scale: Double
-    let isActive: Bool
 }
 
 final class StarfieldCameraRig {
@@ -295,14 +287,11 @@ final class StarfieldCameraRig {
 
     var flareStartTime: TimeInterval = 0
     var flareTargetSampleID: UUID? = nil
-    var pulseStartTime: TimeInterval = 0
-    var pulseTargetIndex: Int? = nil
 
     var lastTickTime: TimeInterval = 0
     var lastEdgeAuditionTime: TimeInterval = 0
 
     var lastProjectedStars: [ProjectedStar] = []
-    var lastProjectedKitNodes: [ProjectedKitNode] = []
     var lastSunProj: (pt: CGPoint, depth: Double, scale: Double)? = nil
     var lastBlackHoleScreenPt: CGPoint = .zero
     var lastBlackHoleRadiusPts: Double = 60.0
@@ -397,27 +386,6 @@ final class StarfieldCameraRig {
         warpDirection = toUniverse ? 1.0 : -1.0
         isWarping = true
         configureGoal(for: toUniverse ? nil : focusedGalaxy, isUniverse: toUniverse, resetAngles: true)
-    }
-
-    func configureDrumKitGoal(isInspecting: Bool, resetAngles: Bool = true, immediate: Bool = false) {
-        goalTargetX = 0.0
-        goalTargetY = 0.0
-        goalTargetZ = 0.0
-        goalCamDist = isInspecting ? 1.38 : 1.24
-        goalInflation = 1.0
-        if resetAngles {
-            goalYaw = 0.0
-            goalPitch = isInspecting ? 0.30 : 0.24
-        }
-        panOffset = .zero
-        if immediate {
-            targetX = goalTargetX; targetY = goalTargetY; targetZ = goalTargetZ
-            yaw = goalYaw; pitch = goalPitch; camDist = goalCamDist
-            galaxyInflation = goalInflation
-            isAnimatingCamera = false
-        } else {
-            isAnimatingCamera = true
-        }
     }
 
     func step(now: TimeInterval, zoomNorm: Double, isDraggingReticle: Bool, reticleNorm: CGPoint, canvasSize: CGSize) -> Bool {
@@ -593,25 +561,6 @@ final class StarfieldCameraRig {
         )
     }
 
-    static func clusterPosition3D(for kit: SavedKitSummary) -> (x: Double, y: Double, z: Double) {
-        (
-            x: Double(kit.posX) * 0.44,
-            y: Double(kit.posY) * 0.52,
-            z: Double(kit.posZ) * 0.46
-        )
-    }
-
-    static func inspectChannelPosition3D(channelIndex: Int) -> (x: Double, y: Double, z: Double) {
-        let arm = channelIndex % 2
-        let step = Double(channelIndex / 2) / 7.0
-        let r = 0.22 + step * 0.50
-        let angle = Double(arm) * Double.pi + step * 2.35 + 0.35
-        let x = cos(angle) * r
-        let z = sin(angle) * r
-        let y = sin(Double(channelIndex) * 1.7) * 0.09
-        return (x, y, z)
-    }
-
     @inline(__always)
     func project(wx: Double, wy: Double, wz: Double, effYaw: Double, effPitch: Double, focal: Double, effDist: Double, size: CGSize) -> (pt: CGPoint, depth: Double, scale: Double)? {
         let dx = wx - targetX
@@ -763,48 +712,9 @@ final class StarfieldCameraRig {
         lastProjectedStars = projected
         lastSunProj = project(wx: 0, wy: 0, wz: 0, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size)
     }
-
-    func projectDrumKits(
-        kits: [SavedKitSummary],
-        inspectedKit: SavedKitSummary?,
-        effYaw: Double,
-        effPitch: Double,
-        zoomNorm: Double,
-        size: CGSize
-    ) {
-        lastEffYaw = effYaw
-        lastEffPitch = effPitch
-        let (focal, effDist) = effectiveFocalAndDist(zoomNorm: zoomNorm, size: size)
-
-        var nodes: [ProjectedKitNode] = []
-
-        if let kit = inspectedKit {
-            nodes.reserveCapacity(DrumbaConstants.channelCount)
-            for chIdx in 0..<DrumbaConstants.channelCount {
-                let w = Self.inspectChannelPosition3D(channelIndex: chIdx)
-                guard let p = project(wx: w.x, wy: w.y, wz: w.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size) else { continue }
-                if p.pt.x < -48 || p.pt.x > size.width + 48 || p.pt.y < -48 || p.pt.y > size.height + 48 { continue }
-                let hasAudio = chIdx < kit.channelHasAudio.count ? kit.channelHasAudio[chIdx] : false
-                nodes.append(ProjectedKitNode(index: chIdx, screenPt: p.pt, depth: p.depth, scale: p.scale, isActive: hasAudio))
-            }
-        } else {
-            nodes.reserveCapacity(kits.count)
-            for idx in 0..<kits.count {
-                let kit = kits[idx]
-                let w = Self.clusterPosition3D(for: kit)
-                guard let p = project(wx: w.x, wy: w.y, wz: w.z, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: size) else { continue }
-                if p.pt.x < -64 || p.pt.x > size.width + 64 || p.pt.y < -64 || p.pt.y > size.height + 64 { continue }
-                nodes.append(ProjectedKitNode(index: idx, screenPt: p.pt, depth: p.depth, scale: p.scale, isActive: true))
-            }
-        }
-
-        nodes.sort { $0.depth > $1.depth }
-        lastProjectedKitNodes = nodes
-        lastSunProj = nil
-    }
 }
 
-// MARK: - Metal Vertex Layouts, Uniforms & HD + Pixel Shaders (Inner-Ring Mirage Corridor + HD Anamorphic Bloom)
+// MARK: - Metal Vertex Layouts, Uniforms & HD + Pixel Shaders (One-Shots Constellation + UNIVERSE Gargantua)
 
 struct MetalPointVertex {
     var positionNDC: SIMD2<Float>
@@ -832,7 +742,7 @@ private let drumbaMetalShaderSource = """
 using namespace metal;
 
 // -------------------------------------------------------------------------
-// 1. Point Sprite Pipeline (Original Star Rendering — No Artificial Floor)
+// 1. Point Sprite Pipeline (Stars, Warp Streaks, Sun, Cluster Glow & Cluster BH)
 // -------------------------------------------------------------------------
 
 struct PointVertex {
@@ -873,6 +783,7 @@ fragment float4 drumbaStarFragment(
     float r = length(d);
     if (r > 1.0) { discard_fragment(); }
 
+    // Style 7: Warp Streak
     if (in.styleKind > 6.5) {
         float ang = in.extra.x;
         float warp = in.extra.y;
@@ -895,49 +806,7 @@ fragment float4 drumbaStarFragment(
         return float4(col * a, a);
     }
 
-    if (in.styleKind > 4.5) {
-        float yaw = in.extra.x;
-        float pitch = in.extra.y;
-        float drift = in.extra.z;
-
-        float r2 = dot(d, d);
-        float z = sqrt(max(0.0, 1.0 - r2));
-        float3 N = normalize(float3(d.x, d.y, z * 0.68));
-
-        float3 L = normalize(float3(sin(yaw * 1.65) * 0.92, -sin(pitch * 1.45) * 0.76 + 0.22, 0.48));
-        float ndotl = clamp(dot(N, L), 0.0, 1.0);
-        float backCrescent = clamp(dot(N, -L), 0.0, 1.0) * 0.35;
-
-        float voidRadius = 0.62;
-        float insideVoid = 1.0 - smoothstep(voidRadius - 0.025, voidRadius + 0.015, r);
-        float outsideVoid = smoothstep(voidRadius - 0.015, voidRadius + 0.028, r);
-
-        float rimBand = exp(-pow((r - 0.655) / 0.085, 2.0));
-        float fresnel = pow(1.0 - z, 2.4) * (1.0 - smoothstep(0.70, 1.0, r));
-        float angle = atan2(d.y, d.x);
-        float plasmaRipple = 0.86 + 0.14 * sin(angle * 3.0 - drift * 0.9 + r * 12.0);
-
-        float innerLip = exp(-pow((r - 0.628) / 0.022, 2.0)) * (0.68 + 0.48 * ndotl);
-        float hollowRim = smoothstep(0.36, 0.61, r) * insideVoid * (0.12 + 0.18 * ndotl);
-
-        float outerGlow = (rimBand * (0.64 + 0.66 * ndotl + backCrescent) + fresnel * (0.45 + 0.55 * ndotl)) * plasmaRipple * outsideVoid;
-        float corona = exp(-pow((r - 0.66) / 0.22, 2.0)) * 0.34 * outsideVoid;
-
-        float3 kitTint = in.color.rgb;
-        float3 warmEdge = float3(1.00, 0.93, 0.76);
-        float3 hotCore = float3(1.00, 0.99, 0.96);
-
-        float3 rimCol = mix(kitTint, warmEdge, clamp(innerLip * 0.75 + ndotl * 0.32, 0.0, 1.0));
-        rimCol = mix(rimCol, hotCore, clamp(innerLip * 0.85 * (0.55 + 0.45 * ndotl), 0.0, 1.0));
-
-        float lightEnergy = clamp(innerLip + outerGlow * 0.92 + corona + hollowRim, 0.0, 1.0);
-        float totalAlpha = clamp(max(insideVoid * 0.985, lightEnergy) * in.color.a, 0.0, 1.0);
-
-        float3 voidBlack = float3(0.006, 0.007, 0.012);
-        float3 finalCol = mix(voidBlack, rimCol, clamp(lightEnergy, 0.0, 1.0));
-        return float4(finalCol * totalAlpha, totalAlpha);
-    }
-
+    // Style 4: Cluster Mode Background Gargantua Black Hole
     if (in.styleKind > 3.5) {
         float ca = cos(in.extra.x);
         float sa = sin(in.extra.x);
@@ -998,50 +867,7 @@ fragment float4 drumbaStarFragment(
         return float4(finalCol * totalAlpha, totalAlpha);
     }
 
-    if (in.styleKind > 2.5) {
-        float ca = cos(in.extra.x);
-        float sa = sin(in.extra.x);
-        float2 rot = float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
-        float2 disk = float2(rot.x, rot.y / max(in.extra.y, 0.34));
-        float dr = length(disk);
-        if (dr > 1.0) { discard_fragment(); }
-
-        float angle = atan2(disk.y, disk.x);
-        float twist = log(max(dr, 0.05)) * 4.1;
-        float primaryWave = cos(angle * 2.0 - twist);
-        float arms = pow(clamp(primaryWave * 0.5 + 0.5, 0.0, 1.0), 1.9);
-
-        float dustWave = cos(angle * 2.0 - twist + 0.85);
-        float dustLane = smoothstep(0.35, 0.95, dustWave) * smoothstep(0.18, 0.68, dr) * 0.48;
-
-        float subWave = cos(angle * 4.0 - twist * 1.28 + 1.1);
-        float subArms = pow(clamp(subWave * 0.5 + 0.5, 0.0, 1.0), 2.8) * 0.44;
-
-        float driftPhase = in.extra.w;
-        float cloudDrift = 0.5 + 0.5 * sin(dr * 9.5 - angle * 2.0 - driftPhase);
-        float cloudShimmer = 0.80 + 0.28 * cloudDrift;
-
-        float dustNoise = fract(sin(dot(floor(disk * 24.0), float2(12.9898, 78.233))) * 43758.5453);
-        float sparkles = smoothstep(0.84, 0.99, dustNoise) * (1.0 - smoothstep(0.14, 0.95, dr)) * (0.42 + 0.58 * arms);
-
-        float radialFade = exp(-dr * dr * 2.75) * (1.0 - smoothstep(0.58, 1.0, dr));
-        float armIntensity = max(0.0, (arms * 0.84 + subArms + 0.12) * cloudShimmer - dustLane) * radialFade;
-        float coreBulge = exp(-dr * dr * 13.5);
-        float innerCore = exp(-dr * dr * 42.0);
-
-        float3 accentShift = float3(in.color.b * 0.88 + 0.12, in.color.r * 0.72 + 0.22, in.color.g * 0.92 + 0.08);
-        float3 warmGold = float3(1.00, 0.90, 0.64);
-        float3 hotWhite = float3(1.00, 0.99, 0.95);
-
-        float3 armCol = mix(in.color.rgb, accentShift, cloudDrift * 0.44 * smoothstep(0.15, 0.82, dr));
-        float3 baseCol = mix(armCol, warmGold, clamp(coreBulge * 1.18, 0.0, 1.0));
-        baseCol = mix(baseCol, hotWhite, clamp(innerCore * 0.96 + sparkles * 0.76, 0.0, 1.0));
-
-        float selBoost = 1.0 + in.extra.z * 0.30;
-        float a = clamp((armIntensity * 0.98 + coreBulge * 0.92 + innerCore * 0.58 + sparkles * 0.46) * selBoost, 0.0, 1.0) * in.color.a;
-        return float4(baseCol * a, a);
-    }
-
+    // Style 2: Central Sun
     if (in.styleKind > 1.5 && in.styleKind < 2.5) {
         float core = 1.0 - smoothstep(0.15, 0.42, r);
         float corona = exp(-r * r * 4.0) * 0.68;
@@ -1050,12 +876,14 @@ fragment float4 drumbaStarFragment(
         return float4(col * a, a);
     }
 
+    // Style 1: Cluster Galaxy Soft Glow
     if (in.styleKind > 0.5 && in.styleKind < 1.5) {
         float cloud = exp(-r * r * 3.8);
         float a = cloud * in.color.a;
         return float4(in.color.rgb * a, a);
     }
 
+    // Style 0: Sample Stars & Background Dust
     float halo = exp(-r * r * 7.6) * in.extra.y;
     float body = 1.0 - smoothstep(0.14, 0.35, r);
     float innerWhite = (1.0 - smoothstep(0.04, 0.22, r)) * in.extra.x;
@@ -1104,7 +932,6 @@ vertex FullscreenOut drumbaFullscreenTriVertex(uint vid [[vertex_id]]) {
     return out;
 }
 
-// Single-tap cubic-smooth value noise via pre-baked 256x256 tileable LUT texture
 inline float bhVnoiseTex(texture2d<half, access::sample> noiseTex, sampler s, float2 p) {
     float2 i = floor(p);
     float2 f = fract(p);
@@ -1120,20 +947,14 @@ inline float bhFbm2Tex(texture2d<half, access::sample> noiseTex, sampler s, floa
     return sum;
 }
 
-// Square-to-slightly-flared inner-ring corridor aligned along viewer sightline (north-south on disc)
-// Confined strictly close to the inner ring so outer disc & lensed arches stay calm
 inline float bhInnerCorridorMask(float2 xz, float r, float2 toCamXZ, float2 sideAxisXZ) {
     float alongCam = dot(xz, toCamXZ);
     float sideDist = abs(dot(xz, sideAxisXZ));
 
-    // Inner-ring radial band (strongest near horizon, dies before outer disc)
     float innerBand = smoothstep(1.08, 1.24, r) * (1.0 - smoothstep(1.92, 2.52, r));
     if (innerBand <= 0.002) { return 0.0; }
 
-    // Front half facing viewer along the flat disc plane
     float frontMask = smoothstep(-0.18, 0.38, alongCam);
-
-    // Parallel square width near the inner rim, flaring gently outward as r increases
     float flare = max(r - 1.42, 0.0) * 0.28;
     float halfWidth = 0.64 + flare;
     float widthMask = 1.0 - smoothstep(halfWidth - 0.16, halfWidth + 0.18, sideDist);
@@ -1141,7 +962,6 @@ inline float bhInnerCorridorMask(float2 xz, float r, float2 toCamXZ, float2 side
     return innerBand * frontMask * widthMask;
 }
 
-// Differential multi-frequency inner-ring vibration (beats/vibrates rather than scrolling uniformly)
 inline float bhInnerVibration(float r, float ang, float uTime, float cloud1, float cloud2) {
     float v1 = sin(r * 13.6 - uTime * 2.10 + cloud1 * 2.6);
     float v2 = sin(r * 21.2 + uTime * 1.45 - cloud2 * 3.0);
@@ -1175,7 +995,6 @@ inline half4 bhSampleDisk(
     float cloud2 = bhFbm2Tex(noiseTex, noiseSamp, float2(cos(tw2), sin(tw2)) * (1.78 + r * 0.44) * 1.90 + float2(cloud1 * 1.35, -cloud1 * 1.15));
     float turb = cloud1 * 0.58 + cloud2 * 0.42;
 
-    // Inner-ring differential mirage corridor (strictly disabled on lensed arches)
     float corridor = (mirageEnable > 0.5) ? bhInnerCorridorMask(xz, r, toCamXZ, sideAxisXZ) : 0.0;
     float vib = (corridor > 0.002) ? bhInnerVibration(r, ang, uTime, cloud1, cloud2) : 0.0;
 
@@ -1192,7 +1011,6 @@ inline half4 bhSampleDisk(
     float warpAmt = mix(0.14, 0.64, min(brk, 1.0)) + max(0.0, brk - 1.0) * 0.35;
     float rWarped = r + (cloud1 - 0.5) * warpAmt + (cloud2 - 0.5) * warpAmt * 0.55 + vib * 0.13 * corridor;
 
-    // Calm baseline outer rings; inside the inner corridor, radial waves beat/vibrate differentially
     float streamA = 0.5 + 0.5 * sin(rWarped * 10.2 - uTime * 0.26 + cloud1 * 2.2);
     float streamB = 0.5 + 0.5 * sin(rWarped * 20.5 + cloud2 * 4.4);
     float cleanStreams = pow(streamA, 1.35) * 0.56 + pow(streamB, 1.70) * 0.34;
@@ -1273,7 +1091,6 @@ fragment half4 drumbaGargantuaFragment(
     half coreMask = half(1.0 - smoothstep(0.955, 1.032, b));
     half outsideShadow = half(smoothstep(0.965, 1.045, b));
 
-    // Viewer-aligned disc axes (for corridor alignment & edge-on stacking)
     float2 toCamXZ = normalize(o.xz + float2(0.0, 0.0001));
     float2 sideAxisXZ = float2(toCamXZ.y, -toCamXZ.x);
 
@@ -1332,14 +1149,13 @@ fragment half4 drumbaGargantuaFragment(
     }
 
     // 3B. Short In-Place Needle-Tapered Equatorial Beam (1.65 -> 4.70)
-    //     + Edge-On 4-Slice Inner-Ring Mirage Stack (only inside the inner corridor)
+    //     + Edge-On 4-Slice Inner-Ring Mirage Stack
     if (edgeOnWeight > 0.005 && sAbs < 4.75 && abs(closestPt.y) < 0.38) {
         float rEff = max(sAbs, 1.28);
         float taperT = clamp((sAbs - 1.65) / (4.70 - 1.65), 0.0, 1.0);
 
         float beamNoise = bhFbm2Tex(noiseTex, noiseSamp, float2(sideSigned * 1.15 - uTime * 0.35, closestPt.y * 5.2));
 
-        // 4-slice line-of-sight accumulation across the inner-ring corridor when viewed horizontally
         float mirageStack = 0.0;
         float mirageMaskSum = 0.0;
         if (sAbs < 1.38) {
@@ -1362,7 +1178,6 @@ fragment half4 drumbaGargantuaFragment(
         float stackFactor = (mirageMaskSum > 0.005) ? (mirageStack / mirageMaskSum) : 0.0;
         float stackWeight = clamp(mirageMaskSum * 0.42, 0.0, 1.0) * edgeOnWeight;
 
-        // Slight vertical heat-haze breathing strictly inside the stacked inner corridor; wings stay rigid & calm
         float baseH = mix(0.076, 0.106, smoothstep(1.05, 1.85, sAbs)) * (0.85 + 0.35 * beamNoise);
         baseH *= (1.0 + stackFactor * 0.24 * stackWeight);
         float pinch = pow(1.0 - taperT, 1.55);
@@ -1533,7 +1348,6 @@ func configureMetalDrawableScale(_ uiView: MTKView, viewStyle: ConstellationView
         case .tier2Modern:
             baseScale = UIScreen.main.scale
         }
-        // Step down gently at .fair thermal state so older iPads never climb into .serious
         scale = isWarm ? max(1.0, baseScale * 0.82) : baseScale
         uiView.layer.magnificationFilter = .linear
         uiView.layer.minificationFilter = .linear
@@ -1591,7 +1405,6 @@ func cpuSmoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
 }
 
 // MARK: - One-Shots HD + Pixel Metal GPU Renderer
-// (HD Default + Opaque Direct-to-Display + Original Star Depth + Inner-Ring Mirage BH)
 
 struct ConstellationMetalCanvas: UIViewRepresentable {
     let camera: StarfieldCameraRig
@@ -2355,363 +2168,6 @@ struct ConstellationMetalCanvas: UIViewRepresentable {
                     UserDefaults.standard.set(0, forKey: "drumba.crash_sentinel.metal_fail_count")
                 }
             }
-        }
-    }
-}
-
-// MARK: - Drum Kits Compact Milky Way Cluster + 16-Channel Inspect (HD Default | PIXEL Secondary + Opaque)
-
-struct DrumKitMetalCanvas: UIViewRepresentable {
-    let camera: StarfieldCameraRig
-    let gyro: GyroParallaxSensor
-    let kits: [SavedKitSummary]
-    let selectedKitName: String?
-    let inspectedKit: SavedKitSummary?
-    let selectedInspectChannel: Int
-    let viewStyle: ConstellationViewStyle
-    let zoomNorm: Double
-    let isDraggingReticle: Bool
-    let reticleNorm: CGPoint
-    let onHoverKit: (SavedKitSummary) -> Void
-    let onHoverChannel: (Int) -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(camera: camera, gyro: gyro, onHoverKit: onHoverKit, onHoverChannel: onHoverChannel)
-    }
-
-    func makeUIView(context: Context) -> MTKView {
-        let view = MTKView()
-        view.isOpaque = true
-        view.backgroundColor = .black
-        view.layer.isOpaque = true
-        view.framebufferOnly = true
-        view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        view.colorPixelFormat = .bgra8Unorm
-        view.autoResizeDrawable = false
-        view.enableSetNeedsDisplay = false
-        view.isPaused = false
-        view.preferredFramesPerSecond = 24
-
-        if let device = MTLCreateSystemDefaultDevice() {
-            view.device = device
-            context.coordinator.setupMetal(device: device, pixelFormat: view.colorPixelFormat)
-        }
-        view.delegate = context.coordinator
-        return view
-    }
-
-    func updateUIView(_ uiView: MTKView, context: Context) {
-        let c = context.coordinator
-        c.kits = kits
-        c.selectedKitName = selectedKitName
-        c.inspectedKit = inspectedKit
-        c.selectedInspectChannel = selectedInspectChannel
-        c.viewStyle = viewStyle
-        c.zoomNorm = zoomNorm
-        c.isDraggingReticle = isDraggingReticle
-        c.reticleNorm = reticleNorm
-        c.onHoverKit = onHoverKit
-        c.onHoverChannel = onHoverChannel
-        configureMetalDrawableScale(uiView, viewStyle: viewStyle)
-        c.updateTargetFps(on: uiView)
-    }
-
-    final class Coordinator: NSObject, MTKViewDelegate {
-        let camera: StarfieldCameraRig
-        let gyro: GyroParallaxSensor
-        var kits: [SavedKitSummary] = []
-        var selectedKitName: String? = nil
-        var inspectedKit: SavedKitSummary? = nil
-        var selectedInspectChannel: Int = 0
-        var viewStyle: ConstellationViewStyle = .hd
-        var zoomNorm: Double = 0
-        var isDraggingReticle: Bool = false
-        var reticleNorm: CGPoint = CGPoint(x: 0.48, y: 0.52)
-        var onHoverKit: (SavedKitSummary) -> Void
-        var onHoverChannel: (Int) -> Void
-
-        private var device: MTLDevice?
-        private var commandQueue: MTLCommandQueue?
-        private var pipelineState: MTLRenderPipelineState?
-        private var vertexBuffer: MTLBuffer?
-        private var vertexCapacity: Int = 0
-        private var vertices: [MetalPointVertex] = []
-
-        init(
-            camera: StarfieldCameraRig,
-            gyro: GyroParallaxSensor,
-            onHoverKit: @escaping (SavedKitSummary) -> Void,
-            onHoverChannel: @escaping (Int) -> Void
-        ) {
-            self.camera = camera
-            self.gyro = gyro
-            self.onHoverKit = onHoverKit
-            self.onHoverChannel = onHoverChannel
-            super.init()
-        }
-
-        func setupMetal(device: MTLDevice, pixelFormat: MTLPixelFormat) {
-            self.device = device
-            self.commandQueue = device.makeCommandQueue()
-            self.pipelineState = buildDrumbaMetalPipelines(device: device, pixelFormat: pixelFormat)?.point
-        }
-
-        func updateTargetFps(on view: MTKView) {
-            let thermal = ProcessInfo.processInfo.thermalState
-            let isWarmOrHot = (thermal == .fair || thermal == .serious || thermal == .critical)
-            let isActive = camera.isRecentlyActive || isDraggingReticle
-            let tier = DrumbaDeviceTierDetector.baseTier
-
-            let desiredFps: Int
-            if !isActive {
-                desiredFps = 24
-            } else if tier == .tier0Legacy || isWarmOrHot {
-                desiredFps = 30
-            } else {
-                desiredFps = 60
-            }
-
-            if view.preferredFramesPerSecond != desiredFps {
-                view.preferredFramesPerSecond = desiredFps
-            }
-        }
-
-        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-
-        func draw(in view: MTKView) {
-            let viewSize = view.bounds.size
-            guard viewSize.width > 1, viewSize.height > 1 else { return }
-
-            configureMetalDrawableScale(view, viewStyle: viewStyle)
-            guard view.drawableSize.width >= 1, view.drawableSize.height >= 1 else { return }
-
-            guard let device = device,
-                  let queue = commandQueue,
-                  let pipeline = pipelineState,
-                  let drawable = view.currentDrawable,
-                  let passDesc = view.currentRenderPassDescriptor else { return }
-
-            let drawableScale = Float(view.drawableSize.width / max(viewSize.width, 1))
-            let now = Date().timeIntervalSinceReferenceDate
-
-            let didEdgePan = camera.step(
-                now: now,
-                zoomNorm: zoomNorm,
-                isDraggingReticle: isDraggingReticle,
-                reticleNorm: reticleNorm,
-                canvasSize: viewSize
-            )
-            updateTargetFps(on: view)
-
-            let gyroOff = gyro.readOffset()
-            let effYaw = camera.yaw + gyroOff.yaw
-            let effPitch = camera.pitch + gyroOff.pitch
-
-            camera.projectDrumKits(
-                kits: kits,
-                inspectedKit: inspectedKit,
-                effYaw: effYaw,
-                effPitch: effPitch,
-                zoomNorm: zoomNorm,
-                size: viewSize
-            )
-
-            if didEdgePan && isDraggingReticle && (now - camera.lastEdgeAuditionTime >= 0.08) {
-                let probe = CGPoint(x: reticleNorm.x * viewSize.width, y: reticleNorm.y * viewSize.height)
-                let maxDist: CGFloat = 46
-                var bestNode: ProjectedKitNode? = nil
-                var bestDistSq = maxDist * maxDist
-                for n in camera.lastProjectedKitNodes {
-                    let dx = n.screenPt.x - probe.x
-                    let dy = n.screenPt.y - probe.y
-                    let dSq = dx * dx + dy * dy
-                    if dSq < bestDistSq {
-                        bestDistSq = dSq
-                        bestNode = n
-                    }
-                }
-                if let hit = bestNode {
-                    if inspectedKit != nil {
-                        if hit.index != selectedInspectChannel {
-                            camera.lastEdgeAuditionTime = now
-                            DispatchQueue.main.async { self.onHoverChannel(hit.index) }
-                        }
-                    } else if hit.index < kits.count, kits[hit.index].name != selectedKitName {
-                        camera.lastEdgeAuditionTime = now
-                        let picked = kits[hit.index]
-                        DispatchQueue.main.async { self.onHoverKit(picked) }
-                    }
-                }
-            }
-
-            let invW = Float(2.0 / viewSize.width)
-            let invH = Float(2.0 / viewSize.height)
-            @inline(__always)
-            func toNDC(_ pt: CGPoint) -> SIMD2<Float> {
-                SIMD2<Float>(Float(pt.x) * invW - 1.0, 1.0 - Float(pt.y) * invH)
-            }
-
-            vertices.removeAll(keepingCapacity: true)
-            let (focal, effDist) = camera.effectiveFocalAndDist(zoomNorm: zoomNorm, size: viewSize)
-            let isPixel = (viewStyle == .pixel)
-            let slowDrift = Float(now.truncatingRemainder(dividingBy: 628.0) * 0.42)
-
-            // 1. Deep-space background dust stars
-            for dust in camera.dustStars {
-                if let dp = camera.project(
-                    wx: dust.x, wy: dust.y, wz: dust.z,
-                    effYaw: effYaw, effPitch: effPitch,
-                    focal: focal * 0.72, effDist: effDist + 1.2,
-                    size: viewSize
-                ) {
-                    if dp.pt.x < -10 || dp.pt.x > viewSize.width + 10 || dp.pt.y < -10 || dp.pt.y > viewSize.height + 10 { continue }
-                    let px = max(isPixel ? 1.5 : 2.0, Float(dust.radius * 3.0) * drawableScale)
-                    vertices.append(MetalPointVertex(
-                        positionNDC: toNDC(dp.pt),
-                        pointSizePx: px,
-                        styleKind: 0,
-                        color: SIMD4<Float>(1, 1, 1, Float(dust.alpha)),
-                        extra: SIMD4<Float>(0.9, 0.0, 0.0, 0)
-                    ))
-                }
-            }
-
-            // 2. Soft Ambient Galaxy-Cluster Glow
-            let clusterClouds: [(Double, Double, Double, Float, Float, Float)] = [
-                (-0.22,  0.04,  0.14, 0.92, 0.56, 0.24),
-                ( 0.26, -0.05, -0.18, 0.24, 0.62, 0.94),
-                ( 0.02,  0.02,  0.00, 0.68, 0.34, 0.88)
-            ]
-            for cloud in clusterClouds {
-                if let cp = camera.project(
-                    wx: cloud.0, wy: cloud.1, wz: cloud.2,
-                    effYaw: effYaw, effPitch: effPitch,
-                    focal: focal, effDist: effDist,
-                    size: viewSize
-                ) {
-                    let nebR = min(max(Float(cp.scale * 0.52), 72.0), 210.0)
-                    vertices.append(MetalPointVertex(
-                        positionNDC: toNDC(cp.pt),
-                        pointSizePx: min(nebR * 2.0 * drawableScale, 420.0),
-                        styleKind: 1,
-                        color: SIMD4<Float>(cloud.3, cloud.4, cloud.5, isPixel ? 0.075 : 0.095),
-                        extra: .zero
-                    ))
-                }
-            }
-
-            if let kit = inspectedKit {
-                // 3A. INSPECT MODE: Curved-Rim Spherical Black Hole at (0,0,0) + 16 Spiral Channel Stars
-                let kitTint = MilkyWayPalette.tuple(for: kit.colorIndex)
-                let centerProj = camera.project(wx: 0, wy: 0, wz: 0, effYaw: effYaw, effPitch: effPitch, focal: focal, effDist: effDist, size: viewSize)
-                let centerDepth = centerProj?.depth ?? -999.0
-                var coreDrawn = false
-
-                func appendInspectBlackHole(_ cp: (pt: CGPoint, depth: Double, scale: Double)) {
-                    let radiusPts = min(max(Float(cp.scale * 0.145), 34.0), 76.0)
-                    let px = min(max(radiusPts * 2.0 * drawableScale, isPixel ? 26.0 : 48.0), 320.0)
-                    vertices.append(MetalPointVertex(
-                        positionNDC: toNDC(cp.pt),
-                        pointSizePx: px,
-                        styleKind: 5,
-                        color: SIMD4<Float>(kitTint.0, kitTint.1, kitTint.2, 0.96),
-                        extra: SIMD4<Float>(Float(effYaw), Float(effPitch), slowDrift, 0.0)
-                    ))
-                }
-
-                for node in camera.lastProjectedKitNodes {
-                    if !coreDrawn, let cp = centerProj, node.depth < centerDepth {
-                        appendInspectBlackHole(cp)
-                        coreDrawn = true
-                    }
-
-                    let chIdx = node.index
-                    let isSelected = (chIdx == selectedInspectChannel)
-                    let hasAudio = node.isActive
-                    let depthRatio = Float(min(max(1.38 / node.depth, 0.55), 1.75))
-
-                    let rgb: (Float, Float, Float) = {
-                        if isSelected { return (1.0, 0.78, 0.30) }
-                        if !hasAudio { return (0.45, 0.48, 0.54) }
-                        return chIdx < 8 ? kitTint : MilkyWayPalette.tuple(for: kit.colorIndex + 2)
-                    }()
-
-                    let alpha: Float = isSelected ? 1.0 : (hasAudio ? 0.92 : 0.32)
-                    let radiusPts: Float = isSelected ? 18.0 : (hasAudio ? 10.5 * depthRatio : 5.5 * depthRatio)
-                    let px = min(max(radiusPts * 2.0 * drawableScale, isPixel ? 4.0 : 6.0), 140.0)
-                    let glint: Float = isSelected ? 0.95 : (hasAudio && !isPixel ? 0.38 : 0.0)
-                    let halo: Float = isSelected ? 0.72 : (hasAudio ? 0.36 : 0.08)
-
-                    vertices.append(MetalPointVertex(
-                        positionNDC: toNDC(node.screenPt),
-                        pointSizePx: px,
-                        styleKind: 0,
-                        color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, alpha),
-                        extra: SIMD4<Float>(hasAudio ? 0.92 : 0.25, halo, glint, 0)
-                    ))
-                }
-
-                if !coreDrawn, let cp = centerProj {
-                    appendInspectBlackHole(cp)
-                }
-            } else {
-                // 3B. MACRO CLUSTER VIEW: Compact Milky Ways with Slow Color-Drift Clouds
-                for node in camera.lastProjectedKitNodes {
-                    guard node.index < kits.count else { continue }
-                    let kit = kits[node.index]
-                    let isSelected = (kit.name == selectedKitName)
-                    let rgb = MilkyWayPalette.tuple(for: kit.colorIndex)
-
-                    let depthAlpha = Float(min(max(0.45 + 0.55 * (1.28 / node.depth), 0.44), 1.0))
-                    let baseRadiusPts = Float(node.scale * (isSelected ? 0.048 : 0.036))
-                    let clampedRadiusPts = min(max(baseRadiusPts, isSelected ? 15.5 : 11.5), isSelected ? 34.0 : 25.0)
-                    let px = min(clampedRadiusPts * 2.0 * drawableScale, 150.0)
-                    let flatness = Float(min(max(0.44 + abs(effPitch) * 0.22, 0.40), 0.70))
-                    let phase = slowDrift + Float(kit.colorIndex) * 1.41 + kit.tiltAngle * 2.0
-
-                    vertices.append(MetalPointVertex(
-                        positionNDC: toNDC(node.screenPt),
-                        pointSizePx: max(px, isPixel ? 9.0 : 12.0),
-                        styleKind: 3,
-                        color: SIMD4<Float>(rgb.0, rgb.1, rgb.2, isSelected ? 1.0 : depthAlpha),
-                        extra: SIMD4<Float>(kit.tiltAngle, flatness, isSelected ? 1.0 : 0.0, phase)
-                    ))
-                }
-            }
-
-            guard let cmdBuf = queue.makeCommandBuffer(),
-                  let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else { return }
-
-            if !vertices.isEmpty {
-                let needed = vertices.count
-                if vertexBuffer == nil || vertexCapacity < needed {
-                    let allocCount = max(needed, 512)
-                    vertexBuffer = device.makeBuffer(length: allocCount * MemoryLayout<MetalPointVertex>.stride, options: .storageModeShared)
-                    vertexCapacity = allocCount
-                }
-                if let vb = vertexBuffer {
-                    vertices.withUnsafeBytes { raw in
-                        if let base = raw.baseAddress {
-                            memcpy(vb.contents(), base, raw.count)
-                        }
-                    }
-                    encoder.setRenderPipelineState(pipeline)
-                    encoder.setVertexBuffer(vb, offset: 0, index: 0)
-                    encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: vertices.count)
-                }
-            }
-
-            encoder.endEncoding()
-            let currentFPS = view.preferredFramesPerSecond
-            cmdBuf.addCompletedHandler { cb in
-                guard cb.status == .completed, cb.gpuEndTime > cb.gpuStartTime else { return }
-                DrumbaGPUMeter.shared.report(
-                    gpuDurationSec: cb.gpuEndTime - cb.gpuStartTime,
-                    targetFPS: currentFPS
-                )
-            }
-            cmdBuf.present(drawable)
-            cmdBuf.commit()
         }
     }
 }
